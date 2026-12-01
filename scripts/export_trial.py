@@ -84,13 +84,15 @@ def export_trial(trial, destination, *, model=None):  # noqa: PLR0912, PLR0915 -
         shutil.copyfile(safe_path(trial, selected["checkpoint"]), checkpoint)
         if sha256(checkpoint) != selected["checkpoint_sha256"]:
             raise ValueError("Selected checkpoint hash mismatch")
-        state = torch.load(checkpoint, map_location="cpu", weights_only=True)
-        if state["epoch"] != selected["selected_epoch"]:
-            raise ValueError("Selected checkpoint epoch mismatch")
-        if model is None:
-            model = get_model(selected["architecture"], pretrained=False, num_classes=len(categories))
-        model = model.cpu().float().eval()
-        model.load_state_dict(state["model"], strict=True)
+        # Keep the caller's parameters and buffers usable for autograd.
+        with torch.inference_mode(False), torch.no_grad():
+            state = torch.load(checkpoint, map_location="cpu", weights_only=True)
+            if state["epoch"] != selected["selected_epoch"]:
+                raise ValueError("Selected checkpoint epoch mismatch")
+            if model is None:
+                model = get_model(selected["architecture"], pretrained=False, num_classes=len(categories))
+            model = model.cpu().float().eval()
+            model.load_state_dict(state["model"], strict=True)
         del state
 
         samples, seen = [], set()
@@ -105,7 +107,7 @@ def export_trial(trial, destination, *, model=None):  # noqa: PLR0912, PLR0915 -
             raw = source.read_bytes()
             if hashlib.sha256(raw).hexdigest() != sample["sha256"]:
                 raise ValueError(f"Validation image hash mismatch: {source}")
-            stored = f"validation/{index:04d}-{source.name}"
+            stored = f"validation/{index:04d}{source.suffix}"
             (root / stored).write_bytes(raw)
             with Image.open(io.BytesIO(raw)) as image:
                 rgb = image.convert("RGB")
@@ -127,7 +129,7 @@ def export_trial(trial, destination, *, model=None):  # noqa: PLR0912, PLR0915 -
         if not np.isfinite(reference).all():
             raise ValueError("Reference logits must be finite")
         export_model(model, example, root / "model.onnx")
-        write_json(root / "trial.json", {"trial": str(trial), **records})
+        write_json(root / "trial.json", records)
         cases = {
             "onnx-fp32": {"backend": "onnx", "artifact": "model.onnx", "requested_precision": "fp32", "threads": 1}
         }

@@ -78,7 +78,8 @@ The exporter verifies and loads the **selected** checkpoint with `weights_only=T
 even when the final epoch differs. It copies the recorded validation images in their
 original order and checks their hashes. Class indices determine label order. Training
 and held-out test images are neither read nor copied. New files in the source dataset
-are not added to the recorded membership.
+are not added to the recorded membership. Validation paths must resolve within the
+recorded validation directory.
 
 Supported preprocessing is the reference's RGB, bilinear short-edge resize, square
 center crop and FP32 Imagenette normalization. Trials record this from the actual

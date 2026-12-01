@@ -20,7 +20,7 @@ from scripts.export_trial import export_trial
 
 
 def _tiny_classifier():
-    return nn.Sequential(nn.AdaptiveAvgPool2d(1), nn.Flatten(), nn.Linear(3, 2))
+    return nn.Sequential(nn.BatchNorm2d(3), nn.AdaptiveAvgPool2d(1), nn.Flatten(), nn.Linear(3, 2))
 
 
 @pytest.fixture
@@ -185,7 +185,9 @@ def test_completed_trial_exports_selected_checkpoint(completed_trial, tmp_path):
     trial, record = completed_trial
     test_hashes = {path: sha256(path) for path in (tmp_path / "test").rglob("*.png")}
     shutil.copyfile(tmp_path / "val/a/0.png", tmp_path / "val/a/late.png")
-    root = export_trial(trial, tmp_path / "deployment-bundle", model=_tiny_classifier())
+    model = _tiny_classifier().double()
+    root = export_trial(trial, tmp_path / "deployment-bundle", model=model)
+    model.train()(torch.zeros(1, 3, 16, 16)).sum().backward()
     bundle = json.loads((root / "bundle.json").read_text())
     data = json.loads((trial / "data.json").read_text())
     assert bundle["categories"] == ["a", "b"]
@@ -200,6 +202,7 @@ def test_completed_trial_exports_selected_checkpoint(completed_trial, tmp_path):
 
 def test_trial_cli_exports_and_replays(configuration):
     path, config = configuration
+    (path.parent / "val/a/0.png").rename(path.parent / "val/a" / ("a" * 251 + ".png"))
     config["recipe"].update(arch="convnext_atto", epochs=1, train_crop_size=32, val_resize_size=36, val_crop_size=32)
     path.write_text(json.dumps(config))
     repository = Path(__file__).resolve().parents[1]

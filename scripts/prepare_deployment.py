@@ -83,7 +83,7 @@ def freeze_bundle(
     files = {path.relative_to(root).as_posix(): digest(path) for path in sorted(root.rglob("*")) if path.is_file()}
     for sample in (*samples, *calibration):
         if files[sample["path"]] != sample["sha256"]:
-            raise ValueError(f"Sample hash mismatch: {sample['path']}")
+            raise ValueError(f"Sample hash mismatch: {sample.get('id', sample['path'])}")
     provenance = {key: {"sha256": files[path], "path": path} for key, path in provenance_files.items()}
     if config_sha256 is not None:
         provenance["config_sha256"] = config_sha256
