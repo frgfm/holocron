@@ -68,10 +68,11 @@ lands.
 | torchvision MobileNetV3 Small | 1 | 20/200 | 20/200 | 2.34 ms | 2.85 ms | 86.7 MiB |
 
 Measured on an Apple M3 Pro with macOS 15.8.3 and ONNX Runtime 1.31.0.
-[Compact results and hashes](imagenette-workflow.json) include training time
-and training RSS. This fixed recipe, single seed, and small dataset measure
-integration only. Accuracy and runtime results apply to these selected weights
-and this machine.
+The [committed results](imagenette-workflow.json) combine the run's summary
+with revision and environment details and the separate batching benchmark below.
+MobileNet predicted the same class on all 200 validation images. Its 20/200 test
+score equals the chance baseline for these balanced splits. Replay confirms that
+ONNX preserves the selected model's behavior.
 
 For PyTorch scoring, use batches of four for MobileNet and one for ResNet.
 Five measured passes over the same 200 validation images followed one warmup

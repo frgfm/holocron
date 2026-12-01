@@ -117,29 +117,35 @@ def correct(model, batches):
     return sum(int((model(images).argmax(1) == labels).sum()) for images, labels in batches)
 
 
-def command(*argv, threads=1):
+def command(*argv, threads=1, check=True):
     argv = list(map(str, argv))
     limits = dict.fromkeys(("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS"), str(threads))
     env = {**os.environ, **limits}
     env.pop("PYTHONPATH", None)
     print(shlex.join([*(f"{key}={value}" for key, value in limits.items()), *argv]), flush=True)
-    subprocess.run(argv, env=env, check=True)  # noqa: S603
+    return subprocess.run(argv, env=env, check=check)  # noqa: S603
 
 
 def replay(output, name, bundle, runtime):
     destination = output / "replay" / name
-    command(runtime, bundle / "scripts/eval_deployment.py", bundle, destination)
-    (path,) = destination.glob("*/report.json")
+    completed = command(runtime, bundle / "scripts/eval_deployment.py", bundle, destination, check=False)
+    paths = list(destination.glob("*/report.json"))
+    if not paths:
+        completed.check_returncode()
+        raise ValueError(f"{name}: replay did not write a report")
+    (path,) = paths
     report = read(path)
-    case = report["cases"]["onnx-fp32"]
+    case = report["cases"].get("onnx-fp32", {})
+    for phase in ("probe", "accuracy", "timing-1", "timing-2"):
+        if phase not in case:
+            raise ValueError(f"{name}: missing replay {phase} result")
+        step = case[phase]
+        if step["status"] != "completed":
+            raise ValueError(f"{name}: replay {phase} {step['status']}: {step.get('error', 'no error details')}")
+    completed.check_returncode()
     accuracy = case["accuracy"]
     timing = [case["timing-1"], case["timing-2"]]
-    if (
-        not report["complete"]
-        or any(step["status"] != "completed" for step in (case["probe"], accuracy, *timing))
-        or accuracy["samples"] != SPLITS["val"]
-        or accuracy["source_agreement"] < 1.0
-    ):
+    if not report["complete"] or accuracy["samples"] != SPLITS["val"] or accuracy["source_agreement"] < 1.0:
         raise ValueError(f"{name}: incomplete replay or top-1 predictions differ from PyTorch")
     manifest = read(bundle / "bundle.json")
     return {

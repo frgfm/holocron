@@ -6,17 +6,15 @@
 """Freeze a small, class-balanced Imagenette train/validation/test comparison."""
 
 import argparse
-import os
 import random
 import shutil
-from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path
-from tempfile import TemporaryDirectory
 
 from torchvision.datasets import ImageFolder
 
 from holocron.experiments import imagefolder_manifest, write_json
+from scripts.prepare_deployment import stage_bundle
 
 SEED = 0
 
@@ -56,9 +54,7 @@ def prepare(source, destination):
         selected["val"].extend(val[:20])
         selected["test"].extend(val[20:])
 
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    with TemporaryDirectory(prefix="imagenette-comparison-", dir=destination.parent) as temporary:
-        staging = Path(temporary) / "subset"
+    with stage_bundle(destination) as staging:
         source_paths = {split: {} for split in selected}
         for split, records in selected.items():
             for path in records:
@@ -82,16 +78,6 @@ def prepare(source, destination):
             "source_paths": source_paths,
         }
         write_json(staging / "split-manifest.json", record)
-        if os.name == "nt":
-            staging.rename(destination)
-        else:
-            destination.mkdir()  # Reserve the path so POSIX rename cannot replace a competing empty directory.
-            try:
-                staging.rename(destination)
-            except BaseException:
-                with suppress(OSError):
-                    destination.rmdir()
-                raise
     return destination
 
 
