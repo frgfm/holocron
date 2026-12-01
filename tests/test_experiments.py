@@ -1,16 +1,26 @@
 import json
+import os
 import shutil
+import subprocess  # noqa: S404
+import sys
 from pathlib import Path
 
+import numpy as np
 import pytest
 import torch
 from PIL import Image
 from torch import nn
 from torchvision.datasets import ImageFolder
+from torchvision.transforms import v2 as T
 
-from holocron.experiments import Trial, imagefolder_manifest, sha256
+from holocron.experiments import Trial, evaluation_preprocessing, evaluation_transform, imagefolder_manifest, sha256
 from holocron.trainer import ClassificationTrainer
 from references.classification import experiment, train
+from scripts.export_trial import export_trial
+
+
+def _tiny_classifier():
+    return nn.Sequential(nn.BatchNorm2d(3), nn.AdaptiveAvgPool2d(1), nn.Flatten(), nn.Linear(3, 2))
 
 
 @pytest.fixture
@@ -41,11 +51,7 @@ def configuration(tmp_path, monkeypatch):
             "val_resize_size": 20,
         },
     }
-    monkeypatch.setattr(
-        train,
-        "get_model",
-        lambda *_args, **_kwargs: nn.Sequential(nn.AdaptiveAvgPool2d(1), nn.Flatten(), nn.Linear(3, 2)),
-    )
+    monkeypatch.setattr(train, "get_model", lambda *_args, **_kwargs: _tiny_classifier())
     return tmp_path / "experiment.json", config
 
 
@@ -142,6 +148,123 @@ def test_success_and_independent_reader(configuration, monkeypatch, scheduler):
         json.loads((path.parent / "warm-start/provenance.json").read_text())["initialization"]["sha256"]
         == model["checkpoint_sha256"]
     )
+
+
+@pytest.mark.parametrize("change", ["dtype", "lambda", "order", "fixed_resize", "normalization_order"])
+def test_evaluation_preprocessing_rejects_ambiguous_transforms(change):
+    transform = evaluation_transform(20, 16)
+    if change == "dtype":
+        transform.transforms[3].dtype = torch.float64
+    elif change == "lambda":
+        transform.transforms[4].transforms[0] = T.Lambda(lambda image: image.contiguous())
+    elif change == "fixed_resize":
+        transform.transforms[0] = T.Resize((20, 20))
+    elif change == "normalization_order":
+        transform.transforms[4].transforms.reverse()
+    else:
+        transform.transforms[1], transform.transforms[2] = transform.transforms[2], transform.transforms[1]
+    assert evaluation_preprocessing(transform) is None
+
+
+@pytest.fixture
+def completed_trial(configuration, monkeypatch):
+    path, config = configuration
+
+    def worsening_metrics(learner):
+        # Give each epoch distinct logits so the selected weights can be checked in the bundle.
+        with torch.no_grad():
+            learner.model[-1].weight.zero_()
+            learner.model[-1].bias.fill_(learner.epoch)
+        return {"val_loss": float(learner.epoch), "acc1": 0.5, "acc5": 0.0}
+
+    monkeypatch.setattr(ClassificationTrainer, "evaluate", worsening_metrics)
+    return path.parent / "trial", submit(path, config)["models"][0]
+
+
+def test_completed_trial_exports_selected_checkpoint(completed_trial, tmp_path):
+    trial, record = completed_trial
+    test_hashes = {path: sha256(path) for path in (tmp_path / "test").rglob("*.png")}
+    shutil.copyfile(tmp_path / "val/a/0.png", tmp_path / "val/a/late.png")
+    model = _tiny_classifier().double()
+    root = export_trial(trial, tmp_path / "deployment-bundle", model=model)
+    model.train()(torch.zeros(1, 3, 16, 16)).sum().backward()
+    bundle = json.loads((root / "bundle.json").read_text())
+    data = json.loads((trial / "data.json").read_text())
+    assert bundle["categories"] == ["a", "b"]
+    assert [(sample["id"], sample["label"], sample["sha256"]) for sample in bundle["samples"]] == [
+        (sample["path"], sample["class_index"], sample["sha256"]) for sample in data["splits"]["validation"]["samples"]
+    ]
+    assert (record["selected_epoch"], record["final_epoch"]) == (1, 2)
+    assert sha256(root / bundle["provenance"]["checkpoint"]["path"]) == record["checkpoint_sha256"]
+    np.testing.assert_array_equal(np.load(root / bundle["reference"], allow_pickle=False), np.ones((4, 2)))
+    assert {path: sha256(path) for path in test_hashes} == test_hashes
+
+
+def test_trial_cli_exports_and_replays(configuration):
+    path, config = configuration
+    (path.parent / "val/a/0.png").rename(path.parent / "val/a" / ("a" * 251 + ".png"))
+    config["recipe"].update(arch="convnext_atto", epochs=1, train_crop_size=32, val_resize_size=36, val_crop_size=32)
+    path.write_text(json.dumps(config))
+    repository = Path(__file__).resolve().parents[1]
+    trial, bundle = path.parent / "cli-trial", path.parent / "cli-bundle"
+    output = path.parent / "cli-replay"
+    for command in (
+        [sys.executable, "-m", "references.classification.experiment", str(path), str(trial)],
+        [sys.executable, str(repository / "scripts/export_trial.py"), str(trial), str(bundle)],
+        [sys.executable, str(bundle / "scripts/eval_deployment.py"), str(bundle), str(output)],
+    ):
+        result = subprocess.run(  # noqa: S603 -- exercise the documented CLI with generated local data
+            command,
+            cwd=repository,
+            env={**os.environ, "OMP_NUM_THREADS": "2"},
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=60,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+    report = json.loads(next(output.glob("*/report.json")).read_text())
+    assert report["complete"]
+    accuracy = report["cases"]["onnx-fp32"]["accuracy"]
+    assert accuracy["source_agreement"] == 1
+    assert accuracy["max_logit_difference"] < 1e-3
+
+
+@pytest.mark.parametrize("mutation", ["checkpoint", "image", "preprocessing", "changed-preprocessing", "running"])
+def test_export_rejects_changed_inputs_and_ambiguous_transforms(completed_trial, mutation, monkeypatch, tmp_path):
+    trial, selected = completed_trial
+    model = _tiny_classifier()
+    if mutation == "checkpoint":
+        checkpoint = trial / selected["checkpoint"]
+        checkpoint.write_bytes(checkpoint.read_bytes() + b"changed")
+        monkeypatch.setattr(torch, "load", lambda *_args, **_kwargs: pytest.fail("loaded an unverified checkpoint"))
+        error = "Selected checkpoint hash mismatch"
+    elif mutation == "image":
+        source = tmp_path / "val/a/0.png"
+        source.write_bytes(source.read_bytes() + b"changed")
+        error = "Validation image hash mismatch"
+        monkeypatch.setattr(model, "forward", lambda *_args: pytest.fail("ran inference on an unverified image"))
+    elif mutation in {"preprocessing", "changed-preprocessing"}:
+        provenance_path = trial / "provenance.json"
+        provenance = json.loads(provenance_path.read_text())
+        if mutation == "preprocessing":
+            provenance["evaluation_preprocessing"] = None
+            error = "Unsupported or ambiguous evaluation preprocessing"
+        else:
+            provenance["evaluation_preprocessing"]["resize"] += 1
+            error = "Unsupported or inconsistent evaluation preprocessing"
+        provenance_path.write_text(json.dumps(provenance))
+    else:
+        result_path = trial / "result.json"
+        record = json.loads(result_path.read_text())
+        record["state"] = "running"
+        result_path.write_text(json.dumps(record))
+        error = "Export requires a completed trial"
+
+    destination = tmp_path / "rejected"
+    with pytest.raises(ValueError, match=error):
+        export_trial(trial, destination, model=model)
+    assert not destination.exists()
 
 
 @pytest.mark.parametrize(

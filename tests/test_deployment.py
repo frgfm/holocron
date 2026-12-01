@@ -12,13 +12,12 @@ import numpy as np
 import onnx
 import onnxruntime as ort
 import pytest
-import torch
 from onnx import TensorProto, helper, numpy_helper
 from PIL import Image
-from torchvision.transforms import v2
 
+from holocron.experiments import evaluation_transform
 from scripts import eval_deployment as deployment
-from scripts.prepare_deployment import prepare
+from scripts.prepare_deployment import prepare, stage_bundle
 
 
 @pytest.fixture
@@ -93,14 +92,9 @@ def test_preprocessing_matches_torchvision_bilinear_recipe(shape):
     data = io.BytesIO()
     image.save(data, format="PNG")
     prep = {"input_shape": [1, 3, 8, 8], "resize": 9, "mean": [0.485, 0.456, 0.406], "std": [0.229, 0.224, 0.225]}
-    transform = v2.Compose([
-        v2.Resize(9),
-        v2.CenterCrop(8),
-        v2.ToImage(),
-        v2.ToDtype(torch.float32, scale=True),
-        v2.Normalize(prep["mean"], prep["std"]),
-    ])
-    np.testing.assert_array_equal(deployment.preprocess(data.getvalue(), prep)[0], transform(image).numpy())
+    expected = evaluation_transform(9, 8)(image).numpy()[None]
+    np.testing.assert_array_equal(deployment.preprocess(data.getvalue(), prep), expected)
+    np.testing.assert_array_equal(deployment.preprocess(image, prep), expected)
 
 
 def test_freeze_is_portable_and_repeatable(experiment, tmp_path):
@@ -289,6 +283,23 @@ def test_freeze_checks_copied_image_bytes(experiment, tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="hash mismatch"):
         prepare(experiment, tmp_path / "changed-copy")
     assert not (tmp_path / "changed-copy").exists()
+
+
+def test_stage_preserves_concurrent_empty_destination(tmp_path):
+    destination = tmp_path / "bundle"
+    with pytest.raises(FileExistsError), stage_bundle(destination):
+        destination.mkdir()
+    assert list(tmp_path.iterdir()) == [destination]
+
+
+def test_failed_publish_cleans_up_reservation(tmp_path, monkeypatch):
+    def fail_rename(*_args):
+        raise OSError("publication failed")
+
+    monkeypatch.setattr(Path, "rename", fail_rename)
+    with pytest.raises(OSError, match="publication failed"), stage_bundle(tmp_path / "bundle"):
+        pass
+    assert not list(tmp_path.iterdir())
 
 
 def test_checksum_fallback(tmp_path, monkeypatch):
