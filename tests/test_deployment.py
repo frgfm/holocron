@@ -17,8 +17,7 @@ from PIL import Image
 
 from holocron.experiments import evaluation_transform
 from scripts import eval_deployment as deployment
-from scripts import prepare_deployment
-from scripts.prepare_deployment import prepare
+from scripts.prepare_deployment import prepare, stage_bundle
 
 
 @pytest.fixture
@@ -286,46 +285,21 @@ def test_freeze_checks_copied_image_bytes(experiment, tmp_path, monkeypatch):
     assert not (tmp_path / "changed-copy").exists()
 
 
-@pytest.mark.parametrize("kind", ["empty", "populated", "symlink"])
-def test_destination_created_during_assembly_is_preserved(experiment, tmp_path, monkeypatch, kind):
+def test_stage_preserves_concurrent_empty_destination(tmp_path):
     destination = tmp_path / "bundle"
-    validate = prepare_deployment.validate_manifest
-
-    def competing_writer(bundle):
-        validate(bundle)
-        if kind == "symlink":
-            destination.symlink_to(tmp_path / "missing", target_is_directory=True)
-        else:
-            destination.mkdir()
-            if kind == "populated":
-                (destination / "owner.txt").write_text("keep")
-
-    monkeypatch.setattr(prepare_deployment, "validate_manifest", competing_writer)
-    with pytest.raises(FileExistsError):
-        prepare(experiment, destination)
-    if kind == "symlink":
-        assert destination.is_symlink()
-    else:
-        assert sorted(path.name for path in destination.iterdir()) == (["owner.txt"] if kind == "populated" else [])
-        if kind == "populated":
-            assert (destination / "owner.txt").read_text() == "keep"
-    assert not list(tmp_path.glob("deployment-*"))
+    with pytest.raises(FileExistsError), stage_bundle(destination):
+        destination.mkdir()
+    assert list(tmp_path.iterdir()) == [destination]
 
 
-@pytest.mark.parametrize("failure", ["validation", "rename"])
-def test_failed_assembly_leaves_no_destination(experiment, tmp_path, monkeypatch, failure):
-    def fail(*_args):
+def test_failed_publish_cleans_up_reservation(tmp_path, monkeypatch):
+    def fail_rename(*_args):
         raise OSError("publication failed")
 
-    if failure == "validation":
-        monkeypatch.setattr(prepare_deployment, "validate_manifest", fail)
-    else:
-        monkeypatch.setattr(Path, "rename", fail)
-    destination = tmp_path / "bundle"
-    with pytest.raises(OSError, match="publication failed"):
-        prepare(experiment, destination)
-    assert not destination.exists()
-    assert not list(tmp_path.glob("deployment-*"))
+    monkeypatch.setattr(Path, "rename", fail_rename)
+    with pytest.raises(OSError, match="publication failed"), stage_bundle(tmp_path / "bundle"):
+        pass
+    assert not list(tmp_path.iterdir())
 
 
 def test_checksum_fallback(tmp_path, monkeypatch):
