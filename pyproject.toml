@@ -62,7 +62,7 @@ training = [
 ]
 quality = [
     "ruff==0.17.6",
-    "ty==0.0.114",
+    "ty==0.0.115",
     "lint-my-headers==0.6.0",
     "types-tqdm",
     "types-Pillow",
