@@ -62,11 +62,11 @@ training = [
 ]
 quality = [
     "ruff==0.17.6",
-    "ty==0.0.115",
+    "ty==1.1.0",
     "lint-my-headers==0.6.0",
     "types-tqdm",
     "types-Pillow",
-    "prek==0.5.12",
+    "prek==0.6.0",
 ]
 scripts = [
     "onnx>=1.22.0,<2.0.0",
