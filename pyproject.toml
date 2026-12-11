@@ -9,7 +9,7 @@ description = "Modules, operations and models for computer vision in PyTorch"
 authors = [{name = "François-Guillaume Fernandez", email = "fg-feedback@protonmail.com"}]
 maintainers = [{ name = "François-Guillaume Fernandez", email = "fg-feedback@protonmail.com" }]
 readme = "README.md"
-requires-python = ">=3.11,<4"
+requires-python = ">=3.11.5,<4"
 license = {file = "LICENSE"}
 keywords = ["pytorch", "deep learning", "computer vision", "models"]
 classifiers = [
