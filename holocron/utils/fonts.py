@@ -6,8 +6,6 @@
 from functools import lru_cache
 from pathlib import Path
 
-from matplotlib import font_manager
-from matplotlib.ft2font import FT2Font
 from PIL import Image, ImageFont
 
 __all__ = ["find_fonts", "render_text"]
@@ -91,6 +89,10 @@ def find_fonts(text: str | None = None) -> tuple[str, ...]:
     """
     if text is not None and not isinstance(text, str):
         raise TypeError("text must be a string or None")
+
+    # Imported on use: matplotlib adds ~0.19 s to `import holocron`
+    from matplotlib import font_manager  # noqa: PLC0415
+    from matplotlib.ft2font import FT2Font  # noqa: PLC0415
 
     required_codepoints = {ord(char) for char in text or "" if not char.isspace()}
     font_paths = {str(entry.fname) for entry in font_manager.fontManager.ttflist}
