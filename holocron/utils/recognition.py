@@ -75,8 +75,9 @@ class CTCCodec:
 
 
 def _logadd(left: float, right: float) -> float:
-    high, low = max(left, right), min(left, right)
-    return high if low == -math.inf else high + math.log1p(math.exp(low - high))
+    if left < right:
+        left, right = right, left
+    return left if right == -math.inf else left + math.log1p(math.exp(right - left))
 
 
 def prefix_beam_decode(log_probabilities: np.ndarray, codec: CTCCodec, beam_width: int = 5, token_topk: int = 8) -> str:
@@ -99,16 +100,16 @@ def prefix_beam_decode(log_probabilities: np.ndarray, codec: CTCCodec, beam_widt
     if log_probabilities.ndim != 2 or log_probabilities.shape[1] != len(codec.alphabet) + 1:
         raise ValueError("log_probabilities must have shape (T, alphabet size + 1)")
     beams: dict[tuple[int, ...], tuple[float, float]] = {(): (0.0, -math.inf)}
-    for frame in log_probabilities:
-        top = np.argsort(frame[1:])[-token_topk:] + 1
+    # Sort all frames at once and work on Python floats: NumPy scalar access dominated the loop
+    tops = (np.argsort(log_probabilities[:, 1:], axis=1)[:, -token_topk:] + 1).tolist()
+    for frame, top in zip(log_probabilities.tolist(), tops, strict=True):
         candidates: dict[tuple[int, ...], tuple[float, float]] = {}
         for prefix, (blank, nonblank) in beams.items():
             total = _logadd(blank, nonblank)
             old_blank, old_nonblank = candidates.get(prefix, (-math.inf, -math.inf))
-            candidates[prefix] = (_logadd(old_blank, total + float(frame[0])), old_nonblank)
-            for raw_token in top:
-                token = int(raw_token)
-                score = float(frame[token])
+            candidates[prefix] = (_logadd(old_blank, total + frame[0]), old_nonblank)
+            for token in top:
+                score = frame[token]
                 repeated = bool(prefix) and prefix[-1] == token
                 if repeated:
                     old_blank, old_nonblank = candidates[prefix]
