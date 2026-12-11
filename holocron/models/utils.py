@@ -7,10 +7,9 @@ import json
 import logging
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any, TypeVar, cast
+from typing import TYPE_CHECKING, Any, TypeVar, cast
 
 import torch
-from huggingface_hub import DryRunFileInfo, hf_hub_download
 from torch import nn
 from torch.hub import load_state_dict_from_url
 from torchvision.transforms.functional import InterpolationMode
@@ -20,6 +19,9 @@ from holocron.nn import BlurPool2d
 
 from .checkpoints import Checkpoint, Dataset, Evaluation, LoadingMeta, Metric, PreProcessing, TrainingRecipe
 from .presets import IMAGENET, IMAGENETTE
+
+if TYPE_CHECKING:
+    from huggingface_hub import DryRunFileInfo
 
 __all__ = ["conv_sequence", "fuse_conv_bn", "load_pretrained_params", "model_from_hf_hub"]
 
@@ -172,10 +174,13 @@ def model_from_hf_hub(repo_id: str, **kwargs: Any) -> nn.Module:
     Returns:
         Model loaded with the checkpoint
     """
+    # Imported on use: the hub client adds ~0.35 s to `import holocron`
+    from huggingface_hub import hf_hub_download  # noqa: PLC0415
+
     # Pin the config and checkpoint to the same immutable revision.
     requested_revision = kwargs.pop("revision", None)
     info = cast(
-        DryRunFileInfo,
+        "DryRunFileInfo",
         hf_hub_download(repo_id, filename="config.json", revision=requested_revision, **{**kwargs, "dry_run": True}),
     )
     kwargs.pop("dry_run", None)

@@ -1,6 +1,7 @@
 from dataclasses import replace
 from types import SimpleNamespace
 
+import huggingface_hub
 import pytest
 import torch
 from PIL import Image
@@ -122,7 +123,7 @@ def test_remote_checkpoint_loading_is_safe(monkeypatch, tmp_path):
         return torch_load(path, **kwargs)
 
     monkeypatch.setitem(utils.models.__dict__, "test_model", lambda **_kwargs: model)
-    monkeypatch.setattr(utils, "hf_hub_download", download)
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", download)
     monkeypatch.setattr(utils.torch, "load", load_checkpoint)
 
     assert utils.model_from_hf_hub("owner/model", revision="main") is model
