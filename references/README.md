@@ -83,4 +83,4 @@ Refer to the [`./detection`](detection) folder
 
 Refer to the [`./recognition`](recognition) folder for a reproducible character-pretraining, CTC line-recognition, and synthetic-page OCR experiment.
 
-The [compact OCR recipe](recognition/COMPACT.md) trains a small English and French page reader on synthetic data and exports an offline CPU bundle. The [original document pipeline](recognition/DOCUMENTS.md) remains available for comparison.
+The [compact OCR recipe](recognition/COMPACT.md) trains a small English and French page reader on synthetic data and exports an offline CPU bundle.

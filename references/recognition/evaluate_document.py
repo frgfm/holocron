@@ -17,11 +17,10 @@ import torch
 from rapidfuzz.distance import Levenshtein
 from torchvision.ops import box_iou
 
-from references.classification._fonts import _sha256, resolve_font_records
-from references.recognition.data import inspect_fonts, split_fonts
-from references.recognition.documents import LAYOUTS, Document, Line, render_document
-from references.recognition.ocr import DocumentOCR, markdown
-from references.recognition.runtime import CompactOCR
+from references.classification._fonts import _sha256
+from references.recognition.documents import Document, Line
+from references.recognition.ocr import DocumentOCR
+from references.recognition.runtime import CompactOCR, markdown
 from references.recognition.synth_ocr import read_page, source_group
 from synthetic.documents.corpus import document
 
@@ -88,26 +87,6 @@ def summary(counts):
     }
 
 
-def synthetic_pages(args, engine):
-    records, _ = resolve_font_records(engine.codec.alphabet.replace(" ", ""), args.font_dir, args.manifest)
-    seen, held = split_fonts(inspect_fonts(records, engine.codec.alphabet), engine.metadata["held_out"])
-    trained = {(r["family"], r["sha256"]) for r in engine.metadata["fonts"]}
-    if {(r.family, _sha256(r.path)) for r in seen} != trained:
-        raise ValueError("training fonts do not match the checkpoint")
-    config = engine.metadata["configuration"]
-    if args.seed < config["seed"] + config["pages"] and args.seed + args.pages > config["seed"]:
-        raise ValueError("evaluation page seeds overlap training")
-    for index in range(args.pages):
-        layout = LAYOUTS[index % len(LAYOUTS)]
-        language = ("fr", "en")[index // len(LAYOUTS) % 2]
-        seed = args.seed + index
-        for degraded in (False, True):
-            page = render_document(
-                seen if args.seen else held, seed, layout=layout, language=language, degrade=degraded
-            )
-            yield f"{seed}-{'scan' if degraded else 'clean'}", page, ("degraded" if degraded else "clean")
-
-
 def external_pages(path, trained=()):
     # One record per synthetic page. Preserve unsupported characters in the
     # references so that lack of alphabet coverage counts as an error.
@@ -171,40 +150,29 @@ def evaluate(engine, pages, examples=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("checkpoint", type=Path)
-    inputs = parser.add_mutually_exclusive_group(required=True)
-    inputs.add_argument("--font-dir", type=Path)
-    inputs.add_argument("--jsonl", type=Path, help="independent synthetic pages with SYNTH-OCR line annotations")
-    parser.add_argument("--manifest", type=Path)
+    parser.add_argument("--jsonl", required=True, type=Path, help="held-out generated or SYNTH-OCR pages")
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--scan", action="store_true", help="normalize and deskew before page detection")
     parser.add_argument("--threads", type=int, default=3)
-    parser.add_argument("--seed", type=int, default=700000)
-    parser.add_argument("--pages", type=int, default=16, help="number of clean/degraded pairs")
-    parser.add_argument("--seen", action="store_true", help="use training fonts for development")
     parser.add_argument("--examples", type=Path)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     torch.set_num_threads(args.threads)
     if args.checkpoint.is_dir():
-        if not args.jsonl or args.device != "cpu":
+        if args.device != "cpu":
             parser.error("evaluate ONNX bundles on CPU with --jsonl")
         engine = CompactOCR(args.checkpoint, threads=args.threads, scan=args.scan)
         hashes = {p.name: _sha256(p) for p in args.checkpoint.glob("*.onnx")}
     else:
         engine = DocumentOCR(args.checkpoint, args.device, scan=args.scan)
         hashes = None
-    if args.jsonl:
-        source = {"jsonl_sha256": _sha256(args.jsonl)}
-        pages = external_pages(args.jsonl, engine.metadata.get("external_groups", ()))
-    else:
-        source = {"seed": args.seed, "pairs": args.pages, "split": "seen" if args.seen else "held_out"}
-        pages = synthetic_pages(args, engine)
+    pages = external_pages(args.jsonl, engine.metadata.get("external_groups", ()))
     results = evaluate(engine, pages, args.examples)
     report = {
         "checkpoint_sha256": engine.metadata["checkpoint_sha256"] if hashes else _sha256(args.checkpoint),
         "onnx_sha256": hashes,
         "parameters": engine.metadata["parameters"],
-        "source": source,
+        "source": {"jsonl_sha256": _sha256(args.jsonl)},
         "scan": args.scan,
         "results": results,
     }

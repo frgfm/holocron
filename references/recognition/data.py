@@ -134,7 +134,6 @@ class SyntheticTextDataset(Dataset):
         task="lines",
         max_length=24,
         deskew=False,
-        fit_ctc=False,
     ):
         if samples <= 0 or max_length <= 0 or not records:
             raise ValueError("samples, max_length, and fonts must be nonempty")
@@ -143,7 +142,6 @@ class SyntheticTextDataset(Dataset):
         self.records, self.codec, self.samples = records, codec, samples
         self.seed, self.augment, self.task, self.max_length = seed, augment, task, max_length
         self.deskew = deskew
-        self.fit_ctc = fit_ctc
         self.epoch = 0
         self.visible = codec.alphabet.replace(" ", "")
         self.families = {}
@@ -167,24 +165,11 @@ class SyntheticTextDataset(Dataset):
             character=self.task == "characters",
             deskew=self.deskew,
         )
-        if self.task == "lines" and self.fit_ctc:
-            image = ensure_alignment(image, text)
         return image, text
 
 
 def required_frames(text):
     return len(text) + sum(left == right for left, right in pairwise(text))
-
-
-def ensure_alignment(image, text):
-    # Narrow punctuation and adjacent repeats can need more CTC frames than
-    # the normalized render provides. Preserve every label and resample only those lines.
-    frames = required_frames(text)
-    if frames * 4 > image.shape[-1]:
-        image = torch.nn.functional.interpolate(
-            image.unsqueeze(0), size=(HEIGHT, 4 * frames), mode="bilinear", align_corners=False
-        ).squeeze(0)
-    return image
 
 
 def collate_lines(samples, *, multiple=4):

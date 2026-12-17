@@ -35,7 +35,6 @@ class Corpus:
             raise ValueError("generated manifest checksum mismatch")
         self.offsets = []
         self.sources = set()
-        self.supplement = []
         allowed = {record["family"] for record in self.recipe["fonts"]}
         if allowed.intersection(self.recipe["configuration"]["held_out"]):
             raise ValueError("training recipe includes a held-out family")
@@ -63,8 +62,6 @@ class Corpus:
         return count
 
     def _read(self, sample):
-        if isinstance(sample, Document):
-            return sample
         path, offset = sample
         with path.open("rb") as file:
             file.seek(offset)
@@ -85,7 +82,7 @@ class Corpus:
         if size < 1:
             raise ValueError("window size must be positive")
         while True:
-            samples = [*self.offsets, *self.supplement]
+            samples = self.offsets.copy()
             rng.shuffle(samples)
             for start in range(0, len(samples), size):
                 yield [self._read(sample) for sample in samples[start : start + size]]

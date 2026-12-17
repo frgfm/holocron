@@ -8,11 +8,9 @@
 import json
 import re
 
-import numpy as np
 from PIL import Image
 
 from references.classification._fonts import _sha256
-from references.recognition.documents import Document, Line
 
 
 def source_group(row):
@@ -62,27 +60,3 @@ def training_records(path, reserved, held_out):
         lines = json.loads(row["lines"]) if isinstance(row["lines"], str) else row["lines"]
         if lines and not any(line.get("font") in held_out for line in lines):
             yield pos, row, lines
-
-
-def training_pages(path, reserved, held_out):
-    from references.recognition.page_detection import normalize_scan  # noqa: PLC0415
-    from synthetic.imaging import inverse, project, rotation, warp  # noqa: PLC0415
-
-    for _, row, _ in training_records(path, reserved, held_out):
-        image, lines = read_page(path, row)
-        quads = np.array([line["quad"] for line in lines], np.float32)
-        vectors = quads[:, 1] - quads[:, 0]
-        angle = float(np.median(np.rad2deg(np.arctan2(vectors[:, 1], vectors[:, 0]))))
-        if abs(angle) > 0.05:
-            transform = rotation(image.size, angle)
-            image = Image.fromarray(warp(np.asarray(image), inverse(transform), image.size, border=None))
-            quads = project(quads, transform)
-        roles = {"table_cell": "cell", "page_number": "footer", "footer": "footer", "title": "title"}
-        labels = []
-        for line, quad in zip(lines, quads, strict=True):
-            left, top = quad.min(0).round().astype(int).tolist()
-            right, bottom = quad.max(0).round().astype(int).tolist()
-            if 0 <= left < right <= image.width and 0 <= top < bottom <= image.height:
-                labels.append(Line(line["text"], (left, top, right, bottom), roles.get(line["role"], "body")))
-        if len(labels) >= 2 and min(image.size) / max(image.size) >= 0.32:
-            yield source_group(row), Document(normalize_scan(image), labels, row["language"], row["document_type"])

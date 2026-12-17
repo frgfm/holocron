@@ -13,7 +13,7 @@ from synthetic.documents.lines import ALPHABET
 
 @torch.inference_mode()
 def test_aligned_decoder_preserves_detector_outputs():
-    detector = line_detector(compact=True).eval()
+    detector = line_detector().eval()
     images = [torch.rand(1, 1, h, w) for h, w in [(8, 24), (432, 160), (480, 160)]]
     reference = [detector(image) for image in images]
     align_decoder(detector)
@@ -26,8 +26,8 @@ def test_coreml_document_export(tmp_path):
     ct = pytest.importorskip("coremltools")
     checkpoint, bundle = tmp_path / "ocr.pth", tmp_path / "Models"
     models = {
-        "detector": line_detector(compact=True),
-        "reader": ConvCTCRecognizer(len(ALPHABET), compact=True),
+        "detector": line_detector(),
+        "reader": ConvCTCRecognizer(len(ALPHABET)),
         "layout": PairwiseLayout(len(PRINT_ROLES)),
     }
     meta = {

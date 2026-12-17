@@ -56,7 +56,7 @@ def calibration(corpus):
     pages = next(corpus.windows(rng))
     detector, reader = [], []
     for page in pages:
-        sample = detector_sample(page, 1280, compact=True)
+        sample = detector_sample(page, 1280)
         detector.append({"images": np.stack([patch(sample, rng)[:1] for _ in range(6)])})
         for quad in rng.choices(page.quads, k=6):
             a = fit(ink(rectified_strip(page.image, quad)))[0]
@@ -69,8 +69,6 @@ def calibration(corpus):
 
 def export(checkpoint, output, corpus=None):
     net = DocumentOCR(checkpoint)
-    if not net.compact:
-        raise ValueError("expected a compact document checkpoint")
     samples = {}
     if corpus is not None:
         data = Corpus(corpus)

@@ -44,7 +44,6 @@ pub fn regions(
     scores: PyBuffer<f32>,
     offsets: PyBuffer<f32>,
     size: Size,
-    compact: bool,
 ) -> PyResult<Vec<Region>> {
     let (w, h) = size;
     let n = indices.item_count();
@@ -64,11 +63,7 @@ pub fn regions(
     }
     let vote = |i: usize| {
         let x = offsets[i];
-        if compact {
-            8. * (x.max(0.) + (-x.abs()).exp().ln_1p()) as f64
-        } else {
-            x as f64
-        }
+        8. * (x.max(0.) + (-x.abs()).exp().ln_1p()) as f64
     };
     let mut out = Vec::new();
     let (mut stack, mut top, mut bottom) = (Vec::new(), Vec::new(), Vec::new());
@@ -91,12 +86,12 @@ pub fn regions(
             right = right.max(x + 1);
             // Preserve the detector's 2x2 raster order for tied lines.
             first = first.min((y / 2) * w + x / 2);
-            strong |= !compact || scores[k] >= 2.2;
+            strong |= scores[k] >= 2.2;
             top.push(y as f64 + 0.5 - vote(k));
             bottom.push(y as f64 + 0.5 + vote(n + k));
             true
         });
-        if strong && top.len() >= if compact { 9 } else { 5 } {
+        if strong && top.len() >= 9 {
             out.push((first, (left, right, median(&mut top), median(&mut bottom))));
         }
     }

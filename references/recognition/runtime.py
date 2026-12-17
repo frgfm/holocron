@@ -56,13 +56,7 @@ def table_cells(cells):
 
 
 def order_lines(lines, scores):
-    # Legacy checkpoints use the expected number of successors.
-    order = (
-        reading_order(scores)
-        if isinstance(scores, np.ndarray)
-        else scores.sigmoid().sum(-1).argsort(descending=True, stable=True).tolist()
-    )
-    ordered = [lines[i] for i in order]
+    ordered = [lines[i] for i in reading_order(scores)]
     result = []
     for is_table, group in groupby(ordered, key=lambda item: item.role == "cell"):
         items = list(group)
@@ -160,18 +154,18 @@ def original_box(box, inverse, size):
     return (*start.tolist(), *end.tolist())
 
 
-def decode_boxes(probability, offsets, size, threshold=0.5, *, compact=False, valid=None):
+def decode_boxes(probability, offsets, size, *, valid=None):
     h, w = valid or probability.shape
     sx, sy = size[0] / w, size[1] / h
     # Transfer only the sparse center pixels that vote for a line.
-    active = np.flatnonzero(probability >= threshold).astype(np.int32)
+    active = np.flatnonzero(probability >= -1.1).astype(np.int32)
     scores = probability.ravel()[active].astype(np.float32, copy=False)
     edges = np.asarray([plane.ravel()[active] for plane in offsets], np.float32)
-    votes = native.regions(active, scores, edges, probability.shape[::-1], compact)
+    votes = native.regions(active, scores, edges, probability.shape[::-1])
     boxes = []
     for x, right, top, bottom in votes:
         width = right - x
-        if compact and width < 0.4 * (bottom - top):
+        if width < 0.4 * (bottom - top):
             continue
         pad = (bottom - top) * 0.12
         box = (
@@ -215,15 +209,11 @@ def merge_fragments(gray, boxes):
     return list(merged.values())
 
 
-def rectified_strip(image, quad, *, rng=None):
+def rectified_strip(image, quad):
     points = np.array(quad, np.float32)
     sides = np.linalg.norm(points - np.roll(points, 1, axis=0), axis=1)
     w = max(1, round(float((sides[1] + sides[3]) / 2)))
     h = max(1, round(float((sides[0] + sides[2]) / 2)))
-    if rng is not None:
-        # Simulate imperfect detector corners during training only.
-        scale = min(h * 0.08, w * 0.06)
-        points += np.array([[rng.uniform(-scale, scale), rng.uniform(-scale, scale)] for _ in range(4)], np.float32)
     x, y = np.floor(points.min(0)).astype(int)
     end, base = np.ceil(points.max(0)).astype(int)
     # Crop first so a batch of short strings never copies a full page per string.
@@ -379,7 +369,7 @@ class CompactOCR:
         # Mask the padded fringe so the three planes stay contiguous.
         out = prediction[0]
         out[0, h:] = out[0, :, w:] = -np.inf
-        return decode_boxes(out[0], out[1:], gray.shape[::-1], threshold=-1.1, compact=True, valid=(h, w))
+        return decode_boxes(out[0], out[1:], gray.shape[::-1], valid=(h, w))
 
     def _layout(self, features):
         # Bound intermediate feature maps on dense pages. Interleave the

@@ -50,23 +50,15 @@ experiment below also evaluates real scans and multi-column layouts.
 
 ## Document recognition
 
-The [document OCR reference](https://github.com/frgfm/holocron/blob/main/references/recognition/DOCUMENTS.md)
-combines a small U-Net line detector with two additional models. `ConvCTCRecognizer`
-uses the line input and output shapes above. Pass `compact=True` to use a
-narrower encoder and temporal bottlenecks. `LineLayout` infers roles and
-reading order from normalized boxes. `PairwiseLayout` also uses six statistics
-computed from the recognized text. The [compact recipe](https://github.com/frgfm/holocron/blob/main/references/recognition/COMPACT.md)
-covers synthetic training, page assembly and CPU export.
+The [compact OCR recipe](https://github.com/frgfm/holocron/blob/main/references/recognition/COMPACT.md)
+combines a U-Net line detector with two additional models. `ConvCTCRecognizer`
+uses the line input and output shapes above. `PairwiseLayout` predicts roles and
+reading order from normalized boxes and six statistics computed from the recognized text.
 The [print data engine](https://github.com/frgfm/holocron/blob/main/synthetic/README.md)
 can replay a document through Rust, Pillow, Chromium and PDFium and project its
 annotations through a page-wide perspective transform.
 
 ::: holocron.models.recognition.conv_ctc.ConvCTCRecognizer
-    options:
-        members: no
-        show_bases: false
-
-::: holocron.models.recognition.layout.LineLayout
     options:
         members: no
         show_bases: false

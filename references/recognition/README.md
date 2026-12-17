@@ -6,8 +6,6 @@ Start with the [compact document reader](COMPACT.md) to train on synthetic Engli
 
 Use the [print data engine](../../synthetic/README.md) to generate annotated English and French documents, audit the labels and inspect the same page across renderers and acquisition conditions.
 
-For multi-column documents and tables, see [synthetic document OCR](DOCUMENTS.md). It trains a line detector, a convolutional reader and a layout model, then exports ordered JSON and Markdown.
-
 Measured accuracy, training histories, and error examples are in [RESULTS.md](RESULTS.md).
 
 This experiment extends [synthetic character classification](../classification/README.md#synthetic-character-classification) with a shared visual backbone, character pretraining, variable-width line recognition, and page transcription. It is a reproducible research reference, using only existing Holocron dependencies. It does not download pretrained OCR weights or use a dictionary to correct predictions.

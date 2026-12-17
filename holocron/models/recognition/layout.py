@@ -8,43 +8,7 @@
 import torch
 from torch import Tensor, nn
 
-__all__ = ["LineLayout", "PairwiseLayout"]
-
-
-class LineLayout(nn.Module):
-    """Classify lines and predict pairwise reading order from normalized boxes.
-
-    Args:
-        num_classes: number of semantic roles for each text line
-
-    Each page is an unordered set of rectangles in left, top, right, bottom
-    order with coordinates relative to the page width and height. The output
-    contains role logits (N, C) and antisymmetric order logits (N, N).
-    A positive entry (i, j) means line i should precede line j.
-    """
-
-    def __init__(self, num_classes: int) -> None:
-        super().__init__()
-        if num_classes <= 0:
-            raise ValueError("num_classes must be positive")
-        self.embed = nn.Linear(6, 48)
-        self.context = nn.TransformerEncoder(
-            nn.TransformerEncoderLayer(48, 4, 96, dropout=0.05, batch_first=True),
-            num_layers=2,
-            enable_nested_tensor=False,
-        )
-        self.roles = nn.Linear(48, num_classes)
-        self.order = nn.Linear(48, 48)
-
-    def forward(self, boxes: Tensor) -> tuple[Tensor, Tensor]:
-        if boxes.ndim != 2 or boxes.shape[1] != 4 or boxes.shape[0] == 0:
-            raise ValueError("expected boxes with shape (N, 4) and at least one line")
-        width, height = (boxes[:, 2:] - boxes[:, :2]).unbind(-1)
-        features = torch.cat((boxes, width[:, None], height[:, None] * 40), dim=1)
-        encoded = self.context(self.embed(features).unsqueeze(0)).squeeze(0)
-        first, second = self.order(encoded).chunk(2, dim=-1)
-        scores = first @ second.T
-        return self.roles(encoded), scores - scores.T
+__all__ = ["PairwiseLayout"]
 
 
 class PairwiseLayout(nn.Module):

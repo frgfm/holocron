@@ -48,7 +48,7 @@ Export keeps one PNG write in flight. The capture stage applies blur and noise i
 - **Volume** is source count times selected renderers times explicit captures. A fixed seed denotes a source index. With the same configuration, starting at seed 100 for 50 sources reproduces indices 100 through 149 of a run starting at zero. Use distinct seed ranges for shards. The Python iterator `synthetic.documents.variants` consumes inspected font records and yields one image and label dictionary at a time.
 - **Splits** keep all styles of a family together. Use disjoint seed ranges as well. The default holdout consists of Noto Serif and Ubuntu. `--split held` renders only held-out families. Training rejects a held corpus. Evaluation checks source IDs against the checkpoint so a scan cannot test a model trained on the same clean source.
 
-## Reproduce the multi-renderer experiment
+## Compare renderers on held-out pages
 
 The browser backends require optional packages and a local Chromium executable. The following commands use Bash or Zsh. Keep the same font lists and order across runs. For exact pixel comparisons also keep the Python, platform, font rasterizer and browser versions fixed.
 
@@ -72,36 +72,13 @@ uv run --no-sync python -m synthetic.documents.audit "$run/evaluation/pages.json
 uv run --no-sync python -m synthetic.documents.review "$run/evaluation/pages.jsonl"
 ```
 
-For the recorded run, start from the [synthetic 24-character reader](../references/recognition/DOCUMENTS.md#train-from-scratch). Omitting `--reader` starts the reader from random weights. The page detector and layout model always start from random weights.
+To train the [compact model](../references/recognition/COMPACT.md#train-export-and-evaluate) on this corpus, use the same font directory. The trainer checks the font hashes and reads 16 pages at a time. Evaluate on the held-out manifest to compare accuracy across renderers and capture modes.
 
 ```sh
-uv run --no-sync python -m references.recognition.train_document \
-  --corpus "$run/learning/pages.jsonl" --reader checkpoints/ocr/medium/best.pth \
-  --output-dir "$run/print"
+uv run --no-sync python -m references.recognition.train_document --font-dir "$run/fonts" \
+  --corpus "$run/learning/pages.jsonl" --output-dir "$run/print"
 uv run --no-sync python -m references.recognition.evaluate_document "$run/print/ocr.pth" \
   --scan --jsonl "$run/evaluation/pages.jsonl" --output "$run/print/evaluation.json"
-```
-
-Training keeps byte offsets in memory, shuffles pages and decodes windows of 16 at a time. Detector patches use the actual top and bottom edges of slanted lines. Layout training shuffles and perturbs axis-aligned boxes with the same reading-order targets as the baseline. Reader training samples width buckets, jitters line corners and rectifies the crops. The number of optimizer updates controls how much of a large corpus is visited.
-
-To mix in the 133 eligible Pleias pages, first run the [three SYNTH-OCR preparation commands](../references/recognition/DOCUMENTS.md#add-a-second-source-of-synthetic-documents). The optional supplement stays in memory. Keep the two reserved manifests separate from training.
-
-```sh
-uv run --no-sync python -m references.recognition.train_document \
-  --corpus "$run/learning/pages.jsonl" --reader checkpoints/ocr/medium/best.pth \
-  --synth-ocr checkpoints/ocr/pleias-train/pages.jsonl \
-  --reserve checkpoints/ocr/pleias-dev/pages.jsonl checkpoints/ocr/pleias/pages.jsonl \
-  --output-dir "$run/blend"
-
-# Limit the cross-renderer comparison to scanned PDF output.
-jq -c 'select(.renderer == "pdf" and .capture == "scan")' \
-  "$run/evaluation/pages.jsonl" > "$run/evaluation/pdf-scan.jsonl"
-for model in print blend; do
-  uv run --no-sync python -m references.recognition.evaluate_document "$run/$model/ocr.pth" \
-    --scan --jsonl "$run/evaluation/pdf-scan.jsonl" --output "$run/$model/pdf.json"
-  uv run --no-sync python -m references.recognition.evaluate_document "$run/$model/ocr.pth" \
-    --scan --jsonl checkpoints/ocr/pleias/pages.jsonl --output "$run/$model/transfer.json"
-done
 ```
 
 ## Output contract
@@ -116,7 +93,7 @@ done
 
 The evaluation reports full-page CER, axis-aligned crop CER and rectified crop CER separately. The last two use known annotations. Inference on an unknown document has access only to pixels.
 
-## Measured pilot
+## Historical format 1 pilot
 
 The [measurement archive](https://github.com/user-attachments/files/36503454/Holocron-OCR-measurements.zip) includes raw counts and SHA-256 hashes. The local baseline used 256 images from the four-layout generator. The print run used 112 source pages from the seven layouts here, each rendered with Pillow and Chromium. It sampled 49 training font families. Each mixed run added the same 133 SYNTH-OCR pages. The four checkpoints share the same 644,545-parameter architecture, initial line reader and optimizer step counts. The new recipe also changes line rectification, detector targets and sampling, so this comparison measures the combined effect.
 

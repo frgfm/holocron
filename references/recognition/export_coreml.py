@@ -45,8 +45,6 @@ def export(checkpoint: Path, output: Path) -> None:
     if output.exists() or output.is_symlink():
         raise FileExistsError(output)
     net = DocumentOCR(checkpoint)
-    if not net.compact:
-        raise ValueError("expected a compact document checkpoint")
     align_decoder(net.detector)
 
     batch = ct.RangeDim(1, 16, default=1)

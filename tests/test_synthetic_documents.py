@@ -13,9 +13,8 @@ from references.recognition.data import inspect_fonts
 from references.recognition.documents import DOCUMENT_ALPHABET
 from references.recognition.evaluate_document import external_pages
 from references.recognition.ocr import DocumentOCR
-from references.recognition.page_detection import UNIT, patch
 from references.recognition.runtime import CompactOCR, rectified_strip
-from references.recognition.synth_ocr import training_pages
+from references.recognition.synth_ocr import training_records
 from synthetic.documents import __main__ as exporter
 from synthetic.documents.audit import audit, check_geometry, check_text
 from synthetic.documents.capture import capture
@@ -70,17 +69,6 @@ def test_determinism_independent_of_batches_and_modes(records):
         next(variants(records, 0, 1, captures=("scan", "scan")))
 
 
-def test_slanted_line_mask_moves_with_the_baseline():
-    gray = np.full((160, 320), 255, np.uint8)
-    quad = np.array([[[10, 18], [310, 78], [310, 98], [10, 38]]])
-    sample = patch((gray, quad), random.Random(12))  # noqa: S311
-    assert sample[1, 30, 20]
-    assert not sample[1, 30, 300]
-    assert sample[1, 86, 300]
-    assert not sample[1, 86, 20]
-    assert UNIT * sample[2:, 30, 20].sum() == pytest.approx(20)
-
-
 def _export_splits(records, tmp_path):
     fonts = tmp_path / "fonts"
     fonts.mkdir()
@@ -116,15 +104,14 @@ def _export_splits(records, tmp_path):
     return fonts
 
 
-@pytest.mark.parametrize("compact", [False, True])
-def test_pipeline_and_holdout_guards(records, tmp_path, compact):
+def test_pipeline_and_holdout_guards(records, tmp_path):
     fonts = _export_splits(records, tmp_path)
     train = tmp_path / "train" / "pages.jsonl"
     held = tmp_path / "held" / "pages.jsonl"
     with pytest.raises(ValueError, match="held-out"):
         Corpus(held)
     with pytest.raises(ValueError, match="held-out"):
-        next(training_pages(held, [], []))
+        next(training_records(held, [], []))
     corpus = Corpus(train)
     with pytest.raises(ValueError, match="source group"):
         next(external_pages(held, corpus.sources))
@@ -136,11 +123,11 @@ def test_pipeline_and_holdout_guards(records, tmp_path, compact):
     page = next(corpus.windows(random.Random(8), size=1))[0]  # noqa: S311
     assert page.quads
     assert sum(line.role == "cell" for line in page.lines) > 0
-    corpus.supplement.append(page)
-    window = next(corpus.windows(random.Random(8)))  # noqa: S311
-    assert len(window) == 5
-    assert any(p is page for p in window)
     args = train_document.get_parser().parse_args([
+        "--font-dir",
+        str(fonts),
+        "--refine-steps",
+        "1",
         "--corpus",
         str(train),
         "--output-dir",
@@ -156,22 +143,18 @@ def test_pipeline_and_holdout_guards(records, tmp_path, compact):
         "--threads",
         "1",
     ])
-    if compact:
-        args.compact = fonts
-        args.refine_steps = 1
     train_document.main(args)
     engine = DocumentOCR(tmp_path / "net" / "ocr.pth")
     assert engine.metadata["corpus_sha256"] == corpus.recipe["pages_sha256"]
     assert set(engine.metadata["external_groups"]) == corpus.sources
     assert len(engine.recognize(page.image, [page.lines[0].box], quads=page.quads[:1])) == 1
-    if compact:
-        assert engine.metadata["history"][-1]["stage"] == "refine"
-        with pytest.raises(ValueError, match="held-out"):
-            corpus.include(held, [])
-        export.export(args.output_dir / "ocr.pth", tmp_path / "bundle")
-        runtime = CompactOCR(tmp_path / "bundle")
-        boxes = [line.box for line in page.lines[:5]]
-        assert runtime.recognize(page.image, boxes, batch_size=3) == engine.recognize(page.image, boxes, batch_size=3)
+    assert engine.metadata["history"][-1]["stage"] == "refine"
+    with pytest.raises(ValueError, match="held-out"):
+        corpus.include(held, [])
+    export.export(args.output_dir / "ocr.pth", tmp_path / "bundle")
+    runtime = CompactOCR(tmp_path / "bundle")
+    boxes = [line.box for line in page.lines[:5]]
+    assert runtime.recognize(page.image, boxes, batch_size=3) == engine.recognize(page.image, boxes, batch_size=3)
     image_path = train.parent / json.loads(train.read_text().splitlines()[0])["image"]
     image_path.write_bytes(b"damage")
     with pytest.raises(ValueError, match="checksum"):

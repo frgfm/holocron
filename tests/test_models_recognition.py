@@ -76,9 +76,8 @@ def test_public_unicode_codec_and_decoder_use_the_same_alphabet():
         prefix_beam_decode(probabilities[:, :4].numpy(), codec)
 
 
-@pytest.mark.parametrize("compact", [False, True])
-def test_convolutional_reader_backpropagates_through_repeated_characters(compact):
-    model = recognition.ConvCTCRecognizer(3, compact=compact)
+def test_convolutional_reader_backpropagates_through_repeated_characters():
+    model = recognition.ConvCTCRecognizer(3)
     lengths = torch.tensor([8, 5])
     log_probs = model(torch.rand(2, 1, 32, 32), lengths)
     assert log_probs.shape == (8, 2, 4)
@@ -90,12 +89,9 @@ def test_convolutional_reader_backpropagates_through_repeated_characters(compact
     assert model.context[0][0].weight.grad.abs().sum() > 0
 
 
-@pytest.mark.parametrize("layout", [recognition.LineLayout, recognition.PairwiseLayout])
-def test_layout_is_equivariant_to_line_permutation(layout):
-    net = layout(4).eval()
-    boxes = torch.tensor([[0.2, 0.03, 0.75, 0.06], [0.1, 0.2, 0.4, 0.22], [0.6, 0.15, 0.8, 0.17]])
-    if layout is recognition.PairwiseLayout:
-        boxes = torch.cat((boxes, torch.rand(3, 6)), 1)
+def test_layout_is_equivariant_to_line_permutation():
+    net = recognition.PairwiseLayout(4).eval()
+    boxes = torch.rand(3, 10)
     boxes.requires_grad_()
     roles, scores = net(boxes)
     assert roles.shape == (3, 4)
@@ -109,4 +105,4 @@ def test_layout_is_equivariant_to_line_permutation(layout):
     with pytest.raises(ValueError, match="line"):
         net(boxes[:0])
     with pytest.raises(ValueError, match="positive"):
-        layout(0)
+        recognition.PairwiseLayout(0)

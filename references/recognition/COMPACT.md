@@ -16,7 +16,7 @@ uv run --no-sync python -m references.recognition.runtime "$run/v2/release/int8"
 
 The command prints Markdown and saves ordered text, boxes, roles and table coordinates. Use `--body-only` to omit running headers and footers in Markdown. The JSON `text` and `lines` always retain the complete transcript. Omit `--scan` on upright digital images.
 
-In Python, call `CompactOCR(directory, scan=True)` from `references.recognition.runtime` on a Pillow image. To use a PyTorch checkpoint, pass `ocr.pth` to the same command or load `DocumentOCR` from `references.recognition.ocr`. The latter also reads [format 1 checkpoints](DOCUMENTS.md).
+In Python, call `CompactOCR(directory, scan=True)` from `references.recognition.runtime` on a Pillow image. To use a PyTorch checkpoint, pass `ocr.pth` to the same command or load `DocumentOCR` from `references.recognition.ocr`. The current reader loads format 2 checkpoints. For the original format 1 experiments, use the [archived training and inference instructions](https://github.com/frgfm/Holocron/blob/915b003332c382a05b67497c9c6838a96e9ca547/references/recognition/DOCUMENTS.md) with that revision.
 
 ## Next steps
 
@@ -63,7 +63,7 @@ python -m references.recognition.prepare_synth_ocr "$run/v2/train" --offset 3000
 ## Train, export and evaluate
 
 ```sh
-python -m references.recognition.train_document --compact "$run/engine/fonts" \
+python -m references.recognition.train_document --font-dir "$run/engine/fonts" \
   --corpus "$run/v2/rust/pages.jsonl" --synth-ocr "$run/v2/train/pages.jsonl" \
   --reserve "$run/pleias-dev/pages.jsonl" "$run/pleias/pages.jsonl" "$run/v2/test/pages.jsonl" \
   --reader-steps 125000 --refine-steps 18000 --device auto --detector-device cpu --detector-threads 2 \
