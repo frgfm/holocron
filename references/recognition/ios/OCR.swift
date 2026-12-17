@@ -27,18 +27,19 @@ struct OCR {
         }
     }
 
-    private let detector, reader, layout: MLModel
+    private static let edge = 1536
+    private static let bandHeight = 384
+    private let detectors: [MLModel]
+    private let reader, layout: MLModel
     private let alphabet: [Character]
     private let roles: [String]
 
-    init(directory: URL, units: MLComputeUnits = .all) throws {
-        func load(_ name: String, _ devices: MLComputeUnits) throws -> MLModel {
+    init(directory: URL, units: MLComputeUnits = .cpuOnly) async throws {
+        @Sendable func load(_ name: String) async throws -> MLModel {
             let config = MLModelConfiguration()
-            config.computeUnits = devices
-            return try MLModel(
-                contentsOf: directory.appendingPathComponent(name + ".mlmodelc"),
-                configuration: config
-            )
+            config.computeUnits = name == "layout" ? .cpuOnly : units
+            return try await MLModel.load(contentsOf: directory.appendingPathComponent(name + ".mlmodelc"),
+                                          configuration: config)
         }
         let info = try JSONDecoder().decode(
             Metadata.self,
@@ -47,9 +48,12 @@ struct OCR {
         guard !info.alphabet.isEmpty, !info.roles.isEmpty else { throw Failure.model }
         alphabet = Array(info.alphabet)
         roles = info.roles
-        detector = try load("detector", units)
-        reader = try load("reader", units)
-        layout = try load("layout", .cpuOnly)
+        // Each instance reuses its band's shape across frames. All share the
+        // same compiled weights on disk. Keep the CPU path for consistent scores.
+        async let lines = load("reader")
+        async let order = load("layout")
+        detectors = try await Self.concurrent(Self.bands(height: Self.edge)) { _ in try await load("detector") }
+        (reader, layout) = try await (lines, order)
     }
 
     private func tensor<T: MLShapedArrayScalar>(_ data: [T], _ shape: [Int]) throws -> MLMultiArray {
@@ -61,11 +65,13 @@ struct OCR {
     }
 
     private func predict(_ model: MLModel, _ inputs: [String: MLMultiArray],
-                         _ names: String...) throws -> [[Float]]
+                         _ names: String...) async throws -> [[Float]]
     {
-        try autoreleasepool {
-            let result = try model.prediction(from: MLDictionaryFeatureProvider(dictionary: inputs))
-            return try names.map { name in
+        try Task.checkCancellation()
+        let result = try await model.prediction(from: MLDictionaryFeatureProvider(dictionary: inputs))
+        try Task.checkCancellation()
+        return try autoreleasepool {
+            try names.map { name in
                 guard let array = result.featureValue(for: name)?.multiArrayValue else { throw Failure.model }
                 // Core ML can align rows. Fall back to the strided view for non-contiguous results.
                 var count = 1
@@ -95,11 +101,11 @@ struct OCR {
     }
 
     // Find the angle that concentrates horizontal edges on the fewest rows.
-    func straighten(_ image: CGImage) throws -> CGImage {
+    func straighten(_ image: CGImage) async throws -> CGImage {
         let w = 48, h = 768
         let a = try pixels(image, width: w, height: h)
         let ratio = Double(image.width) * Double(h) / Double(image.height * w)
-        func score(_ k: Int) -> Double {
+        @Sendable func score(_ k: Int) -> Double {
             let slope = Double(k) * Double.pi / 1440 * ratio
             let offsets = (0 ..< w).map { Int((slope * Double($0 - w / 2)).rounded()) }
             var energy = 0.0
@@ -115,13 +121,11 @@ struct OCR {
             }
             return energy
         }
-        let base = score(0)
-        var best = base, angle = 0
-        for k in -24 ... 24 {
-            let value = score(k)
-            if value > best { best = value; angle = k }
-        }
-        guard best > base * 1.015 else { return image }
+        let angles = Array(-24 ... 24)
+        let scores = try await Self.concurrent(angles, transform: score)
+        guard let best = scores.indices.max(by: { scores[$0] < scores[$1] }),
+              scores[best] > scores[angles.count / 2] * 1.015 else { return image }
+        let angle = angles[best]
         let width = image.width, height = image.height
         guard let ctx = CGContext(
             data: nil,
@@ -141,78 +145,169 @@ struct OCR {
         return ctx.makeImage() ?? image
     }
 
-    private func detect(_ image: CGImage) throws -> [CGRect] {
-        let scale = 1536.0 / Double(max(image.width, image.height))
+    // Partition small items into a bounded number of tasks. Reassemble
+    // in input order so completion order never changes the transcript.
+    private static func concurrent<Input: Sendable, Output: Sendable>(
+        _ values: [Input], limit: Int = 6,
+        transform: @Sendable @escaping (Input) async throws -> Output
+    ) async throws -> [Output] {
+        guard !values.isEmpty else { return [] }
+        let n = min(values.count, limit)
+        return try await withThrowingTaskGroup(of: (Int, [Output]).self) { tasks in
+            for i in 0 ..< n {
+                tasks.addTask {
+                    var chunk: [Output] = []
+                    for j in i * values.count / n ..< (i + 1) * values.count / n {
+                        try Task.checkCancellation()
+                        let value = try await transform(values[j])
+                        chunk.append(value)
+                    }
+                    return (i, chunk)
+                }
+            }
+            var parts = [[Output]](repeating: [], count: n)
+            for try await (i, chunk) in tasks {
+                parts[i] = chunk
+            }
+            return parts.flatMap { $0 }
+        }
+    }
+
+    private static func bands(height: Int) -> [Range<Int>] {
+        stride(from: 0, to: height, by: bandHeight).map { $0 ..< min($0 + bandHeight, height) }
+    }
+
+    private static let ink: [Float] = (0 ... 255).map { 1 - Float($0) / 255 }
+
+    private func detect(_ image: CGImage) async throws -> [CGRect] {
+        let scale = Double(Self.edge) / Double(max(image.width, image.height))
         let w = max(1, Int((Double(image.width) * scale).rounded()))
         let h = max(1, Int((Double(image.height) * scale).rounded()))
         let width = (w + 7) / 8 * 8, height = (h + 7) / 8 * 8
         let gray = try pixels(image, width: w, height: h)
-        let size = width * height
-        var input = [Float](repeating: 0, count: size)
-        for y in 0 ..< h {
-            for x in 0 ..< w {
-                input[y * width + x] = 1 - Float(gray[y * w + x]) / 255
-            }
-        }
-        // Read overlapping bands. Discard the halo so seams never split components.
-        var map = [Float](repeating: 0, count: 3 * size)
-        let step = 384
-        for start in stride(from: 0, to: height, by: step) {
-            try Task.checkCancellation()
-            let end = min(start + step, height)
-            let first = max(0, start - 48), last = min(height, end + 48)
-            try autoreleasepool {
-                let images = try tensor(
-                    Array(input[first * width ..< last * width]),
-                    [1, 1, last - first, width]
-                )
-                let output = try predict(detector, ["images": images], "regions")[0]
-                guard output.count == 3 * width * (last - first) else { throw Failure.model }
-                for c in 0 ..< 3 {
-                    let i = width * (c * height + start), j = width * (c * (last - first) + start - first),
-                        count = (end - start) * width
-                    map.replaceSubrange(i ..< i + count, with: output[j ..< j + count])
+        // Keep 48 rows of context at each seam, then join the cores
+        // before grouping connected pixels. Completion order is irrelevant.
+        let bands = Self.bands(height: height)
+        let outputs = try await Self.concurrent(bands) { [self] band in
+            let rows = max(0, band.lowerBound - 48) ..< min(height, band.upperBound + 48)
+            let input = try MLMultiArray(shape: [1, 1, NSNumber(value: rows.count), NSNumber(value: width)],
+                                         dataType: .float32)
+            try input.withUnsafeMutableBytes { raw, strides in
+                guard strides[3] == 1 else { throw Failure.model }
+                let dst = raw.bindMemory(to: Float.self)
+                for (i, y) in rows.enumerated() {
+                    let row = i * strides[2], columns = y < h ? w : 0
+                    for x in 0 ..< columns { dst[row + x] = Self.ink[Int(gray[y * w + x])] }
+                    for x in columns ..< width { dst[row + x] = 0 }
                 }
             }
+            let model = detectors[band.lowerBound / Self.bandHeight]
+            let output = try await predict(model, ["images": input], "regions")[0]
+            guard output.count == 3 * width * rows.count else { throw Failure.model }
+            return (rows, output)
         }
+        let size = width * height
+        var map = [Float](repeating: 0, count: 3 * size)
+        for (band, (rows, output)) in zip(bands, outputs) {
+            let count = band.count * width
+            for c in 0 ..< 3 {
+                let i = c * size + band.lowerBound * width
+                let j = (c * rows.count + band.lowerBound - rows.lowerBound) * width
+                map.replaceSubrange(i ..< i + count, with: output[j ..< j + count])
+            }
+        }
+        return try await boxes(&map, stride: width, width: w, height: h, image: image)
+    }
+
+    private func boxes(_ map: inout [Float], stride width: Int, width w: Int, height h: Int,
+                       image: CGImage) async throws -> [CGRect] {
+        let size = map.count / 3
         let sx = Double(image.width) / Double(w), sy = Double(image.height) / Double(h)
-        var boxes: [CGRect] = []
+        var components: [(left: Int, right: Int, pixels: [Int])] = []
         // Eight-connected center strips vote for the upper and lower edges.
         for start in 0 ..< size where map[start] >= -1.1 && start % width < w && start / width < h {
-            var pending = [start], strong = map[start] >= 2.2
-            map[start] = -.infinity
-            var left = w, right = 0, top = [Float](), bottom = [Float]()
+            var pending = [start], strong = false
+            var left = w, right = 0, indices = [Int]()
+            // Flood contiguous spans instead of pushing all eight neighbours per pixel.
             while let i = pending.popLast() {
-                let x = i % width, y = i / width
-                left = min(left, x); right = max(right, x + 1)
-                top.append(Float(y) + 0.5 - 8 * log1p(exp(map[size + i])))
-                bottom.append(Float(y) + 0.5 + 8 * log1p(exp(map[2 * size + i])))
-                for row in max(0, y - 1) ... min(h - 1, y + 1) {
-                    for col in max(0, x - 1) ... min(w - 1, x + 1) {
-                        let j = row * width + col
-                        if map[j] >= -1.1 {
-                            strong = strong || map[j] >= 2.2
-                            map[j] = -.infinity
-                            pending.append(j)
-                        }
+                if map[i] < -1.1 { continue }
+                let y = i / width, row = y * width
+                var lo = i, hi = i + 1
+                while lo > row, map[lo - 1] >= -1.1 { lo -= 1 }
+                while hi < row + w, map[hi] >= -1.1 { hi += 1 }
+                left = min(left, lo - row); right = max(right, hi - row)
+                for k in lo ..< hi {
+                    strong = strong || map[k] >= 2.2
+                    map[k] = -.infinity
+                    indices.append(k)
+                }
+                for other in max(0, y - 1) ... min(h - 1, y + 1) where other != y {
+                    let offset = (other - y) * width
+                    var inside = false
+                    for j in max(row, lo - 1) + offset ..< min(row + w, hi + 1) + offset {
+                        let active = map[j] >= -1.1
+                        if active && !inside { pending.append(j) }
+                        inside = active
                     }
                 }
             }
-            guard strong, top.count >= 9 else { continue }
-            func median(_ a: [Float]) -> Double {
-                let sorted = a.sorted()
-                return Double(sorted[(a.count - 1) / 2] + sorted[a.count / 2]) / 2
+            if strong, indices.count >= 9 { components.append((left, right, indices)) }
+        }
+        return try await Self.concurrent(components) { [data = map] item -> CGRect? in
+            let (left, right, indices) = item
+            var top = [Float](), bottom = [Float]()
+            top.reserveCapacity(indices.count); bottom.reserveCapacity(indices.count)
+            for k in indices {
+                let cy = Float(k / width) + 0.5
+                top.append(cy - 8 * log1p(exp(data[size + k])))
+                bottom.append(cy + 8 * log1p(exp(data[2 * size + k])))
             }
-            let t = median(top), b = median(bottom), pad = (b - t) * 0.12
-            guard t.isFinite, b.isFinite, b > t, Double(right - left) >= 0.4 * (b - t) else { continue }
+            let t = Self.median(&top), b = Self.median(&bottom), pad = (b - t) * 0.12
+            guard t.isFinite, b.isFinite, b > t, Double(right - left) >= 0.4 * (b - t) else { return nil }
             let x0 = max(0, ((Double(left) - pad) * sx).rounded()), x1 = min(
                 Double(image.width),
                 ((Double(right) + pad) * sx).rounded()
             )
             let y0 = max(0, (t * sy).rounded()), y1 = min(Double(image.height), (b * sy).rounded())
-            if y1 > y0, x1 > x0 { boxes.append(CGRect(x: x0, y: y0, width: x1 - x0, height: y1 - y0)) }
+            return y1 > y0 && x1 > x0 ? CGRect(x: x0, y: y0, width: x1 - x0, height: y1 - y0) : nil
+        }.compactMap { $0 }
+    }
+
+    // Partition around the middle rank. For an even count the lower
+    // middle sample is the largest value in the left partition.
+    private static func median(_ values: inout [Float]) -> Double {
+        let middle = values.count / 2
+        var low = 0, high = values.count - 1
+        // Bound the worst case on patterned inputs.
+        var budget = values.count * 4
+        while low < high {
+            budget -= high - low + 1
+            if budget < 0 {
+                values[low ... high].sort()
+                break
+            }
+            let pivot = values[(low + high) / 2]
+            var left = low, right = high
+            while left <= right {
+                while values[left] < pivot {
+                    left += 1
+                }
+                while values[right] > pivot {
+                    right -= 1
+                }
+                if left <= right {
+                    values.swapAt(left, right)
+                    left += 1
+                    right -= 1
+                }
+            }
+            if right >= middle { high = right }
+            else if left <= middle { low = left }
+            else { break }
         }
-        return boxes
+        let upper = values[middle]
+        guard values.count.isMultiple(of: 2), let lower = values[..<middle].max() else { return Double(upper) }
+        return Double(lower + upper) / 2
     }
 
     // A heading or an em dash can split a line into several detections.
@@ -331,14 +426,12 @@ struct OCR {
         return Strip(pixels: result, ink: ink, width: width)
     }
 
-    private func read(_ boxes: [CGRect], _ page: [UInt8], _ width: Int) throws -> [Line] {
-        let crops = boxes.map { strip($0, page, width) }
+    private func read(_ boxes: [CGRect], _ page: [UInt8], _ width: Int) async throws -> [Line] {
+        let crops = try await Self.concurrent(boxes) { self.strip($0, page, width) }
         let ids = boxes.indices.sorted { crops[$0].pixels.count < crops[$1].pixels.count }
-        var lines = [Line?](repeating: nil, count: boxes.count)
         let classes = alphabet.count + 1
-        for i in stride(from: 0, to: ids.count, by: 16) {
-            try Task.checkCancellation()
-            let batch = ids[i ..< min(i + 16, ids.count)]
+        let batches = stride(from: 0, to: ids.count, by: 16).map { ids[$0 ..< min($0 + 16, ids.count)] }
+        let results = try await Self.concurrent(batches, limit: 4) { [self] batch in
             let pitch = crops[batch.last!].pixels.count / 32
             let lengths = batch.map { Int32(crops[$0].pixels.count / 128) }
             var buffer = [Float](repeating: 1, count: batch.count * 32 * pitch)
@@ -349,12 +442,12 @@ struct OCR {
                     buffer.replaceSubrange(start ..< start + w, with: crop[y * w ..< (y + 1) * w])
                 }
             }
-            let logits = try predict(reader, [
+            let logits = try await predict(reader, [
                 "images": tensor(buffer, [batch.count, 1, 32, pitch]),
                 "lengths": tensor(lengths, [batch.count]),
             ], "logp")[0]
             guard logits.count == pitch / 4 * batch.count * classes else { throw Failure.model }
-            for (j, id) in batch.enumerated() {
+            return batch.enumerated().compactMap { j, id -> (Int, Line)? in
                 var last = 0, text = "", confidence: Float = 0, spaces = [Int]()
                 for t in 0 ..< Int(lengths[j]) {
                     let base = (t * batch.count + j) * classes
@@ -369,15 +462,16 @@ struct OCR {
                     }
                     last = k
                 }
-                if !text.isEmpty, confidence >= 0.7 * Float(text.count) {
-                    lines[id] = Line(box: boxes[id], text: text, words: crops[id].words(text, spaces: spaces))
-                }
+                guard !text.isEmpty, confidence >= 0.7 * Float(text.count) else { return nil }
+                return (id, Line(box: boxes[id], text: text, words: crops[id].words(text, spaces: spaces)))
             }
         }
+        var lines = [Line?](repeating: nil, count: boxes.count)
+        for (id, line) in results.joined() { lines[id] = line }
         return lines.compactMap { $0 }
     }
 
-    private func order(_ lines: [Line], _ size: CGSize) throws -> [Line] {
+    private func order(_ lines: [Line], _ size: CGSize) async throws -> [Line] {
         let n = lines.count
         guard n > 0 else { return [] }
         let features = lines.map { line -> [Float] in
@@ -403,7 +497,7 @@ struct OCR {
                 try Task.checkCancellation()
                 let ids = lines.indices.filter { $0 % groups == i || $0 % groups == j }
                 let x = try tensor(ids.flatMap { features[$0] }, [ids.count, 10])
-                let output = try predict(layout, ["lines": x], "roles", "scores")
+                let output = try await predict(layout, ["lines": x], "roles", "scores")
                 guard output[0].count == ids.count * roles.count,
                       output[1].count == ids.count * ids.count else { throw Failure.model }
                 for (a, row) in ids.enumerated() {
@@ -429,18 +523,16 @@ struct OCR {
             }
             remaining[k] = -.infinity
             var line = lines[k]
-            line
-                .role =
-                roles[roles.indices.max { votes[k * roles.count + $0] < votes[k * roles.count + $1] }!]
+            line.role = roles[roles.indices.max { votes[k * roles.count + $0] < votes[k * roles.count + $1] }!]
             return line
         }
     }
 
-    func recognize(_ image: CGImage) throws -> [Line] {
-        let boxes = try detect(image)
+    func recognize(_ image: CGImage) async throws -> [Line] {
+        let boxes = try await detect(image)
         guard boxes.count <= 1500 else { throw Failure.dense }
         let page = try pixels(image, width: image.width, height: image.height)
-        let lines = try read(joined(boxes, image), page, image.width)
-        return try order(lines, CGSize(width: image.width, height: image.height))
+        let lines = try await read(joined(boxes, image), page, image.width)
+        return try await order(lines, CGSize(width: image.width, height: image.height))
     }
 }

@@ -4,7 +4,7 @@ This small SwiftUI app runs the [compact printed OCR model](../COMPACT.md) on iO
 
 ## Run the app
 
-The [Models](Models) directory includes the detector, line reader, layout model and alphabet. The three Core ML packages come from the [292,083-parameter checkpoint](../results/compact.json). The [model metadata](Models/ocr.json) records its SHA-256. No download or training is needed.
+The [Models](Models) directory includes the detector, line reader, layout model and alphabet. The three Core ML packages come from the 292,083-parameter checkpoint trained on synthetic English and French print. The [model metadata](Models/ocr.json) records its SHA-256. No download or training is needed.
 
 On a Mac with Xcode and XcodeGen, run these commands from the repository root.
 
@@ -46,6 +46,8 @@ uv sync --locked --extra ocr --extra coreml --inexact
 ## Model interface
 
 The models are [flexible-shape ML Programs](https://apple.github.io/coremltools/docs-guides/source/flexible-inputs.html). Convolutions use FP16 computation with 8-bit compressed weights on eligible layers. Layout uses FP32. Inputs and outputs use Float32 except for the reader lengths.
+
+The reader's batch normalization is folded into the exported convolutions. Padding to multiples of eight lets the detector combine matching feature maps directly. Each of the four overlapping bands has a separate Core ML instance, all loaded from the same package. The app uses CPU inference to keep the numerical path consistent. It joins the bands before finding connected lines, processes independent crops and batches concurrently, and restores the original indices before predicting reading order.
 
 | Package | Inputs | Outputs |
 |---|---|---|

@@ -8,6 +8,7 @@ on:
       - '.github/actions/setup-python-uv/**'
       - '.github/workflows/package.yml'
       - 'holocron/**'
+      - 'references/recognition/export_coreml.py'
       - 'scripts/export_to_coreml.py'
       - 'scripts/export_to_onnx.py'
       - 'tests/**'
@@ -20,6 +21,7 @@ on:
       - '.github/actions/setup-python-uv/**'
       - '.github/workflows/package.yml'
       - 'holocron/**'
+      - 'references/recognition/export_coreml.py'
       - 'scripts/export_to_coreml.py'
       - 'scripts/export_to_onnx.py'
       - 'tests/**'
@@ -59,7 +61,7 @@ jobs:
         run: |
           python -c "import platform, torch, coremltools; assert platform.machine() == 'arm64'; print(platform.platform(), platform.python_version(), torch.__version__, coremltools.__version__)"
           python -c "from coremltools.models.compute_device import MLComputeDevice; print('Core ML devices:', [type(device).__name__ for device in MLComputeDevice.get_all_compute_devices()])"
-          pytest tests/test_models_coreml.py --cov-report=xml -v -s
+          pytest tests/test_models_coreml.py tests/test_ocr_coreml.py --cov-report=xml -v -s
       - uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7
         with:
           token: ${{ secrets.CODECOV_TOKEN }}

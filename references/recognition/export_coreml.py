@@ -17,6 +17,26 @@ from references.classification._fonts import _sha256
 from references.recognition.ocr import DocumentOCR
 
 
+class AlignedUp(torch.nn.Module):
+    """Join aligned detector features without tracing the U-Net's dynamic crop."""
+
+    def __init__(self, stage):
+        super().__init__()
+        self.upsample = stage.upsample
+        self.block = stage.block
+
+    def forward(self, skip, features):
+        return self.block(torch.cat((skip, self.upsample(features)), dim=1))
+
+
+def align_decoder(detector):
+    """Skip dynamic cropping for inputs padded to multiples of eight."""
+    # Pixel unshuffle and two pools divide the dimensions by eight, so each
+    # 2x upsample already matches its skip, including at the band edges.
+    unet = detector[1]
+    unet.decoder = torch.nn.ModuleList(AlignedUp(stage) for stage in unet.decoder).eval()
+
+
 @torch.inference_mode()
 def export(checkpoint: Path, output: Path) -> None:
     import coremltools as ct  # ty: ignore[import-not-found]  # noqa: PLC0415
@@ -27,10 +47,7 @@ def export(checkpoint: Path, output: Path) -> None:
     net = DocumentOCR(checkpoint)
     if not net.compact:
         raise ValueError("expected a compact document checkpoint")
-    # Inputs are padded to multiples of eight. Each decoder stage therefore
-    # upsamples by exactly two, which Core ML can trace for flexible sizes.
-    for block in net.detector[1].decoder:
-        block.padding = 0
+    align_decoder(net.detector)
 
     batch = ct.RangeDim(1, 16, default=1)
     rng = torch.Generator().manual_seed(610)

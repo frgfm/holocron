@@ -19,20 +19,21 @@ struct ResultPage {
 }
 
 actor Reader {
-    private var engine: OCR?
+    // A rapid mode change can start another scan while the models are loading.
+    private var loading: Task<OCR, Error>?
     private lazy var context = CIContext(options: [.cacheIntermediates: false])
 
-    func run(_ data: Data) throws -> ResultPage {
+    func run(_ data: Data) async throws -> ResultPage {
         guard let source = CGImageSourceCreateWithData(data as CFData, nil),
               let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
                   kCGImageSourceCreateThumbnailFromImageAlways: true,
                   kCGImageSourceCreateThumbnailWithTransform: true,
                   kCGImageSourceThumbnailMaxPixelSize: 2560,
               ] as CFDictionary) else { throw OCR.Failure.image }
-        return try read(image)
+        return try await read(image)
     }
 
-    func live(_ frame: CIImage) throws -> ResultPage {
+    func live(_ frame: CIImage) async throws -> ResultPage {
         let edge = max(frame.extent.width, frame.extent.height)
         let scale = min(1, 1920 / edge)
         let scaled = frame.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
@@ -40,16 +41,24 @@ actor Reader {
                                                 colorSpace: CGColorSpaceCreateDeviceRGB(), deferred: false)
         else { throw OCR.Failure.image }
         // Keep the line coordinates in the same orientation as the preview.
-        return try read(image, straighten: false)
+        return try await read(image, straighten: false)
     }
 
-    func read(_ image: CGImage, straighten: Bool = true) throws -> ResultPage {
+    private func models() async throws -> OCR {
+        if let loading { return try await loading.value }
+        let task = Task { try await OCR(directory: Bundle.main.bundleURL) }
+        loading = task
+        do { return try await task.value }
+        catch { loading = nil; throw error }
+    }
+
+    func read(_ image: CGImage, straighten: Bool = true) async throws -> ResultPage {
         try Task.checkCancellation()
-        if engine == nil { engine = try OCR(directory: Bundle.main.bundleURL) }
-        guard let engine else { throw OCR.Failure.model }
+        let engine = try await models()
+        try Task.checkCancellation()
         let start = CACurrentMediaTime()
-        let upright = straighten ? try engine.straighten(image) : image
-        let lines = try engine.recognize(upright)
+        let upright = straighten ? try await engine.straighten(image) : image
+        let lines = try await engine.recognize(upright)
         return ResultPage(image: upright, lines: lines, ms: Int((CACurrentMediaTime() - start) * 1000))
     }
 }
