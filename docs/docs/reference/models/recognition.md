@@ -57,7 +57,7 @@ narrower encoder and temporal bottlenecks. `LineLayout` infers roles and
 reading order from normalized boxes. `PairwiseLayout` also uses six statistics
 computed from the recognized text. The [compact recipe](https://github.com/frgfm/holocron/blob/main/references/recognition/COMPACT.md)
 covers synthetic training, page assembly and CPU export.
-The [print data engine](https://github.com/frgfm/holocron/blob/main/references/recognition/synthetic/README.md)
+The [print data engine](https://github.com/frgfm/holocron/blob/main/synthetic/README.md)
 can replay a document through Rust, Pillow, Chromium and PDFium and project its
 annotations through a page-wide perspective transform.
 

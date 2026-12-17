@@ -167,12 +167,17 @@ You can check the live demo, hosted on :hugs: [HuggingFace Spaces](https://huggi
 [![Hugging Face Spaces](https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-Spaces-blue)](https://huggingface.co/spaces/frgfm/Holocron)
 
 
+### Document OCR
+
+Try the [iPhone app](apps/ios/) with its bundled Core ML models, [generate synthetic documents](synthetic/) or [train the compact page reader](references/recognition/COMPACT.md).
+
 ### Reference scripts
 
 Reference scripts are provided to train your models using holocron on famous public datasets. Those scripts currently support the following vision tasks:
 - [Image classification](references/classification)
 - [Object detection](references/detection)
 - [Semantic segmentation](references/segmentation)
+- [Text recognition](references/recognition)
 
 ### YOLO training status
 

@@ -13,6 +13,8 @@ Whatever the way you wish to contribute to the project, please respect the [code
 - [`./docs`](docs) - MkDocs documentation
 - [`./scripts`](scripts) - Example and utilities scripts
 - [`./references`](references) - Reference training scripts
+- [`./synthetic`](synthetic) - Synthetic documents, annotations, font manifest and Rust renderer
+- [`./apps/ios`](apps/ios) - The SwiftUI OCR app and its bundled Core ML models
 - [`./api`](api) - A minimal FastAPI backend to run Holocron models
 - [`./demo`](demo) - A minimal Gradio demo
 

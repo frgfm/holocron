@@ -1,6 +1,6 @@
 # Holocron for iPhone
 
-This small SwiftUI app runs the [compact printed OCR model](../COMPACT.md) on iOS 17 or newer. It reads English and French print locally. The app has no server, API key, Python runtime or third-party Swift dependencies.
+This small SwiftUI app runs the [compact printed OCR model](../../references/recognition/COMPACT.md) on iOS 17 or newer. It reads English and French print locally. The app has no server, API key, Python runtime or third-party Swift dependencies.
 
 ## Run the app
 
@@ -9,7 +9,7 @@ The [Models](Models) directory includes the detector, line reader, layout model 
 On a Mac with Xcode and XcodeGen, run these commands from the repository root.
 
 ```sh
-cd references/recognition/ios
+cd apps/ios
 xcodegen generate
 open Holocron.xcodeproj
 ```
@@ -35,7 +35,7 @@ In the iOS simulator, **Photos** loads a picture into the viewfinder. **Photo** 
 
 ## Export another checkpoint
 
-On Apple Silicon, start at the repository root with a [compact PyTorch checkpoint](../COMPACT.md), uv and Python 3.11. The exporter needs a new output directory. It verifies the saved models with the local Core ML runtime. To try them in the app, replace the contents of `Models` with the exported files and rebuild.
+On Apple Silicon, start at the repository root with a [compact PyTorch checkpoint](../../references/recognition/COMPACT.md), uv and Python 3.11. The exporter needs a new output directory. It verifies the saved models with the local Core ML runtime. To try them in the app, replace the contents of `Models` with the exported files and rebuild.
 
 ```sh
 uv sync --locked --extra ocr --extra coreml --inexact

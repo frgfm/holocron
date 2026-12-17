@@ -1,10 +1,10 @@
 # From character classification to synthetic OCR
 
-Try the [iPhone app](ios/README.md) with the included Core ML weights. Scan a printed page or read text live, then compare the photo with the reconstructed page.
+Try the [iPhone app](../../apps/ios/README.md) with the included Core ML weights. Scan a printed page or read text live, then compare the photo with the reconstructed page.
 
 Start with the [compact document reader](COMPACT.md) to train on synthetic English and French print and export a CPU model. The same command trains the detector, recognizer and reading order model from random weights.
 
-Use the [print data engine](synthetic/README.md) to generate annotated English and French documents, audit the labels and inspect the same page across renderers and acquisition conditions.
+Use the [print data engine](../../synthetic/README.md) to generate annotated English and French documents, audit the labels and inspect the same page across renderers and acquisition conditions.
 
 For multi-column documents and tables, see [synthetic document OCR](DOCUMENTS.md). It trains a line detector, a convolutional reader and a layout model, then exports ordered JSON and Markdown.
 

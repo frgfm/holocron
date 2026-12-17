@@ -16,9 +16,10 @@ import numpy as np
 
 from references.classification._fonts import _sha256
 from references.recognition.documents import DOCUMENT_ALPHABET
+from references.recognition.runtime import rectified_strip
 from references.recognition.synth_ocr import read_page
 
-from .corpus import document, rectified_strip
+from .corpus import document
 
 
 def check_geometry(row):

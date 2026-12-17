@@ -13,14 +13,14 @@ from references.recognition.documents import DOCUMENT_ALPHABET
 from references.recognition.evaluate_document import external_pages
 from references.recognition.ocr import DocumentOCR
 from references.recognition.page_detection import UNIT, patch
-from references.recognition.runtime import CompactOCR
+from references.recognition.runtime import CompactOCR, rectified_strip
 from references.recognition.synth_ocr import training_pages
-from references.recognition.synthetic import __main__ as exporter
-from references.recognition.synthetic.audit import audit, check_geometry, check_text
-from references.recognition.synthetic.capture import capture
-from references.recognition.synthetic.corpus import Corpus, document, rectified_strip
-from references.recognition.synthetic.engine import CAPTURES, LAYOUTS, variants
-from references.recognition.synthetic.review import build_review
+from synthetic.documents import __main__ as exporter
+from synthetic.documents.audit import audit, check_geometry, check_text
+from synthetic.documents.capture import capture
+from synthetic.documents.corpus import Corpus, document
+from synthetic.documents.engine import CAPTURES, LAYOUTS, variants
+from synthetic.documents.review import build_review
 
 
 @pytest.fixture(scope="module")
@@ -281,7 +281,7 @@ def test_native_text_and_advances(records):
 
 def test_rust_pages_replay_without_a_browser(records, monkeypatch):
     pytest.importorskip("holocron_print")
-    monkeypatch.setattr("references.recognition.synthetic.engine.browser", lambda: pytest.fail("browser launched"))
+    monkeypatch.setattr("synthetic.documents.engine.browser", lambda: pytest.fail("browser launched"))
     args = {"captures": ("clean", "photo"), "detail": "character", "languages": ("fr",), "layouts": ("paper",)}
     paired = list(variants(records, 61, 1, renderers=("pillow", "rust"), **args))
     for (other, reference), (image, row), (replay, labels) in zip(

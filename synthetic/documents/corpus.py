@@ -11,7 +11,6 @@ import numpy as np
 
 from references.classification._fonts import _sha256
 from references.recognition.documents import Document, Line
-from references.recognition.runtime import rectified_strip  # noqa: F401
 from references.recognition.synth_ocr import indexed_rows, read_page, source_group, training_records
 
 _ROLES = {

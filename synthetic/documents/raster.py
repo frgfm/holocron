@@ -23,7 +23,7 @@ def native_strips(*args):
     try:
         from holocron_print import strips  # noqa: PLC0415
     except ModuleNotFoundError as exc:
-        raise ImportError("Build the Rust renderer first. See references/recognition/synthetic/README.md") from exc
+        raise ImportError("Build the Rust renderer first. See synthetic/README.md") from exc
     return strips(*args)
 
 

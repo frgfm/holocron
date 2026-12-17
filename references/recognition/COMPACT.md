@@ -4,7 +4,7 @@ Train a page reader for English and French from random weights. It learns from R
 
 ## Read a page
 
-For an iPhone, follow the [Core ML export and SwiftUI app guide](ios/README.md). The app runs the detector, line reader and layout model locally.
+For an iPhone, follow the [Core ML export and SwiftUI app guide](../../apps/ios/README.md). The app runs the detector, line reader and layout model locally.
 
 Run these commands from the repository root. The exported directory contains three ONNX models and `metadata.json`. CPU inference needs NumPy, OpenCV, Pillow and ONNX Runtime. The ONNX path does not import PyTorch.
 
@@ -34,20 +34,20 @@ Use Python 3.11 or later and stable Rust. Install the local extension after sync
 
 ```sh
 uv sync --locked --extra ocr --extra scripts
-uv pip install --reinstall ./references/recognition/native
+uv pip install --reinstall ./synthetic/renderers/rust
 source .venv/bin/activate
 run=checkpoints/ocr
-python scripts/prepare_fonts.py --manifest references/fonts/ocr-print.json --output "$run/engine/fonts" --quiet
+python scripts/prepare_fonts.py --manifest synthetic/fonts/ocr-print.json --output "$run/engine/fonts" --quiet
 
-python -m references.recognition.synthetic --font-dir "$run/engine/fonts" \
-  --manifest references/fonts/ocr-print.json --renderers rust --detail line \
+python -m synthetic.documents --font-dir "$run/engine/fonts" \
+  --manifest synthetic/fonts/ocr-print.json --renderers rust --detail line \
   --held-out "Atkinson Hyperlegible" "Barlow Condensed" Bitter Cousine "DM Sans" \
   "IBM Plex Sans" "Libre Franklin" Merriweather "Space Grotesk" Spectral Ubuntu \
   "Zilla Slab" "Noto Serif" --seed 160000 --pages 252 --output "$run/v2/rust"
-python -m references.recognition.synthetic.audit "$run/v2/rust/pages.jsonl"
+python -m synthetic.documents.audit "$run/v2/rust/pages.jsonl"
 ```
 
-The [print engine](synthetic/README.md) needs an empty output directory. It records source IDs, split, font hashes and image hashes. The compact trainer verifies the fonts and streams 16 pages at a time.
+The [print engine](../../synthetic/README.md) needs an empty output directory. It records source IDs, split, font hashes and image hashes. The compact trainer verifies the fonts and streams 16 pages at a time.
 
 The mixed run also uses the following fixed windows of the SYNTH-OCR training split. The first three reproduce the earlier development and training manifests. The new evaluation panel keeps one page per source outside all three. The new training window excludes the evaluation sources and held font families. Keep the two development panels out of training too.
 

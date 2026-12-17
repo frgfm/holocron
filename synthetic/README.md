@@ -2,20 +2,22 @@
 
 Generate English and French page images and ground truth for detection, recognition, reading order and table structure. The same source can be printed four ways and captured four ways. A source has one text, layout and reading order across all its variants.
 
+Run the generator from the repository root with `python -m synthetic.documents`. It shares the root Python environment with the [OCR training recipes](../references/recognition/COMPACT.md). The [iPhone app](../apps/ios/) runs independently with its bundled weights.
+
 ## First batch
 
-From the repository root, prepare the [font manifest](../../fonts/ocr-print.json) once. It pins 89 files from 62 families, with source revisions, checksums and license identifiers. No document, image or text corpus is downloaded. Rendering runs offline.
+From the repository root, prepare the [font manifest](fonts/ocr-print.json) once. It pins 89 files from 62 families, with source revisions, checksums and license identifiers. No document, image or text corpus is downloaded. Rendering runs offline.
 
 ```sh
 uv sync --locked --extra ocr
 run=checkpoints/ocr/engine
-uv run --no-sync python scripts/prepare_fonts.py --manifest references/fonts/ocr-print.json \
+uv run --no-sync python scripts/prepare_fonts.py --manifest synthetic/fonts/ocr-print.json \
   --output "$run/fonts" --quiet
-uv run --no-sync python -m references.recognition.synthetic \
-  --font-dir "$run/fonts" --manifest references/fonts/ocr-print.json \
+uv run --no-sync python -m synthetic.documents \
+  --font-dir "$run/fonts" --manifest synthetic/fonts/ocr-print.json \
   --pages 14 --seed 140 --detail character --output "$run/example"
-uv run --no-sync python -m references.recognition.synthetic.audit "$run/example/pages.jsonl"
-uv run --no-sync python -m references.recognition.synthetic.review "$run/example/pages.jsonl"
+uv run --no-sync python -m synthetic.documents.audit "$run/example/pages.jsonl"
+uv run --no-sync python -m synthetic.documents.review "$run/example/pages.jsonl"
 ```
 
 Open `review.html` in the output directory. Select a line in the transcript or its outline on the page. Switch renderers and capture settings to inspect the same content. The viewer embeds labels for the first 168 images by default and loads adjacent PNG files. Set `--limit` to change this. The output directory must be empty when generating a new corpus.
@@ -25,16 +27,16 @@ Open `review.html` in the output directory. Select a line in the transcript or i
 Use the optional Rust renderer for bulk training data. From the repository root, after preparing the fonts above, build the local extension with a recent stable Rust toolchain. Install it after syncing the project environment. A subsequent exact `uv sync` can remove manually installed wheels.
 
 ```sh
-uv pip install ./references/recognition/native
-uv run --no-sync python -m references.recognition.synthetic \
-  --font-dir "$run/fonts" --manifest references/fonts/ocr-print.json \
+uv pip install ./synthetic/renderers/rust
+uv run --no-sync python -m synthetic.documents \
+  --font-dir "$run/fonts" --manifest synthetic/fonts/ocr-print.json \
   --renderers rust --detail line --seed 42000 --pages 112 --output "$run/rust"
-uv run --no-sync python -m references.recognition.synthetic.audit "$run/rust/pages.jsonl"
+uv run --no-sync python -m synthetic.documents.audit "$run/rust/pages.jsonl"
 ```
 
 In Python, pass `renderers=("rust",)` to `variants` for direct, in-memory consumption. Pillow remains the default. Neither path starts a browser. Use `--renderers rust chromium pillow --detail character` with the browser dependencies below to compare the same source with all three rasterizers.
 
-Python controls the seeded document, wrapping and capture transform. The [Rust extension](../native/src/lib.rs) uses Swash to shape Latin text with kerning, ligatures and variable weights. It rasterizes glyphs at quarter-pixel horizontal offsets. The bitmap cache lives for one group of lines with matching font settings. Character positions within a ligature divide the advance equally. Renderers share the text and reading order, while each measures its own ink and annotation geometry.
+Python controls the seeded document, wrapping and capture transform. The [Rust extension](renderers/rust/src/lib.rs) uses Swash to shape Latin text with kerning, ligatures and variable weights. It rasterizes glyphs at quarter-pixel horizontal offsets. The bitmap cache lives for one group of lines with matching font settings. Character positions within a ligature divide the advance equally. Renderers share the text and reading order, while each measures its own ink and annotation geometry.
 
 Export keeps one PNG write in flight. The capture stage reuses one illumination plane and applies noise in row bands. The manifest is finalized only after the last write succeeds. Rust changes the rendered pixels, so retain the renderer identifier when comparing runs.
 
@@ -44,7 +46,7 @@ Export keeps one PNG write in flight. The capture stage reuses one illumination 
 - **Type** samples a family before a face. It varies font size, tracking and weight across headings and body text. The renderer requests the weight in each line's metadata. A fixed face retains its own weight. Variable fonts clamp to their supported range. The page grammar produces references, names, prices, balances, quantities, units, dates and synthetic prose.
 - **Rendering** supports Pillow, Rust, Chromium and PDF. The optional Chromium backend shapes text in the browser with local fonts, kerning and ligatures. The PDF path prints the same text strips to vector PDF and rasterizes them with PDFium. All paths place measured ink in the same page slots. The PDF is an intermediate representation. The output contains raster images.
 - **Capture** cycles through clean, scan, copy and photo, one per source by default. Explicit `--captures clean scan copy photo` generates all four. Scans add ink spread or thinning, skew, resampling, blur, contrast shifts, uneven lighting, noise and JPEG compression. Copies add thresholding. Photos add projective distortion and a shadow. These are grayscale simulations. They do not model arbitrary folds or occlusion.
-- **Volume** is source count times selected renderers times explicit captures. A fixed seed denotes a source index. With the same configuration, starting at seed 100 for 50 sources reproduces indices 100 through 149 of a run starting at zero. Use distinct seed ranges for shards. The Python iterator `references.recognition.synthetic.variants` consumes inspected font records and yields one image and label dictionary at a time.
+- **Volume** is source count times selected renderers times explicit captures. A fixed seed denotes a source index. With the same configuration, starting at seed 100 for 50 sources reproduces indices 100 through 149 of a run starting at zero. Use distinct seed ranges for shards. The Python iterator `synthetic.documents.variants` consumes inspected font records and yields one image and label dictionary at a time.
 - **Splits** keep all styles of a family together. Use disjoint seed ranges as well. The default holdout consists of Noto Serif and Ubuntu. `--split held` renders only held-out families. Training rejects a held corpus. Evaluation checks source IDs against the checkpoint so a scan cannot test a model trained on the same clean source.
 
 ## Reproduce the multi-renderer experiment
@@ -57,21 +59,21 @@ export PLAYWRIGHT_BROWSERS_PATH="$PWD/checkpoints/ocr/engine/browsers"
 uv run --no-sync python -m playwright install --only-shell chromium
 
 run=checkpoints/ocr/engine
-fonts=(--font-dir "$run/fonts" --manifest references/fonts/ocr-print.json
+fonts=(--font-dir "$run/fonts" --manifest synthetic/fonts/ocr-print.json
        --held-out "Atkinson Hyperlegible" "Barlow Condensed" Bitter Cousine
        "DM Sans" "IBM Plex Sans" "Libre Franklin" Merriweather "Space Grotesk"
        Spectral Ubuntu "Zilla Slab" "Noto Serif")
-uv run --no-sync python -m references.recognition.synthetic "${fonts[@]}" \
+uv run --no-sync python -m synthetic.documents "${fonts[@]}" \
   --seed 42000 --pages 112 --renderers pillow chromium --detail line --output "$run/learning"
-uv run --no-sync python -m references.recognition.synthetic "${fonts[@]}" \
+uv run --no-sync python -m synthetic.documents "${fonts[@]}" \
   --seed 84000 --split held --pages 14 --renderers pillow chromium pdf \
   --captures clean scan copy photo --detail character --output "$run/evaluation"
-uv run --no-sync python -m references.recognition.synthetic.audit "$run/learning/pages.jsonl"
-uv run --no-sync python -m references.recognition.synthetic.audit "$run/evaluation/pages.jsonl"
-uv run --no-sync python -m references.recognition.synthetic.review "$run/evaluation/pages.jsonl"
+uv run --no-sync python -m synthetic.documents.audit "$run/learning/pages.jsonl"
+uv run --no-sync python -m synthetic.documents.audit "$run/evaluation/pages.jsonl"
+uv run --no-sync python -m synthetic.documents.review "$run/evaluation/pages.jsonl"
 ```
 
-For the recorded run, start from the [synthetic 24-character reader](../DOCUMENTS.md#train-from-scratch). Omitting `--reader` starts the reader from random weights. The page detector and layout model always start from random weights.
+For the recorded run, start from the [synthetic 24-character reader](../references/recognition/DOCUMENTS.md#train-from-scratch). Omitting `--reader` starts the reader from random weights. The page detector and layout model always start from random weights.
 
 ```sh
 uv run --no-sync python -m references.recognition.train_document \
@@ -83,7 +85,7 @@ uv run --no-sync python -m references.recognition.evaluate_document "$run/print/
 
 Training keeps byte offsets in memory, shuffles pages and decodes windows of 16 at a time. Detector patches use the actual top and bottom edges of slanted lines. Layout training shuffles and perturbs axis-aligned boxes with the same reading-order targets as the baseline. Reader training samples width buckets, jitters line corners and rectifies the crops. The number of optimizer updates controls how much of a large corpus is visited.
 
-To mix in the 133 eligible Pleias pages, first run the [three SYNTH-OCR preparation commands](../DOCUMENTS.md#add-a-second-source-of-synthetic-documents). The optional supplement stays in memory. Keep the two reserved manifests separate from training.
+To mix in the 133 eligible Pleias pages, first run the [three SYNTH-OCR preparation commands](../references/recognition/DOCUMENTS.md#add-a-second-source-of-synthetic-documents). The optional supplement stays in memory. Keep the two reserved manifests separate from training.
 
 ```sh
 uv run --no-sync python -m references.recognition.train_document \

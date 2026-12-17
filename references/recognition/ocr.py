@@ -22,9 +22,9 @@ from references.recognition.runtime import (
     main,
     markdown,  # noqa: F401
     order_lines,
+    rectified_strip,
     table_cells,  # noqa: F401
 )
-from references.recognition.synthetic.corpus import rectified_strip
 
 
 class DocumentOCR(CompactOCR):

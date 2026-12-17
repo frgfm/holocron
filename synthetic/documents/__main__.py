@@ -66,7 +66,7 @@ def main(args):
         try:
             versions["holocron-print"] = version("holocron-print")
         except PackageNotFoundError as exc:
-            raise SystemExit("Install the Rust renderer with: uv pip install ./references/recognition/native") from exc
+            raise SystemExit("Install the Rust renderer with: uv pip install ./synthetic/renderers/rust") from exc
     if set(args.renderers).intersection(BROWSER_RENDERERS):
         versions["playwright"] = version("playwright")
     if "pdf" in args.renderers:

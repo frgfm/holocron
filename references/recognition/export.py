@@ -20,8 +20,8 @@ from onnxruntime.quantization import CalibrationDataReader, QuantFormat, QuantTy
 from references.classification._fonts import _sha256
 from references.recognition.ocr import DocumentOCR
 from references.recognition.page_detection import detector_sample, patch
-from references.recognition.runtime import fit, ink
-from references.recognition.synthetic.corpus import Corpus, rectified_strip
+from references.recognition.runtime import fit, ink, rectified_strip
+from synthetic.documents.corpus import Corpus
 
 
 class _Samples(CalibrationDataReader):

@@ -2,7 +2,7 @@
 
 The [compact recipe](COMPACT.md) trains all three stages from scratch and exports a portable ONNX bundle. This page documents the original format 1 checkpoints and their baselines.
 
-The [print data engine](synthetic/README.md) generates paired pages with word and character positions, multiple renderers and perspective changes. The original four-layout recipe below remains available as a baseline.
+The [print data engine](../../synthetic/README.md) generates paired pages with word and character positions, multiple renderers and perspective changes. The original four-layout recipe below remains available as a baseline.
 
 Read a printed page into ordered text, Markdown and JSON. The pipeline combines three small PyTorch models trained on synthetic images and their generated labels. It accepts a single page image. The network never sees the source text or PDF text layer at inference.
 

@@ -34,11 +34,11 @@ from references.recognition.page_detection import (
     relative_boxes,
     upright,
 )
-from references.recognition.runtime import PRINT_ROLES, layout_inputs
+from references.recognition.runtime import PRINT_ROLES, layout_inputs, rectified_strip
 from references.recognition.synth_ocr import training_pages
-from references.recognition.synthetic import lines
-from references.recognition.synthetic.corpus import Corpus, rectified_strip
 from references.recognition.train import ctc_loss
+from synthetic.documents import lines
+from synthetic.documents.corpus import Corpus
 
 
 def optimize(model, loss_fn, lr, steps, stage, *, warmup=False):

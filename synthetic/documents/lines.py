@@ -16,9 +16,8 @@ import torch
 
 from references.recognition.data import collate_lines, required_frames
 from references.recognition.documents import DOCUMENT_ALPHABET
-from references.recognition.runtime import fit, ink
+from references.recognition.runtime import fit, ink, rectified_strip
 
-from .corpus import rectified_strip
 from .layout import _amount, _paragraph
 from .raster import native_strips
 

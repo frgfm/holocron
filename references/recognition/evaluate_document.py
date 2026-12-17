@@ -24,7 +24,7 @@ from references.recognition.documents import LAYOUTS, Document, Line, render_doc
 from references.recognition.ocr import DocumentOCR, markdown
 from references.recognition.runtime import CompactOCR
 from references.recognition.synth_ocr import read_page, source_group
-from references.recognition.synthetic.corpus import document
+from synthetic.documents.corpus import document
 
 
 def match_lines(reference, predicted):

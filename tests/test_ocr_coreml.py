@@ -8,7 +8,7 @@ from holocron.models.recognition import ConvCTCRecognizer, PairwiseLayout
 from references.recognition.export_coreml import align_decoder, export
 from references.recognition.page_detection import line_detector
 from references.recognition.runtime import PRINT_ROLES
-from references.recognition.synthetic.lines import ALPHABET
+from synthetic.documents.lines import ALPHABET
 
 
 @torch.inference_mode()
