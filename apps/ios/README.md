@@ -31,6 +31,8 @@ Word positions are estimates. The reader locates spaces as it decodes each line,
 
 Live accepts at most five frames per second, skipping frames while the model is busy. It uses up to 1,920 pixels on the long side and skips tilt correction to keep highlights aligned with the preview. Hold the phone steady and level. The timer measures OCR and any tilt correction, excluding capture, decoding, model loading and display. Check names, amounts, accents and punctuation against the original.
 
+The app runs all three models on the CPU. On an iPhone 13 mini running iOS 18.4.1, Photo OCR took a median of 104 ms across 12 images scanned twice after warm-up. Allowing the Neural Engine for the detector and reader gave a similar 103 ms. Allowing the GPU for both took 125 ms. All nine configurations produced the same transcripts on these images. These times exclude camera capture and can vary with page density.
+
 In the iOS simulator, **Photos** loads a picture into the viewfinder. **Photo** waits for the shutter. **Live** automatically reads the loaded frame once. **Clear** removes it. Continuous capture, focus, the flashlight and the document scanner require a physical device.
 
 ## Export another checkpoint
@@ -47,7 +49,7 @@ uv sync --locked --group ocr --extra coreml --inexact
 
 The models are [flexible-shape ML Programs](https://apple.github.io/coremltools/docs-guides/source/flexible-inputs.html). Convolutions use FP16 computation with 8-bit compressed weights on eligible layers. Layout uses FP32. Inputs and outputs use Float32 except for the reader lengths.
 
-The reader's batch normalization is folded into the exported convolutions. Padding to multiples of eight lets the detector combine matching feature maps directly. Each of the four overlapping bands has a separate Core ML instance, all loaded from the same package. The app uses CPU inference to keep the numerical path consistent. It joins the bands before finding connected lines, processes independent crops and batches concurrently, and restores the original indices before predicting reading order.
+The reader's batch normalization is folded into the exported convolutions. Padding to multiples of eight lets the detector combine matching feature maps directly. Each of the four overlapping bands has a separate Core ML instance, all loaded from the same package. The app joins the bands before finding connected lines, processes independent crops and batches concurrently, and restores the original indices before predicting reading order.
 
 | Package | Inputs | Outputs |
 |---|---|---|

@@ -6,12 +6,14 @@ Train a page reader for English and French from random weights. It learns from R
 
 For an iPhone, follow the [Core ML export and SwiftUI app guide](../../apps/ios/README.md). The app runs the detector, line reader and layout model locally.
 
-Run these commands from the repository root. The exported directory contains three ONNX models and `metadata.json`. The CPU runner uses ONNX Runtime and the same Rust image kernels as the generator. Install stable Rust to build the extension. The following environment runs without PyTorch.
+Try [HolOCRon v0.1.0](https://huggingface.co/frgfm/holocron-ocr) from the repository root with uv and stable Rust. This downloads the full-precision ONNX models and a sample page. The CPU runner uses ONNX Runtime and the same Rust image kernels as the generator. It runs without PyTorch.
 
 ```sh
-uv sync --locked --only-group ocr-runtime
-run=checkpoints/ocr
-uv run --no-sync python -m references.recognition.runtime "$run/v2/release/int8" page.jpg --scan --output page.json
+sample=checkpoints/ocr/sample
+uvx --from huggingface-hub hf download frgfm/holocron-ocr page.png metadata.json \
+  detector.onnx reader.onnx layout.onnx --revision 75d79cb74cb198e7acea3edd1daa3806de0f2639 --local-dir "$sample"
+uv sync --locked --only-group ocr-runtime --python 3.11
+uv run --no-sync python -m references.recognition.runtime "$sample" "$sample/page.png" --scan --output page.json
 ```
 
 The command prints Markdown and saves ordered text, boxes, roles and table coordinates. Use `--body-only` to omit running headers and footers in Markdown. The JSON `text` and `lines` always retain the complete transcript. Omit `--scan` on upright digital images.

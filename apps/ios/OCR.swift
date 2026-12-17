@@ -34,10 +34,10 @@ struct OCR {
     private let alphabet: [Character]
     private let roles: [String]
 
-    init(directory: URL, units: MLComputeUnits = .cpuOnly) async throws {
+    init(directory: URL) async throws {
         @Sendable func load(_ name: String) async throws -> MLModel {
             let config = MLModelConfiguration()
-            config.computeUnits = name == "layout" ? .cpuOnly : units
+            config.computeUnits = .cpuOnly
             return try await MLModel.load(contentsOf: directory.appendingPathComponent(name + ".mlmodelc"),
                                           configuration: config)
         }
@@ -49,7 +49,7 @@ struct OCR {
         alphabet = Array(info.alphabet)
         roles = info.roles
         // Each instance reuses its band's shape across frames. All share the
-        // same compiled weights on disk. Keep the CPU path for consistent scores.
+        // same compiled weights on disk.
         async let lines = load("reader")
         async let order = load("layout")
         detectors = try await Self.concurrent(Self.bands(height: Self.edge)) { _ in try await load("detector") }
