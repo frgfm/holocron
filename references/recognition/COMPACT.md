@@ -17,6 +17,17 @@ The command prints Markdown and saves ordered text, boxes, roles and table coord
 
 In Python, call `CompactOCR(directory, scan=True)` from `references.recognition.runtime` on a Pillow image. To use a PyTorch checkpoint, pass `ocr.pth` to the same command or load `DocumentOCR` from `references.recognition.ocr`. The latter also reads [format 1 checkpoints](DOCUMENTS.md).
 
+## Next steps
+
+The current model reads horizontal print. It can correct small page tilts, but it assumes all lines share one orientation. Plan the following work as separate pull requests.
+
+1. **Mixed orientations.** Detect and straighten each line independently. Start with a synthetic page containing a horizontal heading and a 90° label that reads from top to bottom. Require both transcripts in the same scan, with highlights and reconstructed text at their original positions and angles. Test 180°, 270° and arbitrary angles next.
+2. **Barcodes and QR codes.** Locate each code, report its type and decoded value separately, and keep the printed caption in the transcript. Test unreadable codes and exact value matches.
+3. **Charts and other graphics.** Identify figure regions and preserve their space in the reconstructed page. Read titles, axes, legends and captions without turning bars or grid lines into text. Evaluate numerical data extraction separately.
+4. **Handwriting, later.** Start with synthetic handwritten notes alongside print. Measure recognition errors on held-out writing styles separately from the printed-text results.
+
+For each change, compare detection recall and character error by orientation or content type. Recheck horizontal print, reading order, word placement, model size, peak memory and latency on the same inputs.
+
 ## Prepare training data
 
 Use Python 3.11 or later and stable Rust. Install the local extension after syncing dependencies. An exact dependency sync can remove a manually installed wheel.
