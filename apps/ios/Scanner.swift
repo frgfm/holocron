@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+import AVFoundation
 import PDFKit
 import PhotosUI
 import SwiftUI
@@ -23,8 +24,8 @@ actor Reader {
     private var loading: Task<OCR, Error>?
     private lazy var context = CIContext(options: [.cacheIntermediates: false])
 
-    func run(_ data: Data) async throws -> ResultPage {
-        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+    func run(_ data: Data?) async throws -> ResultPage {
+        guard let data, let source = CGImageSourceCreateWithData(data as CFData, nil),
               let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
                   kCGImageSourceCreateThumbnailFromImageAlways: true,
                   kCGImageSourceCreateThumbnailWithTransform: true,
@@ -130,18 +131,13 @@ private struct Review: View {
             }.font(.headline)
             Group {
                 if let error {
-                    ContentUnavailableView(
-                        "Unable to read image",
-                        systemImage: "exclamationmark.triangle",
-                        description: Text(error)
-                    )
+                    ContentUnavailableView("Unable to read image", systemImage: "exclamationmark.triangle",
+                                           description: Text(error))
                 } else if let page {
-                    if textMode {
-                        if lines.isEmpty {
-                            Text("No text found").foregroundStyle(.secondary)
-                        } else {
-                            Reconstruction(image: page.image, lines: lines).id(bodyOnly)
-                        }
+                    if textMode && lines.isEmpty {
+                        Text("No text found").foregroundStyle(.secondary)
+                    } else if textMode {
+                        Reconstruction(image: page.image, lines: lines).id(bodyOnly)
                     } else {
                         Proof(image: page.image, lines: lines, boxes: boxes, selection: $selection)
                     }
@@ -194,13 +190,9 @@ private struct Review: View {
                     result = revision == 0 ? frame : try await reader.read(frame.image)
                 case let .snap(data): result = try await reader.run(data)
                 case let .photo(photo):
-                    guard let data = try await photo.loadTransferable(type: Data.self)
-                    else { throw OCR.Failure.image }
-                    result = try await reader.run(data)
+                    result = try await reader.run(photo.loadTransferable(type: Data.self))
                 case let .scan(scan):
-                    guard let data = scan.imageOfPage(at: index).jpegData(compressionQuality: 0.97)
-                    else { throw OCR.Failure.image }
-                    result = try await reader.run(data)
+                    result = try await reader.run(scan.imageOfPage(at: index).jpegData(compressionQuality: 0.97))
                 }
                 if !Task.isCancelled { page = result }
             } catch let cause {
@@ -264,13 +256,16 @@ private struct Reconstruction: UIViewRepresentable {
 
 struct Highlights: View {
     let lines: [OCR.Line]
-    let scale: CGFloat
+    let size: CGSize
     let selection: Int?
     var boxes = true
 
     var body: some View {
-        Canvas { context, _ in
-            let transform = CGAffineTransform(scaleX: scale, y: scale)
+        Canvas { context, bounds in
+            let frame = AVMakeRect(aspectRatio: size, insideRect: CGRect(origin: .zero, size: bounds))
+            let scale = frame.width / size.width
+            let transform = CGAffineTransform(a: scale, b: 0, c: 0, d: scale, tx: frame.minX, ty: frame.minY)
+            context.clip(to: Path(frame))
             for i in lines.indices where boxes || i == selection {
                 let rect = lines[i].box.applying(transform).insetBy(dx: -1, dy: -1)
                 context.fill(Path(rect), with: .color(Color.prune.opacity(i == selection ? 0.36 : 0.13)))
@@ -297,7 +292,7 @@ private struct Proof: View {
                     let size = geo.size
                     let s = size.width / CGFloat(image.width)
                     let transform = CGAffineTransform(scaleX: s, y: s)
-                    Highlights(lines: lines, scale: s, selection: selection, boxes: boxes)
+                    Highlights(lines: lines, size: CGSize(width: image.width, height: image.height), selection: selection, boxes: boxes)
                         .contentShape(Rectangle())
                         .gesture(DragGesture(minimumDistance: 0).onChanged { value in
                             let p = value.location.applying(transform.inverted())

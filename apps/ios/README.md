@@ -18,7 +18,7 @@ For a simulator, choose an iPhone destination and press **⌘R**. For a physical
 
 ## Scan text
 
-Allow camera access. Tap the viewfinder to focus and use the light if needed. Switch modes above the shutter.
+Allow camera access. In Photo or Live, tap the part of the page you want to focus on. A prune square marks the target. The camera also adjusts exposure there when supported. Switch modes above the shutter.
 
 - **Photo** opens by default. Press the shutter to capture a still, correct small tilts and run OCR once. Use it for fine print.
 - **Live** highlights recognized lines as you aim. The caption shows the line nearest the center. Tap **Pause** to review and copy the last analyzed frame. **Camera** resumes Live.

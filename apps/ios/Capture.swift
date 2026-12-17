@@ -34,6 +34,9 @@ private final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDel
     private var device: AVCaptureDevice?
     private var receive: ((Data?) -> Void)?
 
+    @MainActor weak var preview: AVCaptureVideoPreviewLayer?
+    @Published var focusMark: CGPoint?
+
     @MainActor func start() async {
         #if targetEnvironment(simulator)
             status = .unavailable
@@ -43,49 +46,40 @@ private final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDel
             guard permitted else { status = .denied; return }
             status = .starting
             queue.async { [self] in
-                if device == nil {
-                    guard let back = AVCaptureDevice.default(
-                        .builtInWideAngleCamera,
-                        for: .video,
-                        position: .back
-                    ),
-                        let input = try? AVCaptureDeviceInput(device: back), session.canAddInput(input)
-                    else {
-                        DispatchQueue.main.async { self.status = .unavailable }
-                        return
-                    }
-                    session.beginConfiguration()
-                    session.sessionPreset = .photo
-                    session.addInput(input)
-                    guard session.canAddOutput(output) else {
-                        session.removeInput(input)
-                        session.commitConfiguration()
-                        DispatchQueue.main.async { self.status = .unavailable }
-                        return
-                    }
-                    session.addOutput(output)
-                    if session.canAddOutput(video) {
-                        video.alwaysDiscardsLateVideoFrames = true
-                        session.addOutput(video)
-                    }
-                    session.commitConfiguration()
-                    device = back
-                    if let connection = video.connection(with: .video) {
-                        // Rotate only the frames accepted by the reader, in Core Image.
-                        if connection.isVideoRotationAngleSupported(0) { connection.videoRotationAngle = 0 }
-                        connection.isEnabled = false
-                    }
-                    if let connection = output.connection(with: .video),
-                       connection.isVideoRotationAngleSupported(90)
-                    {
-                        connection.videoRotationAngle = 90
-                    }
-                }
-                if !session.isRunning { session.startRunning() }
+                if !session.isRunning, device != nil || configure() { session.startRunning() }
                 let running = session.isRunning
                 DispatchQueue.main.async { self.status = running ? .ready : .unavailable }
             }
         #endif
+    }
+
+    private func configure() -> Bool {
+        guard let back = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back),
+              let input = try? AVCaptureDeviceInput(device: back), session.canAddInput(input) else { return false }
+        session.beginConfiguration()
+        session.sessionPreset = .photo
+        session.addInput(input)
+        guard session.canAddOutput(output) else {
+            session.removeInput(input)
+            session.commitConfiguration()
+            return false
+        }
+        session.addOutput(output)
+        if session.canAddOutput(video) {
+            video.alwaysDiscardsLateVideoFrames = true
+            session.addOutput(video)
+        }
+        session.commitConfiguration()
+        if let photo = output.connection(with: .video), photo.isVideoRotationAngleSupported(90) {
+            photo.videoRotationAngle = 90
+        }
+        // Core Image rotates only the frames accepted by the reader.
+        if let frames = video.connection(with: .video) {
+            if frames.isVideoRotationAngleSupported(0) { frames.videoRotationAngle = 0 }
+            frames.isEnabled = false
+        }
+        device = back
+        return true
     }
 
     func stream(_ frames: Frames, enabled: Bool) {
@@ -105,30 +99,52 @@ private final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDel
     func stop() {
         queue.async { [self] in
             if session.isRunning { session.stopRunning() }
-            DispatchQueue.main.async { self.lit = false }
+            DispatchQueue.main.async { self.lit = false; self.focusMark = nil }
+        }
+    }
+
+    private func adjust(_ change: @escaping (AVCaptureDevice) -> Void) {
+        queue.async { [self] in
+            guard session.isRunning, let device, (try? device.lockForConfiguration()) != nil else { return }
+            defer { device.unlockForConfiguration() }
+            change(device)
         }
     }
 
     func light() {
         let enabled = !lit
-        queue.async { [self] in
-            guard let device, device.isTorchAvailable,
-                  (try? device.lockForConfiguration()) != nil else { return }
-            defer { device.unlockForConfiguration() }
+        adjust { device in
+            guard device.isTorchAvailable else { return }
             device.torchMode = enabled ? .on : .off
             DispatchQueue.main.async { self.lit = enabled }
         }
     }
 
-    func focus(_ point: CGPoint? = nil) {
-        queue.async { [self] in
-            let mode: AVCaptureDevice.FocusMode = point == nil ? .continuousAutoFocus : .autoFocus
-            guard let device, device.isFocusPointOfInterestSupported, device.isFocusModeSupported(mode),
-                  (try? device.lockForConfiguration()) != nil else { return }
-            defer { device.unlockForConfiguration() }
-            device.focusPointOfInterest = point ?? CGPoint(x: 0.5, y: 0.5)
+    @MainActor func focus(at tap: CGPoint? = nil, resetBy source: AVCaptureDevice? = nil) {
+        guard status == .ready, let preview else { return }
+        var target = CGPoint(x: 0.5, y: 0.5)
+        if let tap {
+            // Exclude the letterbox and let AVFoundation account for sensor rotation.
+            let video = preview.layerRectConverted(fromMetadataOutputRect: CGRect(x: 0, y: 0, width: 1, height: 1))
+            guard video.contains(tap) else { return }
+            target = preview.captureDevicePointConverted(fromLayerPoint: tap)
+        } else if focusMark != nil { return }
+        adjust { [target] device in
+            if tap == nil {
+                guard device === source, device.isSubjectAreaChangeMonitoringEnabled,
+                      !device.isAdjustingFocus else { return }
+            }
+            let single = tap != nil && device.isFocusModeSupported(.autoFocus)
+            let mode: AVCaptureDevice.FocusMode = single ? .autoFocus : .continuousAutoFocus
+            guard device.isFocusPointOfInterestSupported, device.isFocusModeSupported(mode) else { return }
+            device.focusPointOfInterest = target
             device.focusMode = mode
-            device.isSubjectAreaChangeMonitoringEnabled = point != nil
+            if device.isExposurePointOfInterestSupported, device.isExposureModeSupported(.continuousAutoExposure) {
+                device.exposurePointOfInterest = target
+                device.exposureMode = .continuousAutoExposure
+            }
+            device.isSubjectAreaChangeMonitoringEnabled = tap != nil
+            DispatchQueue.main.async { self.focusMark = tap }
         }
     }
 
@@ -169,21 +185,6 @@ private struct Preview: UIViewRepresentable {
     final class Surface: UIView {
         override class var layerClass: AnyClass { AVCaptureVideoPreviewLayer.self }
         var video: AVCaptureVideoPreviewLayer { layer as! AVCaptureVideoPreviewLayer }
-        var focus: ((CGPoint) -> Void)?
-        @objc func tap(_ gesture: UITapGestureRecognizer) {
-            let p = gesture.location(in: self)
-            focus?(video.captureDevicePointConverted(fromLayerPoint: p))
-            let mark = UIView(frame: CGRect(x: p.x - 30, y: p.y - 30, width: 60, height: 60))
-            mark.isUserInteractionEnabled = false
-            mark.layer.borderColor = UIColor(Color.prune).cgColor
-            mark.layer.borderWidth = 1.5
-            mark.layer.cornerRadius = 9
-            addSubview(mark)
-            UIView
-                .animate(withDuration: 0.35, delay: 0.4) { mark.alpha = 0 } completion: { _ in
-                    mark.removeFromSuperview()
-                }
-        }
     }
 
     func makeUIView(context _: Context) -> Surface {
@@ -193,8 +194,7 @@ private struct Preview: UIViewRepresentable {
         if let connection = view.video.connection, connection.isVideoRotationAngleSupported(90) {
             connection.videoRotationAngle = 90
         }
-        view.focus = { camera.focus($0) }
-        view.addGestureRecognizer(UITapGestureRecognizer(target: view, action: #selector(Surface.tap)))
+        camera.preview = view.video
         return view
     }
 
@@ -220,13 +220,11 @@ struct Capture: View {
 
     private var active: Bool { phase == .active && !document && !picking }
     private var ready: Bool { camera.status == .ready || camera.status == .shooting }
-    private var reading: Bool {
-        #if targetEnvironment(simulator)
-            active && live && frame != nil
-        #else
-            active && live && ready
-        #endif
-    }
+    #if targetEnvironment(simulator)
+        private var reading: Bool { active && live && frame != nil }
+    #else
+        private var reading: Bool { active && live && ready }
+    #endif
 
     var body: some View {
         VStack(spacing: 0) {
@@ -259,7 +257,7 @@ struct Capture: View {
                         }
                     }
                 #else
-                    if ready { Preview(camera: camera) }
+                    if ready { Preview(camera: camera).allowsHitTesting(false) }
                     if camera.status == .starting { ProgressView().tint(Color.pruneLight) }
                     if camera.status == .denied || camera.status == .unavailable {
                         VStack(spacing: 12) {
@@ -288,7 +286,21 @@ struct Capture: View {
                     .padding(.horizontal, 24).padding(.vertical, 42).allowsHitTesting(false)
                 }
                 if camera.status == .shooting { Color.black.opacity(0.4) }
-            }.clipShape(RoundedRectangle(cornerRadius: 18))
+            }
+            .overlay {
+                if let tap = camera.focusMark {
+                    RoundedRectangle(cornerRadius: 10).stroke(Color.pruneLight, lineWidth: 2)
+                        .shadow(color: .black, radius: 2).frame(width: 64, height: 64)
+                        .position(tap).allowsHitTesting(false)
+                        .task(id: tap) {
+                            try? await Task.sleep(for: .seconds(1))
+                            if !Task.isCancelled { withAnimation { camera.focusMark = nil } }
+                        }
+                }
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 18))
+            .contentShape(Rectangle())
+            .onTapGesture { tap in camera.focus(at: tap) }
             HStack(spacing: 0) {
                 ForEach([false, true], id: \.self) { mode in
                     Button { live = mode } label: {
@@ -333,29 +345,16 @@ struct Capture: View {
             guard reading else { return }
             do {
                 #if targetEnvironment(simulator)
-                    guard let frame, let image = CIImage(
-                        data: frame,
-                        options: [.applyOrientationProperty: true]
-                    )
+                    guard let frame, let image = CIImage(data: frame, options: [.applyOrientationProperty: true])
                     else { throw OCR.Failure.image }
-                    let page = try await reader.live(image)
-                    if !Task.isCancelled { result = page }
+                    try await readLive(image)
                 #else
                     let frames = Frames()
                     camera.stream(frames, enabled: true)
                     defer { camera.stream(frames, enabled: false) }
                     for await buffer in frames.pipe.stream {
                         let next = ContinuousClock.now + .milliseconds(200)
-                        do {
-                            let page = try await reader.live(CIImage(cvPixelBuffer: buffer).oriented(.right))
-                            try Task.checkCancellation()
-                            result = page
-                            liveError = nil
-                        } catch OCR.Failure.dense {
-                            try Task.checkCancellation()
-                            result = nil
-                            liveError = OCR.Failure.dense.localizedDescription
-                        }
+                        try await readLive(CIImage(cvPixelBuffer: buffer).oriented(.right))
                         try await Task.sleep(until: next, clock: .continuous)
                     }
                     if !Task.isCancelled { liveError = "Live unavailable. Switch to Photo." }
@@ -382,22 +381,30 @@ struct Capture: View {
         #endif
             .task(id: active) { if active { await camera.start() } else { camera.stop() }}
             .onDisappear { camera.stop() }
-            .onReceive(NotificationCenter.default
-                .publisher(for: AVCaptureDevice.subjectAreaDidChangeNotification))
-            { _ in
-                camera.focus()
+            .onReceive(NotificationCenter.default.publisher(for: AVCaptureDevice.subjectAreaDidChangeNotification)) {
+                camera.focus(resetBy: $0.object as? AVCaptureDevice)
             }
             .alert("Capture failed", isPresented: $failed) { Button("OK", role: .cancel) {}}
             .fullScreenCover(isPresented: $document) {
-                DocumentScanner { result in
+                DocumentScanner { scan, error in
                     document = false
-                    switch result {
-                    case let .success(scan):
-                        if let scan, scan.pageCount > 0 { accept(.scan(scan)) }
-                    case .failure: failed = true
-                    }
+                    if let scan, scan.pageCount > 0 { accept(.scan(scan)) }
+                    failed = error != nil
                 }.ignoresSafeArea()
             }
+    }
+
+    private func readLive(_ image: CIImage) async throws {
+        do {
+            let page = try await reader.live(image)
+            try Task.checkCancellation()
+            result = page
+            liveError = nil
+        } catch OCR.Failure.dense {
+            try Task.checkCancellation()
+            result = nil
+            liveError = OCR.Failure.dense.localizedDescription
+        }
     }
 
     private func capture() {
@@ -434,13 +441,7 @@ private struct LiveOverlay: View {
             return hypot(dx, box.midY - size.height / 2)
         }
         let index = lines.indices.min { distance(lines[$0].box) < distance(lines[$1].box) }
-        return GeometryReader { geo in
-            let rect = AVMakeRect(aspectRatio: size, insideRect: CGRect(origin: .zero, size: geo.size))
-            Highlights(lines: lines, scale: rect.width / size.width, selection: index)
-                .frame(width: rect.width, height: rect.height)
-                .position(x: rect.midX, y: rect.midY)
-        }
-        .overlay(alignment: .bottom) {
+        return Highlights(lines: lines, size: size, selection: index).overlay(alignment: .bottom) {
             Text(error ?? index.map { lines[$0].text } ?? (page == nil ? "Reading…" : "No text found"))
                 .font(.body.weight(.medium)).lineLimit(2).minimumScaleFactor(0.8)
                 .padding(.vertical, 10).padding(.horizontal, 14)
@@ -467,7 +468,7 @@ private struct FrameGuide: Shape {
 }
 
 private struct DocumentScanner: UIViewControllerRepresentable {
-    let finish: (Result<VNDocumentCameraScan?, Error>) -> Void
+    let finish: (VNDocumentCameraScan?, Error?) -> Void
     func makeCoordinator() -> Delegate { Delegate(finish) }
     func makeUIViewController(context: Context) -> VNDocumentCameraViewController {
         let view = VNDocumentCameraViewController()
@@ -477,17 +478,16 @@ private struct DocumentScanner: UIViewControllerRepresentable {
 
     func updateUIViewController(_: VNDocumentCameraViewController, context _: Context) {}
     final class Delegate: NSObject, VNDocumentCameraViewControllerDelegate {
-        let finish: (Result<VNDocumentCameraScan?, Error>) -> Void
-        init(_ finish: @escaping (Result<VNDocumentCameraScan?, Error>) -> Void) { self.finish = finish }
+        let finish: (VNDocumentCameraScan?, Error?) -> Void
+        init(_ finish: @escaping (VNDocumentCameraScan?, Error?) -> Void) { self.finish = finish }
         func documentCameraViewController(
             _: VNDocumentCameraViewController,
             didFinishWith scan: VNDocumentCameraScan
-        ) { finish(.success(scan)) }
-        func documentCameraViewControllerDidCancel(_: VNDocumentCameraViewController) { finish(.success(nil))
-        }
+        ) { finish(scan, nil) }
+        func documentCameraViewControllerDidCancel(_: VNDocumentCameraViewController) { finish(nil, nil) }
 
         func documentCameraViewController(_: VNDocumentCameraViewController, didFailWithError error: Error) {
-            finish(.failure(error))
+            finish(nil, error)
         }
     }
 }
