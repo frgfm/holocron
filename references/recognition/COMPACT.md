@@ -1,0 +1,158 @@
+# Compact printed OCR
+
+Train a page reader for English and French from random weights. It learns from Rust-rendered text, local synthetic pages and an optional slice of [SYNTH-OCR](https://huggingface.co/datasets/PleIAs/SYNTH-OCR). Every training label comes from a generator. Training needs no teacher, language model, browser or real scans.
+
+## Read a page
+
+For an iPhone, follow the [Core ML export and SwiftUI app guide](ios/README.md). The app runs the detector, line reader and layout model locally.
+
+Run these commands from the repository root. The exported directory contains three ONNX models and `metadata.json`. CPU inference needs NumPy, OpenCV, Pillow and ONNX Runtime. The ONNX path does not import PyTorch.
+
+```sh
+run=checkpoints/ocr
+python -m references.recognition.runtime "$run/v2/release/int8" page.jpg --scan --output page.json
+```
+
+The command prints Markdown and saves ordered text, boxes, roles and table coordinates. Use `--body-only` to omit running headers and footers in Markdown. The JSON `text` and `lines` always retain the complete transcript. Omit `--scan` on upright digital images.
+
+In Python, call `CompactOCR(directory, scan=True)` from `references.recognition.runtime` on a Pillow image. To use a PyTorch checkpoint, pass `ocr.pth` to the same command or load `DocumentOCR` from `references.recognition.ocr`. The latter also reads [format 1 checkpoints](DOCUMENTS.md).
+
+## Prepare training data
+
+Use Python 3.11 or later and stable Rust. Install the local extension after syncing dependencies. An exact dependency sync can remove a manually installed wheel.
+
+```sh
+uv sync --locked --extra ocr --extra scripts
+uv pip install --reinstall ./references/recognition/native
+source .venv/bin/activate
+run=checkpoints/ocr
+python scripts/prepare_fonts.py --manifest references/fonts/ocr-print.json --output "$run/engine/fonts" --quiet
+
+python -m references.recognition.synthetic --font-dir "$run/engine/fonts" \
+  --manifest references/fonts/ocr-print.json --renderers rust --detail line \
+  --held-out "Atkinson Hyperlegible" "Barlow Condensed" Bitter Cousine "DM Sans" \
+  "IBM Plex Sans" "Libre Franklin" Merriweather "Space Grotesk" Spectral Ubuntu \
+  "Zilla Slab" "Noto Serif" --seed 160000 --pages 252 --output "$run/v2/rust"
+python -m references.recognition.synthetic.audit "$run/v2/rust/pages.jsonl"
+```
+
+The [print engine](synthetic/README.md) needs an empty output directory. It records source IDs, split, font hashes and image hashes. The compact trainer verifies the fonts and streams 16 pages at a time.
+
+The mixed run also uses the following fixed windows of the SYNTH-OCR training split. The first three reproduce the earlier development and training manifests. The new evaluation panel keeps one page per source outside all three. The new training window excludes the evaluation sources and held font families. Keep the two development panels out of training too.
+
+```sh
+python -m references.recognition.prepare_synth_ocr "$run/pleias-dev" --offset 0
+python -m references.recognition.prepare_synth_ocr "$run/pleias" --offset 1000
+python -m references.recognition.prepare_synth_ocr "$run/pleias-train" --offset 200 --batches 5
+python -m references.recognition.prepare_synth_ocr "$run/v2/test" --offset 73000 --batches 7 \
+  --holdout "$run/pleias-train/pages.jsonl" "$run/pleias-dev/pages.jsonl" "$run/pleias/pages.jsonl"
+python -m references.recognition.prepare_synth_ocr "$run/v2/train" --offset 3000 --batches 50
+```
+
+## Train, export and evaluate
+
+```sh
+python -m references.recognition.train_document --compact "$run/engine/fonts" \
+  --corpus "$run/v2/rust/pages.jsonl" --synth-ocr "$run/v2/train/pages.jsonl" \
+  --reserve "$run/pleias-dev/pages.jsonl" "$run/pleias/pages.jsonl" "$run/v2/test/pages.jsonl" \
+  --reader-steps 125000 --refine-steps 18000 --device auto --detector-device cpu --detector-threads 2 \
+  --output-dir "$run/v2/release"
+
+python -m references.recognition.export "$run/v2/release/ocr.pth" "$run/v2/release/int8" \
+  --corpus "$run/v2/rust/pages.jsonl"
+python -m references.recognition.evaluate_document "$run/v2/release/int8" --scan \
+  --jsonl "$run/v2/test/pages.jsonl" --output "$run/v2/release/test.json"
+```
+
+To train exclusively on locally generated examples, omit the SYNTH-OCR downloads, `--synth-ocr` and `--reserve`. For a smoke test set `--detector-steps 3 --layout-steps 12 --reader-steps 8 --refine-steps 2` and use a separate output directory. Export without `--corpus` for full precision. The 8-bit export calibrates the convolutional models on training pages and keeps the small layout network in floating point.
+
+- **Detection** groups adjacent pixels before a small U-Net, then expands the output to line centers and top and bottom distances. On scans, the pipeline corrects perspective when it can identify a distorted sheet. Otherwise it estimates tilt from the page's edges. It maps all boxes back to the input.
+- **Recognition** mixes live strips and perspective-corrected crops. It increases line length and degradation over time. The 32-row reader predicts one frame per four columns. Connectionist temporal classification (CTC) learns the sequence. A second loss uses glyph advances to guide alignment on live renders. It shares the same logits and adds no inference weights.
+- **Refinement** introduces worn print, compressed characters, missing scanlines and historical spelling. It averages the reader weights before and after this pass. Only one reader runs at inference.
+- **Reading order** uses the relative position and overlap of two boxes, the surrounding lines and simple text statistics. Training shuffles lines and injects detection errors. Each line receives a role and a score against every other line. For dense pages the model processes at most 512 lines at once. This changes the context available for each vote and reduces peak memory.
+
+The default 62,500 reader updates sample two million lines. The command above samples 4,576,000 lines across both passes. Draws can revisit a page crop. The mixed pool contains 252 local pages and 984 eligible SYNTH-OCR pages, with 126,008 annotated lines in 700 source groups. The live renderer samples 68 font files from 49 families.
+
+The measured configuration uses seed 610, 14,000 detector updates on CPU, 80,000 layout updates on one CPU thread and 125,000 reader updates on Apple MPS. The final 18,000 updates continue the same reader with seed 611. Omitting both detector overrides uses the main device. Weights and timings can vary by device.
+
+The selected stages took about 107 minutes in total on a shared M3 Pro. A full command replay used the previous four-role layout. We repeated the complete five-role layout stage separately after adding running headers. Across those runs, all 122 detector, reader and layout tensors in the release matched exactly. The clean-install smoke test ran all stages together with the final code.
+
+## What changed
+
+| Component | Original mixed checkpoint | Compact checkpoint |
+| --- | ---: | ---: |
+| Line detector | 71,219 | 40,956 |
+| Line reader | 532,522 | 238,269 |
+| Reading order and roles | 40,804 | 12,858 |
+| **Parameters** | **644,545** | **292,083** |
+
+The compact model uses one channel, 32 rows, 172 output symbols plus the CTC blank and four residual temporal blocks. Each block projects 96 channels down to 40 before applying a horizontal convolution. The layout model compares distances relative to the page and the dimensions of each line. It uses text length, digit and capital fractions, space count, a final hyphen and an initial lowercase character. The model learns from the known reading order. At inference it sees only predicted text and boxes.
+
+We used three synthetic development panels of 36, 27 and 23 pages, 14 simulated PDF scans and 42 simulated photos. The first two panels share one source. Data, training budget, preprocessing and architecture all changed from the [original mixed recipe](DOCUMENTS.md).
+
+## Accuracy
+
+Character error rate (CER) divides the number of inserted, deleted and substituted characters by the reference character count. Lower is better. Isolated lines use the known text regions. Page scores start from pixels and include missed and extra lines, whitespace and reading order.
+
+| CER | Original mixed | Compact INT8 | [Indra Tiny](https://huggingface.co/datalab-to/indra-tiny) | [Pleias OCR](https://pleias.ai/blog/pleias-ocr) |
+| --- | ---: | ---: | ---: | ---: |
+| New synthetic sources, isolated lines | 12.55% | 1.72% | 3.23% | 1.66% |
+| New sources, lines up to 18 px tall | 16.27% | 2.37% | 4.56% | 2.34% |
+| New sources, complete pages | 44.37% | 12.16% | 12.37% | 7.61% |
+| Earlier synthetic panel, isolated lines | 14.33% | 2.43% | 3.72% | 1.56% |
+| Earlier panel, complete pages | 38.89% | 14.86% | 22.31% | 9.58% |
+| [SROIE](https://huggingface.co/datasets/jsdnrs/ICDAR2019-SROIE) receipt regions | 31.98% | 15.07% | 12.45% | 11.55% |
+| [Tapuscorpus](https://github.com/HTR-United/tapuscorpus) French typewriting | 46.70% | 16.59% | 49.57% | 8.29% |
+
+These are local runs. The earlier 127-page panel and real line sets were measured after the first training round. Those results motivated further synthetic experiments. The 58 new sources and 112 local renders stayed separate until the final checkpoint was fixed. No real images, real labels or other OCR predictions entered training. External systems may have seen related documents.
+
+On the 58 new SYNTH-OCR pages the reader made 2,927 edits in 170,669 characters. It read 78.5% of the 7,768 lines exactly. Pleias made 2,836 edits and read 89.0% exactly. Page assembly remains a limitation. On 6,593 matched lines, putting identical predictions in reference order reduced error from 8.67% to 1.84%. That diagnostic omits unmatched lines.
+
+The local test rendered 56 new templates twice, through Rust and PDF, with 13 held-out font families. It produced 1.92% isolated-line CER and 6.01% page CER. The model recovered 7,303 of 10,246 cells with the correct text, row and column. The real line sets cover 19,385 nonempty regions with positive area on 361 receipts, uppercased for comparison, and 4,136 typewritten lines on 148 pages from Alix Chagué's Tapuscorpus (CC BY 4.0).
+
+### Public document benchmarks
+
+| Metric | Original mixed | Compact INT8 | Compact body only | Indra Tiny | Pleias OCR |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Historical reading CER, lower is better | 31.02% | 7.02% | 7.46% | 5.37% | — |
+| olmOCR-Bench pass rate, higher is better | 26.6% | 36.5% | 41.2% | 53.6% | 73.3% |
+
+The [FineBooks scorer](https://github.com/finebooks/bhl-ocr-eval/releases/tag/board-2026-12-15) normalizes reading text across 2,165 [historical pages](https://huggingface.co/datasets/finebooks/bhl-impact-gt). We reproduced the published Indra result from its predictions. Filtering out predicted page furniture reduced recall on these books. Keep the full text for transcription.
+
+The [olmOCR-Bench](https://github.com/allenai/olmocr/blob/main/olmocr/bench/README.md) run used identical grayscale renders of all 1,403 pages, no PDF text layer and one Markdown output per configuration. The official grader averages eight categories over 8,413 checks. The compact model passed 50.7% of dense small-print checks and 52.5% of multi-column checks. It has no math specialist and scored zero in both math categories. It remains well behind the general-purpose systems on this benchmark.
+
+### CPU measurements
+
+| Apple M3 Pro | Parameters | One line | Page median | Pages/s | Peak RSS |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Original mixed PyTorch | 644,545 | 0.915 ms | 1,132 ms | 0.79 | 2,682 MiB |
+| Compact PyTorch | 292,083 | 0.693 ms | 751 ms | 1.25 | 2,513 MiB |
+| Compact ONNX FP32 | 292,083 | 1.141 ms | 202 ms | 4.85 | 424 MiB |
+| Compact ONNX INT8 | 292,083 | 0.447 ms | 155 ms | 6.43 | 443 MiB |
+
+One line measures the batch-one 32×512 forward pass on one CPU thread. Page runs use three threads and include file loading through ordered text on 12 fixed development images. Values are medians across five fresh processes for lines and three for pages. Peak RSS includes runtime libraries. Larger workloads can use more memory.
+
+The INT8 bundle uses 388,717 bytes including metadata. On 100 development pages, line CER changed from 2.65% in FP32 to 2.68% in INT8. Page CER was 7.77% in both. The [measurement record](results/compact.json) includes raw counts, input hashes, model sizes and benchmark conditions.
+
+### Recreate the 58-source test
+
+These commands use Bash or Zsh. Exclude all earlier source IDs and the extra development slice. Pool the character and edit counts across both windows.
+
+```sh
+blocked=("$run/pleias-dev/pages.jsonl" "$run/pleias/pages.jsonl" "$run/pleias-train/pages.jsonl"
+         "$run/v2/train/pages.jsonl" "$run/v2/test/pages.jsonl")
+python -m references.recognition.prepare_synth_ocr "$run/v2/extra-dev" --offset 16000 --batches 8 \
+  --holdout "${blocked[@]}"
+python -m references.recognition.prepare_synth_ocr "$run/v2/fresh" --offset 45000 --batches 16 \
+  --holdout "${blocked[@]}" "$run/v2/extra-dev/pages.jsonl"
+python -m references.recognition.prepare_synth_ocr "$run/v2/fresh2" --offset 90000 --batches 12 \
+  --holdout "${blocked[@]}" "$run/v2/extra-dev/pages.jsonl" "$run/v2/fresh/pages.jsonl"
+for name in fresh fresh2; do
+  python -m references.recognition.evaluate_document "$run/v2/release/int8" --scan \
+    --jsonl "$run/v2/$name/pages.jsonl" --output "$run/v2/release/$name.json"
+done
+jq -s 'map(.results.all.counts) | {
+  line_cer: ((map(.rectified_errors) | add) / (map(.rectified_characters) | add)),
+  page_cer: ((map(.errors) | add) / (map(.characters) | add))
+}' "$run/v2/release/fresh.json" "$run/v2/release/fresh2.json"
+```

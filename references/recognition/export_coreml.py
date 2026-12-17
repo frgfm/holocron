@@ -1,0 +1,114 @@
+# Copyright (C) 2019-2026, François-Guillaume Fernandez.
+
+# This program is licensed under the Apache License 2.0.
+# See LICENSE or go to <https://www.apache.org/licenses/LICENSE-2.0> for full license details.
+
+"""Export a compact OCR checkpoint as three flexible Core ML programs on macOS."""
+
+import argparse
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+import numpy as np
+import torch
+
+from references.classification._fonts import _sha256
+from references.recognition.ocr import DocumentOCR
+
+
+@torch.inference_mode()
+def export(checkpoint: Path, output: Path) -> None:
+    import coremltools as ct  # ty: ignore[import-not-found]  # noqa: PLC0415
+    import coremltools.optimize.coreml as opt  # ty: ignore[import-not-found]  # noqa: PLC0415
+
+    if output.exists() or output.is_symlink():
+        raise FileExistsError(output)
+    net = DocumentOCR(checkpoint)
+    if not net.compact:
+        raise ValueError("expected a compact document checkpoint")
+    # Inputs are padded to multiples of eight. Each decoder stage therefore
+    # upsamples by exactly two, which Core ML can trace for flexible sizes.
+    for block in net.detector[1].decoder:
+        block.padding = 0
+
+    batch = ct.RangeDim(1, 16, default=1)
+    rng = torch.Generator().manual_seed(610)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=output.parent) as tmp:
+        folder = Path(tmp) / "Models"
+        folder.mkdir()
+
+        def convert(name, inputs, outputs, examples):
+            model = getattr(net, name)
+            traced = torch.jit.trace(model, examples[0], check_trace=False)
+            program = ct.convert(
+                traced,
+                inputs=inputs,
+                outputs=[ct.TensorType(key, dtype=np.float32) for key in outputs],
+                minimum_deployment_target=ct.target.iOS17,
+                compute_precision=ct.precision.FLOAT32 if name == "layout" else ct.precision.FLOAT16,
+                compute_units=ct.ComputeUnit.CPU_ONLY,
+            )
+            if name != "layout":
+                quantizer = opt.OpLinearQuantizerConfig(mode="linear_symmetric", weight_threshold=512)
+                program = opt.linear_quantize_weights(program, config=opt.OptimizationConfig(global_config=quantizer))
+            path = folder / f"{name}.mlpackage"
+            program.save(str(path))
+            saved = ct.models.MLModel(str(path), compute_units=ct.ComputeUnit.CPU_ONLY)
+            for args in examples:
+                results = saved.predict({i.name: a.numpy() for i, a in zip(inputs, args, strict=True)})
+                expected = model(*args)
+                for key, tensor in zip(outputs, expected if isinstance(expected, tuple) else (expected,), strict=True):
+                    value = results[key]
+                    if value.shape != tuple(tensor.shape) or not np.isfinite(value).all():
+                        raise ValueError(f"invalid {name} output {key}")
+                    error = np.abs(value - tensor.numpy()).mean()
+                    if error > (0.001 if name == "layout" else 0.25):
+                        raise ValueError(f"{name} mean absolute error {error}")
+                    print(name, key, value.shape, float(error))
+
+        convert(
+            "detector",
+            [
+                ct.TensorType(
+                    "images", shape=(1, 1, ct.RangeDim(8, 1536, default=256), ct.RangeDim(8, 1536, default=320))
+                )
+            ],
+            ["regions"],
+            [(torch.rand(1, 1, h, w, generator=rng),) for h, w in [(256, 320), (320, 192)]],
+        )
+        convert(
+            "reader",
+            [
+                ct.TensorType("images", shape=(batch, 1, 32, ct.RangeDim(4, 4104, default=512))),
+                ct.TensorType("lengths", shape=(batch,), dtype=np.int32),
+            ],
+            ["logp"],
+            [
+                (
+                    torch.rand(len(lengths), 1, 32, lengths[0] * 4, generator=rng) * 2 - 1,
+                    torch.tensor(lengths, dtype=torch.int32),
+                )
+                for lengths in [[128], [93, 80, 40]]
+            ],
+        )
+        convert(
+            "layout",
+            [ct.TensorType("lines", shape=(ct.RangeDim(1, 512, default=5), 10))],
+            ["roles", "scores"],
+            [(torch.rand(n, 10, generator=rng),) for n in (5, 1, 29)],
+        )
+        info = {key: net.metadata[key] for key in ("alphabet", "roles", "parameters")}
+        info["checkpoint_sha256"] = _sha256(checkpoint)
+        (folder / "ocr.json").write_text(json.dumps(info, ensure_ascii=False) + "\n", encoding="utf-8")
+        folder.rename(output)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("checkpoint", type=Path)
+    parser.add_argument("output", type=Path)
+    args = parser.parse_args()
+    torch.set_num_threads(2)
+    export(args.checkpoint, args.output)

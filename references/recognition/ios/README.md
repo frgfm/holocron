@@ -1,0 +1,56 @@
+# Holocron for iPhone
+
+This small SwiftUI app runs the [compact printed OCR model](../COMPACT.md) on iOS 17 or newer. It reads English and French print locally. The app has no server, API key, Python runtime or third-party Swift dependencies.
+
+## Run the app
+
+The [Models](Models) directory includes the detector, line reader, layout model and alphabet. The three Core ML packages come from the [292,083-parameter checkpoint](../results/compact.json). The [model metadata](Models/ocr.json) records its SHA-256. No download or training is needed.
+
+On a Mac with Xcode and XcodeGen, run these commands from the repository root.
+
+```sh
+cd references/recognition/ios
+xcodegen generate
+open Holocron.xcodeproj
+```
+
+For a simulator, choose an iPhone destination and press **⌘R**. For a physical phone, choose your team in **Signing & Capabilities**. Change the bundle identifier if Xcode asks for a unique one. Select the paired iPhone and press **⌘R**. See [Apple’s device setup](https://developer.apple.com/documentation/xcode/running-your-app-on-simulated-or-physical-devices).
+
+## Scan text
+
+Allow camera access. Tap the viewfinder to focus and use the light if needed. Switch modes above the shutter.
+
+- **Photo** opens by default. Press the shutter to capture a still, correct small tilts and run OCR once. Use it for fine print.
+- **Live** highlights recognized lines as you aim. The caption shows the line nearest the center. Tap **Pause** to review and copy the last analyzed frame. **Camera** resumes Live.
+
+**Photos** reads an existing image. **Pages** opens the system document scanner for page correction and multipage capture. Use the arrows to read each page.
+
+On **Page**, tap or drag over a line and use **Copy line**. Tap empty space to clear the selection. **Text** places the recognized words back on a clean page. Pinch or double-tap to zoom. **Copy text** copies the plain transcript in reading order. The menu can hide highlights, filter headers and footers, or run the still-image recognizer again. **Camera** discards the result. The app keeps scans in memory and copies text locally only on request.
+
+Word positions are estimates. The reader locates spaces as it decodes each line, refines the gaps against the image and maps them back to page coordinates. The Text tab uses an in-memory PDF with selectable system type. It keeps the space occupied by figures and images empty. Opening Text requires no additional OCR pass.
+
+Live accepts at most five frames per second, skipping frames while the model is busy. It uses up to 1,920 pixels on the long side and skips tilt correction to keep highlights aligned with the preview. Hold the phone steady and level. The timer measures OCR and any tilt correction, excluding capture, decoding, model loading and display. Check names, amounts, accents and punctuation against the original.
+
+In the iOS simulator, **Photos** loads a picture into the viewfinder. **Photo** waits for the shutter. **Live** automatically reads the loaded frame once. **Clear** removes it. Continuous capture, focus, the flashlight and the document scanner require a physical device.
+
+## Export another checkpoint
+
+On Apple Silicon, start at the repository root with a [compact PyTorch checkpoint](../COMPACT.md), uv and Python 3.11. The exporter needs a new output directory. It verifies the saved models with the local Core ML runtime. To try them in the app, replace the contents of `Models` with the exported files and rebuild.
+
+```sh
+uv sync --locked --extra ocr --extra coreml --inexact
+.venv/bin/python -m references.recognition.export_coreml \
+  checkpoints/ocr/v2/release/ocr.pth checkpoints/ocr/v2/coreml
+```
+
+## Model interface
+
+The models are [flexible-shape ML Programs](https://apple.github.io/coremltools/docs-guides/source/flexible-inputs.html). Convolutions use FP16 computation with 8-bit compressed weights on eligible layers. Layout uses FP32. Inputs and outputs use Float32 except for the reader lengths.
+
+| Package | Inputs | Outputs |
+|---|---|---|
+| detector | `images` [1,1,H,W], multiples of 8 through 1536, paper 0 and ink 1 | `regions` [1,3,H,W] with center logits and two offset channels |
+| reader | `images` [B,1,32,W], B up to 16, W a multiple of 4 through 4104, paper +1 and ink −1. `lengths` [B] Int32 in frames | `logp` [W/4,B,173] with CTC blank at index 0 |
+| layout | `lines` [N,10], 1–512 lines, normalized boxes and six text statistics | `roles` [N,5] and `scores` [N,N] |
+
+The app decodes still images at up to 2,560 pixels on the long side. It detects in overlapping bands, normalizes line crops, batches similar widths, collapses repeated predictions and ranks lines using pairwise scores. It returns plain text. The Swift path has its own tilt correction and fragment joining. It does not reconstruct table cells or math markup. For very dense pages with more than 1,500 initial detections, use a smaller section.
