@@ -1,0 +1,106 @@
+# Copyright (C) 2019-2026, François-Guillaume Fernandez.
+
+# This program is licensed under the Apache License 2.0.
+# See LICENSE or go to <https://www.apache.org/licenses/LICENSE-2.0> for full license details.
+
+"""Load a generated corpus and read the original perspective-correct line crops."""
+
+import json
+
+import numpy as np
+
+from references.classification._fonts import _sha256
+from references.recognition.documents import Document, Line
+from references.recognition.runtime import rectified_strip  # noqa: F401
+from references.recognition.synth_ocr import indexed_rows, read_page, source_group, training_records
+
+_ROLES = {
+    "table_cell": "cell",
+    "running_head": "header",
+    "page_number": "footer",
+    "footer": "footer",
+    "title": "title",
+    "heading": "title",
+}
+
+
+class Corpus:
+    """Index a generated training manifest by byte offset, leaving the pixels on disk."""
+
+    def __init__(self, path):
+        self.path = path
+        self.recipe = json.loads(path.with_name("recipe.json").read_text(encoding="utf-8"))
+        if self.recipe["configuration"]["split"] != "train":
+            raise ValueError("cannot train on a held-out corpus")
+        if _sha256(path) != self.recipe["pages_sha256"]:
+            raise ValueError("generated manifest checksum mismatch")
+        self.offsets = []
+        self.sources = set()
+        self.supplement = []
+        allowed = {record["family"] for record in self.recipe["fonts"]}
+        if allowed.intersection(self.recipe["configuration"]["held_out"]):
+            raise ValueError("training recipe includes a held-out family")
+        for pos, row in indexed_rows(path):
+            if row["split"] != "train" or any(line["font"] not in allowed for line in row["lines"]):
+                raise ValueError("unexpected font or split in training corpus")
+            self.offsets.append((path, pos))
+            self.sources.add(row["source_id"])
+        if not self.offsets:
+            raise ValueError("empty synthetic corpus")
+
+    def include(self, path, reserved):
+        held = self.recipe["configuration"]["held_out"]
+        count = 0
+        for offset, row, labels in training_records(path, reserved, held):
+            # Some external fonts include a style suffix such as "Bitter Thin".
+            if len(labels) < 2 or any((label.get("font") or "").startswith(f + " ") for label in labels for f in held):
+                continue
+            self.offsets.append((path, offset))
+            self.sources.add(source_group(row))
+            count += len(labels)
+        if not count:
+            raise ValueError("no eligible SYNTH-OCR pages")
+        return count
+
+    def _read(self, sample):
+        if isinstance(sample, Document):
+            return sample
+        path, offset = sample
+        with path.open("rb") as file:
+            file.seek(offset)
+            row = json.loads(file.readline())
+        image, labels = read_page(path, row)
+        if path == self.path:
+            return document(image, row)
+        quads = [item["quad"] for item in labels]
+        points = np.asarray(quads)
+        boxes = np.hstack((points.min(1), points.max(1))).round().astype(int).tolist()
+        lines = [
+            Line(item["text"], tuple(box), _ROLES.get(item["role"], "body"))
+            for item, box in zip(labels, boxes, strict=True)
+        ]
+        return Document(image, lines, row["language"], row["document_type"], quads)
+
+    def windows(self, rng, size=16):
+        if size < 1:
+            raise ValueError("window size must be positive")
+        while True:
+            samples = [*self.offsets, *self.supplement]
+            rng.shuffle(samples)
+            for start in range(0, len(samples), size):
+                yield [self._read(sample) for sample in samples[start : start + size]]
+
+
+def document(image, row):
+    if image.size != (row["width"], row["height"]):
+        raise ValueError("page dimensions disagree with generated labels")
+    lines = []
+    quads = []
+    for index, item in enumerate(row["lines"]):
+        if item["order"] != index:
+            raise ValueError("generated line order changed")
+        left, top, right, bottom = item["bbox"]
+        box = (int(left), int(top), int(np.ceil(right)), int(np.ceil(bottom)))
+        lines.append(Line(item["text"], box, item["role"], item.get("row", -1), item.get("column", -1)))
+        quads.append(item["quad"])
+    return Document(image, lines, row["language"], row["document_type"], quads, row["renderer"])

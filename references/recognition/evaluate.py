@@ -18,7 +18,7 @@ from PIL import Image
 from PIL import __version__ as pillow_version
 from torch.utils.data import DataLoader
 
-from holocron.models.recognition import CharacterClassifier, CTCRecognizer
+from holocron.models.recognition import CharacterClassifier, ConvCTCRecognizer, CTCRecognizer
 from holocron.utils import CTCCodec, prefix_beam_decode
 from references.classification.train_characters import _sha256, resolve_font_records
 from references.recognition.data import (
@@ -195,10 +195,11 @@ def transcribe_page(model, codec, image, device="cpu", batch_size=32, beam_width
 def load_checkpoint(path, device):
     checkpoint = torch.load(path, map_location="cpu", weights_only=True)
     codec = CTCCodec(checkpoint["alphabet"])
+    recognizer = ConvCTCRecognizer if checkpoint["configuration"].get("architecture") == "conv" else CTCRecognizer
     model = (
         CharacterClassifier(len(codec.alphabet))
         if checkpoint["task"] == "characters"
-        else CTCRecognizer(len(codec.alphabet))
+        else recognizer(len(codec.alphabet))
     )
     model.load_state_dict(checkpoint["model"])
     model.deskew = checkpoint["configuration"].get("deskew", False)

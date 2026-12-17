@@ -49,6 +49,7 @@ coreml = [
     "coremltools==9.0; python_version < '3.14'",
 ]
 test = [
+    "pylocron[ocr]",
     "pytest==9.1.1",
     "pytest-cov==7.1.0",
     "pytest-pretty==1.3.0",
@@ -80,6 +81,15 @@ docs = [
     "mkdocstrings[python]==1.0.7",
     "griffe-typingdoc==0.3.2",
     "mkdocs-llmstxt==0.4.0",
+]
+ocr = [
+    "opencv-python-headless>=4.10,<6",
+    "rapidfuzz>=3,<4",
+]
+ocr-render = [
+    "pylocron[ocr]",
+    "playwright>=1.55,<2",
+    "pypdfium2>=4.30,<6",
 ]
 
 

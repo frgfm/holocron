@@ -6,7 +6,6 @@
 """Train a character classifier from live synthetic images."""
 
 import argparse
-import hashlib
 import json
 import math
 import os
@@ -14,14 +13,12 @@ import platform
 import time
 import warnings
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
 from typing import Any
 
 import matplotlib.pyplot as plt
 import torch
-from matplotlib.ft2font import FT2Font
 from PIL import Image, ImageFont
 from torch import Tensor, nn
 from torch.utils.data import DataLoader, Dataset, RandomSampler, Sampler, SequentialSampler
@@ -32,10 +29,14 @@ from torchvision.transforms.v2.functional import InterpolationMode, to_pil_image
 
 from holocron.models import classification
 from holocron.trainer import ClassificationTrainer, resolve_device
-from holocron.utils import find_fonts, render_text
+from holocron.utils import render_text
+
+if __package__:
+    from ._fonts import FontRecord, _inspect_fonts, _sha256, resolve_font_records
+else:  # Also support python references/classification/train_characters.py
+    from _fonts import FontRecord, _inspect_fonts, _sha256, resolve_font_records
 
 DEFAULT_ALPHABET = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
-FONT_EXTENSIONS = {".otf", ".ttc", ".ttf"}
 MODEL_NAMES = (
     "alexnet",
     *sorted(
@@ -44,17 +45,6 @@ MODEL_NAMES = (
         if name.islower() and not name.startswith("_") and callable(value)
     ),
 )
-
-
-@dataclass(frozen=True)
-class FontRecord:
-    """Resolved local font and its optional manifest metadata."""
-
-    path: Path
-    family: str
-    style: str | None = None
-    sha256: str | None = None
-    source: str | None = None
 
 
 def _validate_alphabet(alphabet: Sequence[str]) -> tuple[str, ...]:
@@ -68,47 +58,6 @@ def _validate_alphabet(alphabet: Sequence[str]) -> tuple[str, ...]:
     if any(not character.isprintable() or character.isspace() for character in classes):
         raise ValueError("alphabet must contain visible characters only")
     return classes
-
-
-def _as_font_record(record: FontRecord | str | Path) -> FontRecord:
-    if isinstance(record, FontRecord):
-        return record
-    path = Path(record).expanduser().resolve()
-    return FontRecord(path, str(path))
-
-
-def _inspect_fonts(
-    classes: Sequence[str], fonts: Sequence[FontRecord | str | Path], render_size: int
-) -> tuple[tuple[FontRecord, ...], list[list[FontRecord]]]:
-    records = tuple(_as_font_record(record) for record in fonts)
-    if not records:
-        raise ValueError("fonts must not be empty")
-    if len({record.path for record in records}) != len(records):
-        raise ValueError("fonts must not contain duplicate paths")
-
-    compatible: list[list[FontRecord]] = [[] for _ in classes]
-    validated_records = []
-    for record in records:
-        if not record.path.is_file():
-            raise FileNotFoundError(f"font file does not exist: {record.path}")
-        try:
-            font_info = FT2Font(str(record.path))
-            codepoints = font_info.get_charmap()
-            font = ImageFont.truetype(str(record.path), render_size)
-        except (OSError, RuntimeError, ValueError) as exc:
-            raise ValueError(f"unable to load font: {record.path}") from exc
-
-        resolved_record = replace(record, family=font_info.family_name, style=font_info.style_name)
-        validated_records.append(resolved_record)
-        for class_index, character in enumerate(classes):
-            if ord(character) not in codepoints:
-                continue
-            try:
-                render_text(character, font)
-            except ValueError:
-                continue
-            compatible[class_index].append(resolved_record)
-    return tuple(validated_records), compatible
 
 
 def _group_fonts(
@@ -196,96 +145,6 @@ class SyntheticCharacterDataset(Dataset[tuple[Tensor, int]]):
         record = self._select_font(index, class_index)
         image = render_text(self.classes[class_index], self._get_font(record.path))
         return self.transform(image), class_index
-
-
-def _sha256(path: Path) -> str:
-    with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
-
-
-def _manifest_font_records(
-    font_dir: Path, manifest_path: Path, sources: dict[str, Any], font_entries: Sequence[Any]
-) -> tuple[FontRecord, ...]:
-    records = []
-    for entry in font_entries:
-        try:
-            filename = entry["filename"]
-            family = entry["family"]
-            expected_hash = entry["sha256"].lower()
-            source = entry["source"]
-        except (AttributeError, KeyError, TypeError) as exc:
-            raise ValueError(f"invalid font entry in manifest: {manifest_path}") from exc
-        if not all(isinstance(value, str) for value in (filename, family, expected_hash, source)):
-            raise ValueError(f"invalid font entry in manifest: {manifest_path}")
-        if source not in sources:
-            raise ValueError(f"unknown font source in manifest: {source}")
-        try:
-            valid_checksum = len(bytes.fromhex(expected_hash)) == 32
-        except ValueError:
-            valid_checksum = False
-        if not valid_checksum:
-            raise ValueError(f"invalid font checksum: {filename}")
-        if Path(filename).name != filename:
-            raise ValueError(f"invalid font filename: {filename}")
-        path = (font_dir / filename).resolve()
-        if not path.is_file():
-            raise FileNotFoundError(f"font file does not exist: {path}")
-        actual_hash = _sha256(path)
-        if actual_hash != expected_hash:
-            raise ValueError(f"font checksum mismatch: {path}")
-        records.append(FontRecord(path, family, entry.get("style"), actual_hash, source))
-    return tuple(records)
-
-
-def resolve_font_records(
-    alphabet: Sequence[str], font_dir: Path | None, manifest_path: Path | None
-) -> tuple[tuple[FontRecord, ...], dict[str, Any] | None]:
-    """Resolve local font files and optional manifest provenance.
-
-    Returns:
-        font records and optional manifest metadata
-
-    Raises:
-        NotADirectoryError: if the requested font directory does not exist
-        TypeError: if a manifest source has an invalid type
-        ValueError: if the inputs, manifest, checksums, or discovered corpus are invalid
-    """
-    if manifest_path is not None:
-        if font_dir is None:
-            raise ValueError("--manifest requires --font-dir")
-        try:
-            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-            if manifest.get("version") != 1:
-                raise ValueError("unsupported font manifest version")
-            sources = manifest["sources"]
-            font_entries = manifest["fonts"]
-        except (KeyError, TypeError, json.JSONDecodeError) as exc:
-            raise ValueError(f"invalid font manifest: {manifest_path}") from exc
-        if not isinstance(sources, dict) or not isinstance(font_entries, list):
-            raise TypeError(f"invalid font manifest structure: {manifest_path}")
-        if any(not isinstance(source, dict) for source in sources.values()):
-            raise TypeError(f"invalid font source in manifest: {manifest_path}")
-
-        records = _manifest_font_records(font_dir, manifest_path, sources, font_entries)
-        manifest_info = {
-            "path": str(manifest_path.resolve()),
-            "version": manifest["version"],
-            "source_revisions": {name: source.get("revision") for name, source in sources.items()},
-        }
-        return records, manifest_info
-
-    if font_dir is not None:
-        if not font_dir.is_dir():
-            raise NotADirectoryError(f"font directory does not exist: {font_dir}")
-        paths = sorted(
-            path.resolve() for path in font_dir.rglob("*") if path.is_file() and path.suffix.lower() in FONT_EXTENSIONS
-        )
-    else:
-        paths = [Path(path).resolve() for path in find_fonts("".join(alphabet))]
-
-    if not paths:
-        raise ValueError("no local font files found")
-    return tuple(FontRecord(path, str(path)) for path in paths), None
 
 
 def square_pad(image: Image.Image, margin: int) -> Image.Image:

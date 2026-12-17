@@ -1,0 +1,18 @@
+[package]
+name = "holocron-print"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+
+[lib]
+name = "holocron_print"
+crate-type = ["cdylib"]
+
+[dependencies]
+pyo3 = { version = "0.30", features = ["abi3-py311"] }
+swash = "0.2.11"
+
+[profile.release]
+lto = "thin"
+strip = true
