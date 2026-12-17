@@ -132,7 +132,7 @@ The [olmOCR-Bench](https://github.com/allenai/olmocr/blob/main/olmocr/bench/READ
 
 One line measures the batch-one 32×512 forward pass on one CPU thread. Page runs use three threads and include file loading through ordered text on 12 fixed development images. Values are medians across five fresh processes for lines and three for pages. Peak RSS includes runtime libraries. Larger workloads can use more memory.
 
-The INT8 bundle uses 388,717 bytes including metadata. On 100 development pages, line CER changed from 2.65% in FP32 to 2.68% in INT8. Page CER was 7.77% in both. The [measurement record](results/compact.json) includes raw counts, input hashes, model sizes and benchmark conditions.
+The INT8 bundle uses 388,717 bytes including metadata. On 100 development pages, line CER changed from 2.65% in FP32 to 2.68% in INT8. Page CER was 7.77% in both. The [measurement archive](https://github.com/user-attachments/files/36503454/Holocron-OCR-measurements.zip) includes raw counts, input hashes, model sizes and benchmark conditions.
 
 ### Recreate the 58-source test
 

@@ -102,7 +102,7 @@ Use `--seen --seed 50000` for local development. The optional examples folder st
 
 ## Measured results
 
-The two runs used the same synthetic line pretraining checkpoint. Local training sampled 14,010 annotated lines on 256 generated pages. Mixed training sampled from 25,071 lines on 389 pages. Both runs used seed 1234 on an M3 Pro. The [counts and checkpoint hashes](results/document-evaluation.json) record this experiment.
+The two runs used the same synthetic line pretraining checkpoint. Local training sampled 14,010 annotated lines on 256 generated pages. Mixed training sampled from 25,071 lines on 389 pages. Both runs used seed 1234 on an M3 Pro. The [counts and checkpoint hashes](https://github.com/user-attachments/files/36503454/Holocron-OCR-measurements.zip) record this experiment.
 
 | Evaluation set | Training pages | Detection F1 | Page CER ↓ | Exact transcripts |
 | --- | --- | ---: | ---: | ---: |
