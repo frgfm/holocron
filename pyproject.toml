@@ -49,7 +49,6 @@ coreml = [
     "coremltools==9.0; python_version < '3.14'",
 ]
 test = [
-    "pylocron[ocr]",
     "pytest==9.1.1",
     "pytest-cov==7.1.0",
     "pytest-pretty==1.3.0",
@@ -82,16 +81,19 @@ docs = [
     "griffe-typingdoc==0.3.2",
     "mkdocs-llmstxt==0.4.0",
 ]
-ocr = [
-    "opencv-python-headless>=4.10,<6",
-    "rapidfuzz>=3,<4",
-]
+
+[dependency-groups]
+synthetic = ["holocron-print", "numpy>=1.26,<3", "Pillow>=13,<14"]
+ocr-runtime = [{include-group = "synthetic"}, "onnxruntime>=1.31.0,<2.0.0"]
+ocr = [{include-group = "synthetic"}, "rapidfuzz>=3,<4"]
 ocr-render = [
-    "pylocron[ocr]",
+    {include-group = "synthetic"},
     "playwright>=1.55,<2",
     "pypdfium2>=4.30,<6",
 ]
 
+[tool.uv.sources]
+holocron-print = {path = "synthetic/renderers/rust"}
 
 [project.urls]
 documentation = "https://frgfm.github.io/holocron/"

@@ -35,10 +35,10 @@ In the iOS simulator, **Photos** loads a picture into the viewfinder. **Photo** 
 
 ## Export another checkpoint
 
-On Apple Silicon, start at the repository root with a [compact PyTorch checkpoint](../../references/recognition/COMPACT.md), uv and Python 3.11. The exporter needs a new output directory. It verifies the saved models with the local Core ML runtime. To try them in the app, replace the contents of `Models` with the exported files and rebuild.
+On Apple Silicon, start at the repository root with a [compact PyTorch checkpoint](../../references/recognition/COMPACT.md), stable Rust, uv and Python 3.11. The exporter needs a new output directory. It verifies the saved models with the local Core ML runtime. To try them in the app, replace the contents of `Models` with the exported files and rebuild.
 
 ```sh
-uv sync --locked --extra ocr --extra coreml --inexact
+uv sync --locked --group ocr --extra coreml --inexact
 .venv/bin/python -m references.recognition.export_coreml \
   checkpoints/ocr/v2/release/ocr.pth checkpoints/ocr/v2/coreml
 ```

@@ -64,9 +64,9 @@ git remote add upstream https://github.com/frgfm/Holocron.git
 git checkout -b a-short-description
 ```
 
-4 - Install the development dependencies with [uv](https://docs.astral.sh/uv/getting-started/installation/):
+4 - Install stable Rust for the OCR tests and sync the development dependencies with [uv](https://docs.astral.sh/uv/getting-started/installation/):
 ```shell
-uv sync --locked --extra quality --extra test --extra training --extra docs
+uv sync --locked --group ocr --extra quality --extra test --extra training --extra docs
 uv run --no-sync prek install
 ```
 

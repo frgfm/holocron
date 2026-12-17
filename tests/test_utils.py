@@ -1,6 +1,6 @@
 import hashlib
+import io
 import json
-from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
@@ -174,18 +174,18 @@ def test_prepare_fonts_cache(font_manifest, monkeypatch, tmp_path):
     manifest_path, payload = font_manifest
     calls = []
 
-    def _download(url, destination, hash_prefix, progress):
-        calls.append((url, Path(destination), hash_prefix, progress))
-        Path(destination).write_bytes(payload)
+    def _download(url, timeout):
+        calls.append((url, timeout))
+        return io.BytesIO(payload)
 
-    monkeypatch.setattr(font_prep, "download_url_to_file", _download)
+    monkeypatch.setattr(font_prep, "urlopen", _download)
     output_dir = tmp_path / "output"
     expected = (output_dir / "Test.ttf",)
 
     assert font_prep.prepare_fonts(manifest_path, output_dir, progress=False) == expected
     assert font_prep.prepare_fonts(manifest_path, output_dir, progress=False) == expected
     assert len(calls) == 1
-    assert calls[0][1].name.startswith(".Test.ttf.")
+    assert calls[0][0].startswith("https://example.com/fonts/")
 
     expected[0].write_bytes(b"corrupt")
     assert font_prep.prepare_fonts(manifest_path, output_dir, progress=False) == expected
@@ -196,11 +196,7 @@ def test_prepare_fonts_cache(font_manifest, monkeypatch, tmp_path):
 def test_prepare_fonts_rejects_bad_checksum(font_manifest, monkeypatch, tmp_path):
     manifest_path, _ = font_manifest
 
-    def _download(url, destination, hash_prefix, progress):
-        del url, destination, hash_prefix, progress
-        raise RuntimeError("invalid hash value")
-
-    monkeypatch.setattr(font_prep, "download_url_to_file", _download)
+    monkeypatch.setattr(font_prep, "urlopen", lambda *_args, **_kwargs: io.BytesIO(b"wrong"))
     output_dir = tmp_path / "output"
     with pytest.raises(RuntimeError, match="invalid hash value"):
         font_prep.prepare_fonts(manifest_path, output_dir)

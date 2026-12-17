@@ -36,6 +36,7 @@ class DocumentOCR(CompactOCR):
         if checkpoint.get("format") not in {1, 2} or tuple(checkpoint["roles"]) not in expected:
             raise ValueError("expected a document OCR checkpoint")
         self.device = resolve_device(device)
+        self.threads = torch.get_num_threads()
         self.scan = scan
         self.codec = CTCCodec(checkpoint["alphabet"])
         self.compact = checkpoint["format"] == 2

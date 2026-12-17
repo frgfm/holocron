@@ -13,12 +13,12 @@ Read a printed page into ordered text, Markdown and JSON. The pipeline combines 
 | LineLayout | 40,804 | Line roles and pairwise reading order |
 | **Total** | **644,545** | |
 
-The public recognizer and layout model live in `holocron.models.recognition`. This reference contains the renderer, training, postprocessing and evaluation. Run the commands from the repository root. The optional `ocr` extra adds OpenCV and RapidFuzz.
+The public recognizer and layout model live in `holocron.models.recognition`. This reference contains the renderer, training, postprocessing and evaluation. Run the commands from the repository root. The `ocr` dependency group builds the shared image kernels with stable Rust and adds RapidFuzz for evaluation.
 
 ## Read an image
 
 ```sh
-uv sync --locked --extra ocr
+uv sync --locked --group ocr
 uv run --no-sync python -m references.recognition.ocr \
   checkpoints/ocr/mixed/ocr.pth page.png --output page.json --scan
 ```

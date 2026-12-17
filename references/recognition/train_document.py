@@ -15,7 +15,6 @@ from copy import deepcopy
 from itertools import repeat
 from pathlib import Path
 
-import cv2
 import numpy as np
 import torch
 import torch.nn.functional as F
@@ -293,7 +292,6 @@ def main(args):
         raise ValueError("--compact requires --corpus and trains without --reader")
     if args.refine_steps < 0 or (args.refine_steps and not args.compact):
         raise ValueError("--refine-steps requires --compact and a nonnegative count")
-    cv2.setNumThreads(1)
     torch.set_num_threads(args.detector_threads)
     torch.manual_seed(args.seed)
     device = resolve_device(args.device)

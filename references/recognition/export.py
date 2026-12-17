@@ -11,7 +11,6 @@ import random
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-import cv2
 import numpy as np
 import onnx
 import torch
@@ -122,6 +121,5 @@ if __name__ == "__main__":
     parser.add_argument("output", type=Path)
     parser.add_argument("--corpus", type=Path, help="calibrate int8 convolutions using the training pages.jsonl")
     args = parser.parse_args()
-    cv2.setNumThreads(1)
     torch.set_num_threads(1)
     export(args.checkpoint, args.output, args.corpus)

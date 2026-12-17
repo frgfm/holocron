@@ -11,10 +11,9 @@ import io
 import json
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from importlib.metadata import PackageNotFoundError, version
+from importlib.metadata import version
 from pathlib import Path
 
-import cv2
 import numpy as np
 from PIL import __version__ as pillow_version
 
@@ -40,6 +39,7 @@ def get_parser():
         "--captures", nargs="+", choices=CAPTURES, help="paired captures per source (default cycles one per source)"
     )
     parser.add_argument("--detail", choices=("line", "word", "character"), default="word")
+    parser.add_argument("--threads", type=int, default=4, choices=range(1, 9), help="native image workers")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--pages", type=int, default=14, help="number of source pages, before variants")
     parser.add_argument("--output", type=Path, required=True, help="new corpus directory")
@@ -57,16 +57,10 @@ def _write(image, row, images, split, file):
 
 
 def main(args):
-    cv2.setNumThreads(1)
     records, manifest = resolve_font_records(DOCUMENT_ALPHABET.replace(" ", ""), args.font_dir, args.manifest)
     training, held = split_fonts(inspect_fonts(records, DOCUMENT_ALPHABET), args.held_out)
     selected = training if args.split == "train" else held
-    versions = {"pillow": pillow_version, "opencv": cv2.__version__, "numpy": np.__version__}
-    if "rust" in args.renderers:
-        try:
-            versions["holocron-print"] = version("holocron-print")
-        except PackageNotFoundError as exc:
-            raise SystemExit("Install the Rust renderer with: uv pip install ./synthetic/renderers/rust") from exc
+    versions = {"pillow": pillow_version, "holocron-print": version("holocron-print"), "numpy": np.__version__}
     if set(args.renderers).intersection(BROWSER_RENDERERS):
         versions["playwright"] = version("playwright")
     if "pdf" in args.renderers:
@@ -87,6 +81,7 @@ def main(args):
         captures=args.captures,
         renderers=args.renderers,
         detail=args.detail,
+        threads=args.threads,
     )
     args.output.mkdir(parents=True, exist_ok=True)
     if any(args.output.iterdir()):

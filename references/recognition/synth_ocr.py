@@ -8,7 +8,6 @@
 import json
 import re
 
-import cv2
 import numpy as np
 from PIL import Image
 
@@ -67,6 +66,7 @@ def training_records(path, reserved, held_out):
 
 def training_pages(path, reserved, held_out):
     from references.recognition.page_detection import normalize_scan  # noqa: PLC0415
+    from synthetic.imaging import inverse, project, rotation, warp  # noqa: PLC0415
 
     for _, row, _ in training_records(path, reserved, held_out):
         image, lines = read_page(path, row)
@@ -74,12 +74,9 @@ def training_pages(path, reserved, held_out):
         vectors = quads[:, 1] - quads[:, 0]
         angle = float(np.median(np.rad2deg(np.arctan2(vectors[:, 1], vectors[:, 0]))))
         if abs(angle) > 0.05:
-            center = image.width / 2, image.height / 2
-            transform = cv2.getRotationMatrix2D(center, angle, 1)
-            image = Image.fromarray(
-                cv2.warpAffine(np.asarray(image), transform, image.size, borderMode=cv2.BORDER_REPLICATE)
-            )
-            quads = cv2.transform(quads, transform)
+            transform = rotation(image.size, angle)
+            image = Image.fromarray(warp(np.asarray(image), inverse(transform), image.size, border=None))
+            quads = project(quads, transform)
         roles = {"table_cell": "cell", "page_number": "footer", "footer": "footer", "title": "title"}
         labels = []
         for line, quad in zip(lines, quads, strict=True):

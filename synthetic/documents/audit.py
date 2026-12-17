@@ -11,13 +11,13 @@ import json
 from collections import Counter
 from pathlib import Path
 
-import cv2
 import numpy as np
 
 from references.classification._fonts import _sha256
 from references.recognition.documents import DOCUMENT_ALPHABET
 from references.recognition.runtime import rectified_strip
 from references.recognition.synth_ocr import read_page
+from synthetic.imaging import project
 
 from .corpus import document
 
@@ -33,7 +33,7 @@ def check_geometry(row):
         raise ValueError("overlapping source lines")
     quads = np.asarray([item["quad"] for item in lines])
     inverse = np.linalg.inv(row["transform"])
-    original = cv2.perspectiveTransform(quads, inverse)
+    original = project(quads, inverse)
     wanted = source[:, [0, 1, 2, 1, 2, 3, 0, 3]].reshape(-1, 4, 2)
     if not np.allclose(original, wanted, atol=0.01, rtol=0):
         raise ValueError("line corners disagree with page transform")
@@ -134,5 +134,4 @@ def audit(path):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("manifest", type=Path)
-    cv2.setNumThreads(1)
     print(json.dumps(audit(parser.parse_args().manifest), indent=2))

@@ -56,7 +56,7 @@ jobs:
         with:
           architecture: arm64
       - name: Install optional export dependencies
-        run: uv sync --locked --extra coreml --extra test
+        run: uv sync --locked --group ocr --extra coreml --extra test
       - name: Record dependencies and require runtime prediction
         run: |
           python -c "import platform, torch, coremltools; assert platform.machine() == 'arm64'; print(platform.platform(), platform.python_version(), torch.__version__, coremltools.__version__)"

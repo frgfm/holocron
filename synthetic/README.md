@@ -2,14 +2,14 @@
 
 Generate English and French page images and ground truth for detection, recognition, reading order and table structure. The same source can be printed four ways and captured four ways. A source has one text, layout and reading order across all its variants.
 
-Run the generator from the repository root with `python -m synthetic.documents`. It shares the root Python environment with the [OCR training recipes](../references/recognition/COMPACT.md). The [iPhone app](../apps/ios/) runs independently with its bundled weights.
+Run the generator from the repository root with `python -m synthetic.documents`. Generation needs Python 3.11 or later, NumPy, Pillow and the local Rust extension. The [training recipes](../references/recognition/COMPACT.md) also need PyTorch. The [iPhone app](../apps/ios/) runs independently with its bundled weights.
 
 ## First batch
 
-From the repository root, prepare the [font manifest](fonts/ocr-print.json) once. It pins 89 files from 62 families, with source revisions, checksums and license identifiers. No document, image or text corpus is downloaded. Rendering runs offline.
+Install stable Rust and uv. From the repository root, prepare the [font manifest](fonts/ocr-print.json) once. It pins 89 files from 62 families, with source revisions, checksums and license identifiers. No document, image or text corpus is downloaded. Rendering runs offline.
 
 ```sh
-uv sync --locked --extra ocr
+uv sync --locked --only-group synthetic
 run=checkpoints/ocr/engine
 uv run --no-sync python scripts/prepare_fonts.py --manifest synthetic/fonts/ocr-print.json \
   --output "$run/fonts" --quiet
@@ -24,10 +24,9 @@ Open `review.html` in the output directory. Select a line in the transcript or i
 
 ## Fast browser-free generation
 
-Use the optional Rust renderer for bulk training data. From the repository root, after preparing the fonts above, build the local extension with a recent stable Rust toolchain. Install it after syncing the project environment. A subsequent exact `uv sync` can remove manually installed wheels.
+Use the Rust renderer for bulk training data. The sync above builds the extension. Use `--threads 1` per worker when distributing shards across many processes. The default allows four workers on large images.
 
 ```sh
-uv pip install ./synthetic/renderers/rust
 uv run --no-sync python -m synthetic.documents \
   --font-dir "$run/fonts" --manifest synthetic/fonts/ocr-print.json \
   --renderers rust --detail line --seed 42000 --pages 112 --output "$run/rust"
@@ -36,9 +35,9 @@ uv run --no-sync python -m synthetic.documents.audit "$run/rust/pages.jsonl"
 
 In Python, pass `renderers=("rust",)` to `variants` for direct, in-memory consumption. Pillow remains the default. Neither path starts a browser. Use `--renderers rust chromium pillow --detail character` with the browser dependencies below to compare the same source with all three rasterizers.
 
-Python controls the seeded document, wrapping and capture transform. The [Rust extension](renderers/rust/src/lib.rs) uses Swash to shape Latin text with kerning, ligatures and variable weights. It rasterizes glyphs at quarter-pixel horizontal offsets. The bitmap cache lives for one group of lines with matching font settings. Character positions within a ligature divide the advance equally. Renderers share the text and reading order, while each measures its own ink and annotation geometry.
+Python chooses the seeded document, wrapping and capture parameters. Rust applies the ink spread, geometric transform, blur and shading. The [Rust extension](renderers/rust/src/lib.rs) uses Swash to shape Latin text with kerning, ligatures and variable weights. It rasterizes glyphs at quarter-pixel horizontal offsets. The bitmap cache lives for one group of lines with matching font settings. Character positions within a ligature divide the advance equally. Renderers share the text and reading order, while each measures its own ink and annotation geometry.
 
-Export keeps one PNG write in flight. The capture stage reuses one illumination plane and applies noise in row bands. The manifest is finalized only after the last write succeeds. Rust changes the rendered pixels, so retain the renderer identifier when comparing runs.
+Export keeps one PNG write in flight. The capture stage applies blur and noise in row bands. The manifest is finalized only after the last write succeeds. Rust changes the rendered pixels, so retain the renderer identifier when comparing runs.
 
 ## Control the data distribution
 
@@ -54,7 +53,7 @@ Export keeps one PNG write in flight. The capture stage reuses one illumination 
 The browser backends require optional packages and a local Chromium executable. The following commands use Bash or Zsh. Keep the same font lists and order across runs. For exact pixel comparisons also keep the Python, platform, font rasterizer and browser versions fixed.
 
 ```sh
-uv sync --locked --extra ocr --extra ocr-render
+uv sync --locked --group ocr --group ocr-render
 export PLAYWRIGHT_BROWSERS_PATH="$PWD/checkpoints/ocr/engine/browsers"
 uv run --no-sync python -m playwright install --only-shell chromium
 

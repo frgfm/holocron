@@ -1,8 +1,21 @@
 // Copyright (C) 2026, François-Guillaume Fernandez. Apache-2.0, see LICENSE.
 #![forbid(unsafe_code)]
+mod capture;
+mod pixels;
+mod regions;
+mod sheet;
 
 #[pyo3::pymodule]
 mod holocron_print {
+    #[pymodule_export]
+    use super::capture::{blur, shade, spread};
+    #[pymodule_export]
+    use super::pixels::{ink, resize, warp};
+    #[pymodule_export]
+    use super::regions::regions;
+    #[pymodule_export]
+    use super::sheet::sheet;
+
     use pyo3::{exceptions::PyValueError, prelude::*};
     use std::collections::HashMap;
     use swash::{
@@ -14,6 +27,33 @@ mod holocron_print {
     };
 
     type Strip = ((usize, usize), Vec<u8>, Vec<f32>);
+
+    fn typeface(data: &[u8], size: u16) -> PyResult<FontRef<'_>> {
+        if !(1..=256).contains(&size) {
+            return Err(PyValueError::new_err("invalid type size"));
+        }
+        FontRef::from_index(data, 0).ok_or_else(|| PyValueError::new_err("invalid font"))
+    }
+
+    // A mapped code point can still have an empty outline.
+    #[pyfunction]
+    fn glyphs(data: &[u8], text: &str, size: u16) -> PyResult<Vec<bool>> {
+        let font = typeface(data, size)?;
+        let cmap = font.charmap();
+        let mut context = ScaleContext::new();
+        let mut scaler = context.builder(font).size(size as f32).build();
+        let render = Render::new(&[Source::Outline]);
+        Ok(text
+            .chars()
+            .map(|c| {
+                let id = cmap.map(c);
+                id != 0
+                    && render
+                        .render(&mut scaler, id)
+                        .is_some_and(|glyph| glyph.data.iter().any(|&v| v > 0))
+            })
+            .collect())
+    }
 
     /// Shape a page's lines of one typeface, size, weight and tracking.
     /// Each result contains an alpha bitmap and one advance interval per Unicode scalar.
@@ -29,13 +69,9 @@ mod holocron_print {
         small_caps: bool,
         word_space: f32,
     ) -> PyResult<Vec<Strip>> {
-        let font =
-            FontRef::from_index(data, 0).ok_or_else(|| PyValueError::new_err("invalid font"))?;
-        if !(1..=256).contains(&size)
-            || !(0.0..=32.0).contains(&tracking)
-            || !(0.0..=64.0).contains(&word_space)
-        {
-            return Err(PyValueError::new_err("invalid type size or spacing"));
+        let font = typeface(data, size)?;
+        if !(0.0..=32.0).contains(&tracking) || !(0.0..=64.0).contains(&word_space) {
+            return Err(PyValueError::new_err("invalid spacing"));
         }
         py.detach(|| {
             let axes = [("wght", weight as f32)];

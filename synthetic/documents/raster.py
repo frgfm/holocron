@@ -11,20 +11,13 @@ from contextlib import contextmanager
 from functools import lru_cache
 
 import numpy as np
+from holocron_print import strips as native_strips
 from PIL import Image, ImageDraw
 
 from .layout import font
 
 BROWSER_RENDERERS = ("chromium", "pdf")
 RENDERERS = ("pillow", "rust", *BROWSER_RENDERERS)
-
-
-def native_strips(*args):
-    try:
-        from holocron_print import strips  # noqa: PLC0415
-    except ModuleNotFoundError as exc:
-        raise ImportError("Build the Rust renderer first. See synthetic/README.md") from exc
-    return strips(*args)
 
 
 def _rust(slots):

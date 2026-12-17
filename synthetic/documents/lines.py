@@ -10,13 +10,14 @@ import string
 from collections import defaultdict
 from contextlib import suppress
 
-import cv2
+import holocron_print as native
 import numpy as np
 import torch
 
 from references.recognition.data import collate_lines, required_frames
 from references.recognition.documents import DOCUMENT_ALPHABET
 from references.recognition.runtime import fit, ink, rectified_strip
+from synthetic.imaging import jpeg
 
 from .layout import _amount, _paragraph
 from .raster import native_strips
@@ -57,35 +58,36 @@ def strip_tensor(a, rng=None, strength=1.0, text="", edges=None, *, worn=False):
             tilt = min(10, (1 - occupancy) * 32) if worn else 4
             slope = rng.uniform(-1, 1) * tilt * strength
         if rng.random() < 0.38 * strength:
-            a = cv2.GaussianBlur(a, (5, 5), rng.uniform(0.35, 1.02))
+            data = native.blur(a.tobytes(), a.shape[::-1], rng.uniform(0.35, 1.02), 2, 1)
+            a = np.frombuffer(data, np.uint8).reshape(a.shape)
         if rng.random() < 0.26 * strength:
             amount = rng.uniform(-0.65, 0.84)
-            op = cv2.erode if amount < 0 else cv2.dilate
-            a = cv2.addWeighted(a, 1 - abs(amount), op(a, np.ones((2, 2), np.uint8)), abs(amount), 0)
+            a = np.frombuffer(native.spread(a.tobytes(), a.shape[::-1], -amount, 1), np.uint8).reshape(a.shape)
         if rng.random() < 0.15 * strength:
-            a = cv2.imdecode(cv2.imencode(".jpg", a, [cv2.IMWRITE_JPEG_QUALITY, rng.randint(25, 85)])[1], 0)
+            a = np.asarray(jpeg(a, rng.randint(25, 85)))
         if rng.random() < (0.24 if worn else 0.08) * strength:
             limit = rng.randint(40, 130) if worn else 45
             maximum = limit if worn else limit + 1
             noise = np.random.default_rng(rng.getrandbits(32)).integers(-limit, maximum, a.shape, dtype=np.int16)
-            a = cv2.add(a, noise, dtype=cv2.CV_8U)
+            a = (a + noise).clip(0, 255).astype(np.uint8)
         if worn and rng.random() < 0.18:
             # Binarization and a faded scanline simulate thermal print.
-            a = cv2.threshold(a, rng.randint(65, 138), 255, cv2.THRESH_BINARY)[1]
+            a = (a > rng.randint(65, 138)).astype(np.uint8) * 255
             if rng.random() < 0.4:
                 a[rng.randrange(len(a))] //= 5
     a, sx = fit(a, scale, occupancy, shift, slope, margin, 4 * required_frames(text))
     if rng and rng.random() < 0.2 * strength:
         a = ((a.astype(np.float32) - rng.uniform(0, 90)) * rng.uniform(1.15, 2.4)).clip(0, 255).astype(np.uint8)
     if rng and rng.random() < 0.36:
-        a = cv2.convertScaleAbs(a, alpha=rng.uniform(0.65, 1.12), beta=rng.uniform(-6, 21) * strength)
+        gain, bias = rng.uniform(0.65, 1.12), rng.uniform(-6, 21) * strength
+        a = np.rint(abs(a.astype(np.float32) * gain + bias)).clip(0, 255).astype(np.uint8)
     centers = None
     if edges is not None:
         stops = np.asarray(edges)
         centers = (
             np.rint(((stops[1:] + stops[:-1]) * sx / 2 + margin - 0.5) / 4).astype(int).clip(0, a.shape[1] // 4 - 1)
         )
-    return torch.from_numpy(a).unsqueeze(0).float().mul_(-1 / 127.5).add_(1), centers
+    return torch.from_numpy(a.astype(np.float32)).unsqueeze(0).mul_(-1 / 127.5).add_(1), centers
 
 
 def _text(rng, n, prose):

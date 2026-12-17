@@ -14,7 +14,6 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
-from matplotlib.ft2font import FT2Font
 from PIL import ImageFont
 
 FONT_EXTENSIONS = {".otf", ".ttc", ".ttf"}
@@ -38,8 +37,19 @@ def _as_font_record(record: FontRecord | str | Path) -> FontRecord:
     return FontRecord(path, str(path))
 
 
+def _visible(font, classes):
+    from matplotlib.ft2font import FT2Font  # noqa: PLC0415
+
+    codepoints = FT2Font(font.path).get_charmap()
+    for c in classes:
+        try:
+            yield ord(c) in codepoints and font.getmask(c, mode="L").getbbox() is not None
+        except ValueError:
+            yield False
+
+
 def _inspect_fonts(
-    classes: Sequence[str], fonts: Sequence[FontRecord | str | Path], render_size: int
+    classes: Sequence[str], fonts: Sequence[FontRecord | str | Path], render_size: int, *, glyphs=None
 ) -> tuple[tuple[FontRecord, ...], list[list[FontRecord]]]:
     records = tuple(_as_font_record(record) for record in fonts)
     if not records:
@@ -53,23 +63,19 @@ def _inspect_fonts(
         if not record.path.is_file():
             raise FileNotFoundError(f"font file does not exist: {record.path}")
         try:
-            font_info = FT2Font(str(record.path))
-            codepoints = font_info.get_charmap()
             font = ImageFont.truetype(str(record.path), render_size)
+            supported = (
+                glyphs(record.path.read_bytes(), "".join(classes), render_size) if glyphs else _visible(font, classes)
+            )
         except (OSError, RuntimeError, ValueError) as exc:
             raise ValueError(f"unable to load font: {record.path}") from exc
 
-        resolved_record = replace(record, family=font_info.family_name, style=font_info.style_name)
+        family, style = font.getname()
+        resolved_record = replace(record, family=family, style=style)
         validated_records.append(resolved_record)
-        for class_index, character in enumerate(classes):
-            if ord(character) not in codepoints:
-                continue
-            try:
-                if font.getmask(character, mode="L").getbbox() is None:
-                    continue
-            except ValueError:
-                continue
-            compatible[class_index].append(resolved_record)
+        for group, visible in zip(compatible, supported, strict=True):
+            if visible:
+                group.append(resolved_record)
     return tuple(validated_records), compatible
 
 
@@ -174,8 +180,14 @@ def inspect_fonts(records, alphabet):
     Raises:
         ValueError: if a font lacks glyphs or renders lowercase as uppercase
     """
+    try:
+        from holocron_print import glyphs  # noqa: PLC0415
+    except ImportError:
+        # The original line trainer also runs without the OCR extension.
+        glyphs = None
+
     visible = [char for char in alphabet if char != " "]
-    inspected, supported = _inspect_fonts(visible, records, 32)
+    inspected, supported = _inspect_fonts(visible, records, 32, glyphs=glyphs)
     complete = set.intersection(*({record.path for record in group} for group in supported))
     result = []
     for record in inspected:

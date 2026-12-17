@@ -12,7 +12,6 @@ from dataclasses import asdict
 from itertools import combinations
 from pathlib import Path
 
-import cv2
 import numpy as np
 import torch
 from rapidfuzz.distance import Levenshtein
@@ -185,7 +184,6 @@ def main():
     parser.add_argument("--examples", type=Path)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
-    cv2.setNumThreads(1)
     torch.set_num_threads(args.threads)
     if args.checkpoint.is_dir():
         if not args.jsonl or args.device != "cpu":

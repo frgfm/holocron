@@ -96,7 +96,7 @@ publish: ${PY_DIR} ## Publish the package to PyPI
 ########################################################
 
 install-test: ${PY_DIR} ${PYPROJECT_FILE} ## Install with test dependencies
-	uv sync --locked --extra test
+	uv sync --locked --group ocr --extra test
 
 test: ${PYPROJECT_FILE} ## Run the tests
 	uv run --no-sync pytest --cov-report xml

@@ -2,6 +2,7 @@ import json
 import random
 from pathlib import Path
 
+import holocron_print as native
 import matplotlib as mpl
 import numpy as np
 import pytest
@@ -60,7 +61,7 @@ def test_projection_and_supervision(records, layout):
 
 def test_determinism_independent_of_batches_and_modes(records):
     first = list(variants(records, 40, 2, captures=("clean", "copy")))
-    replay = list(variants(records, 41, 1, captures=("copy",)))
+    replay = list(variants(records, 41, 1, threads=1, captures=("copy",)))
     assert first[-1][1] == replay[0][1]
     assert first[-1][0].tobytes() == replay[0][0].tobytes()
     assert first[0][1]["source_id"] == first[1][1]["source_id"]
@@ -117,8 +118,6 @@ def _export_splits(records, tmp_path):
 
 @pytest.mark.parametrize("compact", [False, True])
 def test_pipeline_and_holdout_guards(records, tmp_path, compact):
-    if compact:
-        pytest.importorskip("holocron_print")
     fonts = _export_splits(records, tmp_path)
     train = tmp_path / "train" / "pages.jsonl"
     held = tmp_path / "held" / "pages.jsonl"
@@ -257,10 +256,18 @@ def test_capture_balancing_and_paired_seeds(records):
     assert paired[0][1]["lines"][0]["quad"] != paired[1][1]["lines"][0]["quad"]
 
 
+def test_native_sampling_edges():
+    # Clamping a one-pixel image should preserve its value at any scale.
+    assert native.resize(b"x", (1, 1), (7, 3), False, 2) == b"x" * 21
+    assert native.blur(b"x", (1, 1), 0.6, 2, 1) == b"x"
+    with pytest.raises(ValueError, match="plane"):
+        native.resize(b"x", (1, 2), (7, 3), True, 1)
+
+
 def test_native_text_and_advances(records):
-    native = pytest.importorskip("holocron_print")
     data = records[0].path.read_bytes()
     texts = ["AV office", "Été, cœur — 15 €", "fifteen", "AV office"]
+    assert native.glyphs(data, "é 你", 19) == [True, False, False]
     strips = native.strips(data, 19, 400, 0, texts)
     assert strips[0] == strips[-1]
     for text, (size, mask, edges) in zip(texts, strips, strict=True):
@@ -280,7 +287,6 @@ def test_native_text_and_advances(records):
 
 
 def test_rust_pages_replay_without_a_browser(records, monkeypatch):
-    pytest.importorskip("holocron_print")
     monkeypatch.setattr("synthetic.documents.engine.browser", lambda: pytest.fail("browser launched"))
     args = {"captures": ("clean", "photo"), "detail": "character", "languages": ("fr",), "layouts": ("paper",)}
     paired = list(variants(records, 61, 1, renderers=("pillow", "rust"), **args))

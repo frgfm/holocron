@@ -6,11 +6,12 @@ Train a page reader for English and French from random weights. It learns from R
 
 For an iPhone, follow the [Core ML export and SwiftUI app guide](../../apps/ios/README.md). The app runs the detector, line reader and layout model locally.
 
-Run these commands from the repository root. The exported directory contains three ONNX models and `metadata.json`. CPU inference needs NumPy, OpenCV, Pillow and ONNX Runtime. The ONNX path does not import PyTorch.
+Run these commands from the repository root. The exported directory contains three ONNX models and `metadata.json`. The CPU runner uses ONNX Runtime and the same Rust image kernels as the generator. Install stable Rust to build the extension. The following environment runs without PyTorch.
 
 ```sh
+uv sync --locked --only-group ocr-runtime
 run=checkpoints/ocr
-python -m references.recognition.runtime "$run/v2/release/int8" page.jpg --scan --output page.json
+uv run --no-sync python -m references.recognition.runtime "$run/v2/release/int8" page.jpg --scan --output page.json
 ```
 
 The command prints Markdown and saves ordered text, boxes, roles and table coordinates. Use `--body-only` to omit running headers and footers in Markdown. The JSON `text` and `lines` always retain the complete transcript. Omit `--scan` on upright digital images.
@@ -30,11 +31,10 @@ For each change, compare detection recall and character error by orientation or 
 
 ## Prepare training data
 
-Use Python 3.11 or later and stable Rust. Install the local extension after syncing dependencies. An exact dependency sync can remove a manually installed wheel.
+Use Python 3.11 or later and stable Rust. The `ocr` group builds the local extension and installs the evaluation tools.
 
 ```sh
-uv sync --locked --extra ocr --extra scripts
-uv pip install --reinstall ./synthetic/renderers/rust
+uv sync --locked --group ocr --extra scripts
 source .venv/bin/activate
 run=checkpoints/ocr
 python scripts/prepare_fonts.py --manifest synthetic/fonts/ocr-print.json --output "$run/engine/fonts" --quiet
@@ -132,7 +132,7 @@ The [FineBooks scorer](https://github.com/finebooks/bhl-ocr-eval/releases/tag/bo
 
 The [olmOCR-Bench](https://github.com/allenai/olmocr/blob/main/olmocr/bench/README.md) run used identical grayscale renders of all 1,403 pages, no PDF text layer and one Markdown output per configuration. The official grader averages eight categories over 8,413 checks. The compact model passed 50.7% of dense small-print checks and 52.5% of multi-column checks. It has no math specialist and scored zero in both math categories. It remains well behind the general-purpose systems on this benchmark.
 
-### CPU measurements
+### CPU measurements for the original 0.1.0 release
 
 | Apple M3 Pro | Parameters | One line | Page median | Pages/s | Peak RSS |
 | --- | ---: | ---: | ---: | ---: | ---: |

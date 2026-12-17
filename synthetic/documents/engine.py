@@ -8,7 +8,7 @@
 import hashlib
 from contextlib import nullcontext
 
-from .capture import CAPTURES, CaptureBuffers, annotations, capture
+from .capture import CAPTURES, annotations, capture
 from .layout import LAYOUTS, compose
 from .raster import BROWSER_RENDERERS, RENDERERS, browser, paint
 
@@ -23,6 +23,7 @@ def variants(
     layouts=LAYOUTS,
     languages=("en", "fr"),
     detail="word",
+    threads=4,
 ):
     """Yield (PIL image, annotations) pairs, independent of iteration order and shard boundaries.
 
@@ -36,6 +37,8 @@ def variants(
     Raises:
         ValueError: for an empty or invalid recipe
     """
+    if not 1 <= threads <= 8:
+        raise ValueError("use between 1 and 8 image workers")
     if count < 1 or seed < 0 or not records:
         raise ValueError("use a nonnegative seed, a positive page count and at least one font")
     for chosen, available in [
@@ -46,7 +49,6 @@ def variants(
     ]:
         if not chosen or len(set(chosen)) != len(chosen) or set(chosen) - set(available):
             raise ValueError(f"expected unique choices from {available}")
-    workspace = CaptureBuffers()
     with browser() if set(renderers).intersection(BROWSER_RENDERERS) else nullcontext() as session:
         for index in range(seed, seed + count):
             layout = layouts[index % len(layouts)]
@@ -61,7 +63,7 @@ def variants(
                 clean, positions = paint(plan, renderer, session)
                 for mode in modes:
                     capture_seed = int.from_bytes(hashlib.sha256(f"{source}-{mode}".encode()).digest()[:8], "big")
-                    image, matrix, settings = capture(clean, mode, capture_seed, workspace=workspace)
+                    image, matrix, settings = capture(clean, mode, capture_seed, threads=threads)
                     lines = annotations(plan, positions, matrix, detail)
                     yield (
                         image,

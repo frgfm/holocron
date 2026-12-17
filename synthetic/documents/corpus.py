@@ -49,10 +49,11 @@ class Corpus:
 
     def include(self, path, reserved):
         held = self.recipe["configuration"]["held_out"]
+        # Some external fonts include a style suffix such as "Bitter Thin".
+        prefixes = tuple(f"{family} " for family in held)
         count = 0
         for offset, row, labels in training_records(path, reserved, held):
-            # Some external fonts include a style suffix such as "Bitter Thin".
-            if len(labels) < 2 or any((label.get("font") or "").startswith(f + " ") for label in labels for f in held):
+            if len(labels) < 2 or any((label.get("font") or "").startswith(prefixes) for label in labels):
                 continue
             self.offsets.append((path, offset))
             self.sources.add(source_group(row))

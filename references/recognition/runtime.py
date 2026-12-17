@@ -13,11 +13,13 @@ from itertools import combinations, groupby
 from pathlib import Path
 from statistics import median
 
-import cv2
+import holocron_print as native
 import numpy as np
 from PIL import Image, ImageOps
 
 from references.recognition.documents import ROLES, Line
+from synthetic.imaging import inverse as invert
+from synthetic.imaging import perspective, project, resize, rotation, warp
 
 UNIT = 8.0
 PRINT_ROLES = (*ROLES, "header")
@@ -89,24 +91,26 @@ def markdown(lines, *, body_only=False):
     return "\n\n".join(blocks)
 
 
-def _skew(pixels):
+def _skew(pixels, threads):
     # Collapse the page to narrow strips before searching for the angle. A
     # vertical shear preserves row sums for small angles. Score each half of
     # the page separately so two columns need not share a baseline.
     h, w = pixels.shape
     scale = 1024 / max(h, w)
-    sample = cv2.resize(pixels, (max(1, round(w * scale)), max(1, round(h * scale))))
+    sample = resize(pixels, (max(1, round(w * scale)), max(1, round(h * scale))), area=False, threads=threads)
     h, w = sample.shape
     sample = sample[h // 20 : h - h // 20, w // 20 : w - w // 20]
     h, w = sample.shape
-    edges = cv2.morphologyEx(sample, cv2.MORPH_GRADIENT, np.ones((3, 1), np.uint8))
-    strips = cv2.resize(edges, (48, h), interpolation=cv2.INTER_AREA)
+    a, b, c = np.lib.stride_tricks.sliding_window_view(
+        np.pad(sample, ((1, 1), (0, 0)), mode="edge"), 3, axis=0
+    ).transpose(2, 0, 1)
+    edges = np.maximum(np.maximum(a, b), c) - np.minimum(np.minimum(a, b), c)
+    strips = resize(edges, (48, h), threads=threads)
 
     def score(angle):
         delta = np.deg2rad(angle) * w / 48
-        warp = np.float32([[1, 0, 0], [-delta, 1, delta * 24]])
-        projected = cv2.warpAffine(strips, warp, (48, h))
-        rows = cv2.reduce(projected.reshape(2 * h, 24), 1, cv2.REDUCE_SUM, dtype=cv2.CV_32F).ravel()
+        matrix = np.float32([[1, 0, 0], [delta, 1, -delta * 24]])
+        rows = warp(strips, matrix, (48, h)).reshape(2 * h, 24).sum(axis=1, dtype=np.float32)
         return rows @ rows
 
     center = max(range(-6, 7), key=lambda k: score(k / 2)) * 4
@@ -114,74 +118,59 @@ def _skew(pixels):
     return angle if best > 1.015 * score(0) else 0
 
 
-def _sheet(pixels):
+def _sheet(pixels, threads):
     # Require four visible edges and a perspective distortion. A rectangular
     # border alone is common in tables and should not trigger a page crop.
     h, w = pixels.shape
     scale = 768 / max(w, h)
     size = max(1, round(w * scale)), max(1, round(h * scale))
-    small = cv2.resize(pixels, size)
-    edges = cv2.Canny(cv2.GaussianBlur(small, (3, 3), 0.65), 25, 90)
-    contours, _ = cv2.findContours(edges, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    border = max(contours, key=cv2.contourArea, default=None)
-    if border is None or cv2.contourArea(border) < 0.64 * small.size:
-        return None
-    quad = cv2.approxPolyDP(border, 0.015 * cv2.arcLength(border, True), True)
-    if len(quad) != 4:
+    small = resize(pixels, size, area=False, threads=threads)
+    quad = native.sheet(small.tobytes(), size)
+    if quad is None:
         return None
     corners = np.float32([[0, 0], [1, 0], [1, 1], [0, 1]])
-    points = quad[:, 0] / size
+    points = np.asarray(quad) / size
     points = points[np.argmin(np.square(points[:, None] - corners).sum(-1), axis=0)]
     # The diagonals of an affine image of a rectangle share a midpoint.
     if np.max(abs(points - corners)) > 0.2 or np.max(abs(points[0] + points[2] - points[1] - points[3])) < 0.012:
         return None
     dims = np.float32([w, h])
-    return cv2.getPerspectiveTransform((0.02 + 0.96 * corners) * dims, np.float32(points) * dims)
+    return perspective((0.02 + 0.96 * corners) * dims, np.float32(points) * dims)
 
 
-def deskew(image):
+def deskew(image, threads=4):
     pixels = np.asarray(image)
-    inverse = _sheet(pixels)
+    inverse = _sheet(pixels, threads)
     if inverse is not None:
-        flags = cv2.INTER_CUBIC | cv2.WARP_INVERSE_MAP
-        upright = cv2.warpPerspective(pixels, inverse, image.size, flags=flags, borderValue=255)
+        upright = warp(pixels, inverse, image.size, border=255, cubic=True, threads=threads)
         return Image.fromarray(upright), inverse
-    angle = _skew(pixels)
+    angle = _skew(pixels, threads)
     if not angle:
         return image, None
-    matrix = cv2.getRotationMatrix2D((image.width / 2, image.height / 2), angle, 1)
-    rotated = cv2.warpAffine(pixels, matrix, image.size, flags=cv2.INTER_CUBIC, borderValue=255)
-    return Image.fromarray(rotated), cv2.invertAffineTransform(matrix)
+    inverse = invert(rotation(image.size, angle))
+    return Image.fromarray(warp(pixels, inverse, image.size, border=255, cubic=True, threads=threads)), inverse
 
 
 def original_box(box, inverse, size):
     left, top, right, bottom = box
     corners = np.array([[left, top], [right, top], [right, bottom], [left, bottom]], np.float32)
-    transform = cv2.perspectiveTransform if inverse.shape[0] == 3 else cv2.transform
-    points = transform(corners[None], inverse)[0]
+    points = project(corners, inverse)
     start = np.clip(np.floor(points.min(0)), 0, np.array(size) - 1).astype(int)
     end = np.clip(np.ceil(points.max(0)), start + 1, size).astype(int)
     return (*start.tolist(), *end.tolist())
 
 
-def decode_boxes(probability, offsets, size, threshold=0.5, *, compact=False):
-    h, w = probability.shape
+def decode_boxes(probability, offsets, size, threshold=0.5, *, compact=False, valid=None):
+    h, w = valid or probability.shape
     sx, sy = size[0] / w, size[1] / h
-    _, labels, stats, _ = cv2.connectedComponentsWithStats((probability >= threshold).astype(np.uint8))
+    # Transfer only the sparse center pixels that vote for a line.
+    active = np.flatnonzero(probability >= threshold).astype(np.int32)
+    scores = probability.ravel()[active].astype(np.float32, copy=False)
+    edges = np.asarray([plane.ravel()[active] for plane in offsets], np.float32)
+    votes = native.regions(active, scores, edges, probability.shape[::-1], compact)
     boxes = []
-    for index, (x, y, width, height, area) in enumerate(stats[1:], 1):
-        if area < (9 if compact else 5):
-            continue
-        dy, dx = np.where(labels[y : y + height, x : x + width] == index)
-        ys, xs = dy + y, dx + x
-        # Each center pixel votes for both boundaries, even across spaces.
-        upper, lower = offsets[:, ys, xs]
-        if compact:
-            if probability[ys, xs].max() < 2.2:
-                continue
-            upper, lower = UNIT * np.logaddexp(0, upper), UNIT * np.logaddexp(0, lower)
-        top = np.median(ys + 0.5 - upper)
-        bottom = np.median(ys + 0.5 + lower)
+    for x, right, top, bottom in votes:
+        width = right - x
         if compact and width < 0.4 * (bottom - top):
             continue
         pad = (bottom - top) * 0.12
@@ -217,7 +206,7 @@ def merge_fragments(gray, boxes):
         strip = gray[max(top[i], top[j]) : min(bottom[i], bottom[j]), x - pad : x + pad]
         if np.median(strip) < 127:
             strip = 255 - strip
-        lo, hi = cv2.minMaxLoc(strip)[:2]
+        lo, hi = int(strip.min()), int(strip.max())
         active = (strip < (lo + hi) / 2).any(0)
         if np.diff(np.flatnonzero([True, *active, True])).max() <= np.ceil(0.4 * height[j]) + 1:
             x0, y0, _, y1 = merged[i]
@@ -241,8 +230,7 @@ def rectified_strip(image, quad, *, rng=None):
     crop = np.asarray(image.crop((x - 2, y - 2, end + 2, base + 2)).convert("L"))
     points -= [x - 2, y - 2]
     target = np.array([[0, 0], [w, 0], [w, h], [0, h]], np.float32)
-    transform = cv2.getPerspectiveTransform(points, target)
-    return Image.fromarray(cv2.warpPerspective(crop, transform, (w, h), flags=cv2.INTER_CUBIC, borderValue=255))
+    return Image.fromarray(warp(crop, invert(perspective(points, target)), (w, h), border=255, cubic=True))
 
 
 def ink(image, *, scan=False):
@@ -252,21 +240,8 @@ def ink(image, *, scan=False):
         uint8 coverage with black representing the paper
     """
     a = np.asarray(image)
-    hist = cv2.calcHist([a], [0], None, [256], [0, 256]).ravel().cumsum()
-    low, mid, high = np.searchsorted(hist, a.size * np.array([0.02, 0.5, 0.98])).tolist()
-    if high - low < 6:
-        low, high = 0, 255
-    if high - mid > 2 * (mid - low):
-        a = 255 - a
-        low, mid, high = 255 - high, 255 - mid, 255 - low
-    if scan and len(a) > 32:
-        # Suppress paper shading before downsampling. Small glyphs need
-        # the full range to preserve their faint strokes.
-        high = min(high, mid + max(2, (mid - low) // 16))
-    lut = (high - np.arange(256, dtype=np.float32)) * (255 / (high - low))
-    a = cv2.LUT(a, lut.clip(0, 255).astype(np.uint8))
-    x, y, w, h = cv2.boundingRect(cv2.threshold(a, 85, 255, cv2.THRESH_BINARY)[1])
-    return a[y : y + h, x : x + w] if h else a
+    data, width = native.ink(a.tobytes(), a.shape[::-1], scan)
+    return np.frombuffer(data, np.uint8).reshape(-1, width)
 
 
 def fit(coverage, scale=1.0, occupancy=0.86, shift=0.0, slope=0.0, margin=4, minimum=4):
@@ -280,7 +255,7 @@ def fit(coverage, scale=1.0, occupancy=0.86, shift=0.0, slope=0.0, margin=4, min
         [slope / w, sy, (32 - sy * h + sy - 1 - slope) / 2 + shift],
     ])
     padded = (width + 2 * margin + 3) // 4 * 4
-    return cv2.warpAffine(coverage, transform, (padded, 32)), sx
+    return warp(coverage, invert(transform), (padded, 32)), sx
 
 
 def layout_inputs(boxes, texts, size):
@@ -336,6 +311,7 @@ class CompactOCR:
             raise ValueError("expected a compact document bundle")
         if threads < 1:
             raise ValueError("threads must be positive")
+        self.threads = threads
         self.scan = scan
         self.multiple = 4
         options = ort.SessionOptions()
@@ -393,15 +369,17 @@ class CompactOCR:
 
     def _detect(self, gray):
         size = tuple(max(1, round(dim * 1536 / max(gray.shape))) for dim in gray.shape[::-1])
-        a = cv2.resize(gray, size, interpolation=cv2.INTER_AREA)
+        a = resize(gray, size, threads=self.threads)
         h, w = a.shape
-        padded = cv2.copyMakeBorder(a, 0, -h % 8, 0, -w % 8, cv2.BORDER_CONSTANT, value=255)
-        pixels = padded.astype(np.float32)
+        pixels = np.full((h + (-h % 8), w + (-w % 8)), 255, np.float32)
+        pixels[:h, :w] = a
         pixels /= -255
         pixels += 1
         (prediction,) = self._run("detector", images=pixels[None, None])
-        out = prediction[0, :, :h, :w]
-        return decode_boxes(out[0], out[1:], gray.shape[::-1], threshold=-1.1, compact=True)
+        # Mask the padded fringe so the three planes stay contiguous.
+        out = prediction[0]
+        out[0, h:] = out[0, :, w:] = -np.inf
+        return decode_boxes(out[0], out[1:], gray.shape[::-1], threshold=-1.1, compact=True, valid=(h, w))
 
     def _layout(self, features):
         # Bound intermediate feature maps on dense pages. Interleave the
@@ -425,7 +403,7 @@ class CompactOCR:
     def __call__(self, image):
         if image.mode != "L":
             image = image.convert("L")
-        image, inverse = deskew(image) if self.scan else (image, None)
+        image, inverse = deskew(image, self.threads) if self.scan else (image, None)
         gray = np.asarray(image)
         boxes = merge_fragments(gray, self._detect(gray))
         texts = self.recognize(gray, boxes, min_confidence=0.7)
@@ -454,7 +432,6 @@ def main():
     args = parser.parse_args()
     if args.threads <= 0:
         parser.error("--threads must be positive")
-    cv2.setNumThreads(1)
     if args.checkpoint.is_dir():
         if args.device != "cpu":
             parser.error("the ONNX bundle uses CPU inference")

@@ -5,7 +5,8 @@
 
 """Dense line detection for printed documents."""
 
-import cv2
+from functools import reduce
+
 import numpy as np
 import torch
 import torch.nn.functional as F
@@ -18,6 +19,7 @@ from references.recognition.runtime import (
     deskew,
     original_box,  # noqa: F401
 )
+from synthetic.imaging import inverse, project, resize, rotation, warp
 
 SIDE = 1280
 
@@ -26,9 +28,21 @@ def normalize_scan(image):
     pixels = np.asarray(image.convert("L"))
     if np.median(pixels) < 127:
         pixels = 255 - pixels
+
     # Estimate the paper behind the ink, including slow changes in illumination.
-    background = cv2.morphologyEx(pixels, cv2.MORPH_CLOSE, np.ones((25, 25), np.uint8))
-    return Image.fromarray(cv2.divide(pixels, np.maximum(background, 1), scale=255))
+    def extrema(a, op):
+        for axis in (0, 1):
+            # Two five-point passes at strides 1 and 5 span a 25-pixel window.
+            pad = [(0, 0), (0, 0)]
+            pad[axis] = (12, 12)
+            a = np.pad(a, pad, mode="edge")
+            for step in (1, 5):
+                window = np.lib.stride_tricks.sliding_window_view(a, 4 * step + 1, axis)
+                a = reduce(op, np.moveaxis(window[..., ::step], -1, 0))
+        return a
+
+    background = extrema(extrema(pixels, np.maximum), np.minimum)
+    return Image.fromarray(np.rint(pixels * (np.float32(255) / np.maximum(background, 1))).astype(np.uint8))
 
 
 def align_scan(image, *, compact=False):
@@ -38,21 +52,20 @@ def align_scan(image, *, compact=False):
     image = normalize_scan(image)
     sample = resize_page(image, 1024)
     height, width = sample.shape
-    ink = (sample < 170).astype(np.float32)
-    ink = ink[height // 20 : height - height // 20, width // 20 : width - width // 20]
+    ink = (sample < 170).astype(np.uint8) * 255
+    ink = ink[height // 20 : height - height // 20, width // 20 : width - width // 20].copy()
 
     def score(angle):
-        rotation = cv2.getRotationMatrix2D((ink.shape[1] / 2, ink.shape[0] / 2), angle, 1)
-        rows = cv2.warpAffine(ink, rotation, (ink.shape[1], ink.shape[0])).sum(1)
+        matrix = rotation(ink.shape[::-1], -angle)
+        rows = warp(ink, matrix, ink.shape[::-1]).sum(1, dtype=np.float32)
         return float(rows @ rows)
 
     original = score(0)
     best, angle = max((score(step / 8), step / 8) for step in range(-24, 25))
     if best <= 1.02 * original or angle == 0:
         return image, None
-    matrix = cv2.getRotationMatrix2D((image.width / 2, image.height / 2), angle, 1)
-    rotated = cv2.warpAffine(np.asarray(image), matrix, image.size, borderValue=255)
-    return Image.fromarray(rotated), cv2.invertAffineTransform(matrix)
+    matrix = inverse(rotation(image.size, angle))
+    return Image.fromarray(warp(np.asarray(image), matrix, image.size, border=255)), matrix
 
 
 def line_detector(*, compact=False):
@@ -72,7 +85,7 @@ def resize_page(image, side=SIDE):
         pixels = 255 - pixels
     scale = side / max(image.size)
     size = tuple(max(1, round(dim * scale)) for dim in image.size)
-    return cv2.resize(pixels, size, interpolation=cv2.INTER_AREA)
+    return resize(pixels, size)
 
 
 def relative_boxes(boxes, size):
@@ -83,8 +96,8 @@ def upright(size, quads):
     points = np.asarray(quads, np.float32)
     delta = points[:, 1] - points[:, 0]
     angle = float(np.median(np.rad2deg(np.arctan2(delta[:, 1], delta[:, 0]))))
-    matrix = cv2.getRotationMatrix2D((size[0] / 2, size[1] / 2), angle, 1)
-    points = cv2.transform(points, matrix)
+    matrix = rotation(size, angle)
+    points = project(points, matrix)
     return matrix, np.hstack([points.min(1), points.max(1)])
 
 
@@ -94,9 +107,9 @@ def detector_sample(page, side=SIDE, *, compact=False):
         # Teach the detector the same upright boxes it must find after deskew.
         scale = side / max(page.image.size)
         size = tuple(round(dim * scale) for dim in page.image.size)
-        pixels = cv2.resize(np.asarray(page.image), size, interpolation=cv2.INTER_AREA)
+        pixels = resize(np.asarray(page.image), size)
         matrix, boxes = upright(size, np.asarray(page.quads) * scale)
-        return cv2.warpAffine(pixels, matrix, size, borderMode=cv2.BORDER_REPLICATE), boxes
+        return warp(pixels, inverse(matrix), size, border=None), boxes
     pixels = resize_page(page.image, side)
     h, w = pixels.shape
     if page.quads is not None:
@@ -165,7 +178,7 @@ def detector_loss(output, target):
 def detect_page(model, image, device="cpu", *, side=SIDE, threshold=0.5):
     pixels = resize_page(image, side)
     h, w = pixels.shape
-    inputs = 1 - torch.from_numpy(pixels).float() / 255
+    inputs = 1 - torch.from_numpy(pixels.astype(np.float32)) / 255
     padded = F.pad(inputs, (0, -w % 8, 0, -h % 8))
     output = model(padded[None, None].to(device))[0, :, :h, :w].cpu()
     return decode_boxes(output[0].sigmoid().numpy(), F.softplus(output[1:]).numpy() * UNIT, image.size, threshold)
