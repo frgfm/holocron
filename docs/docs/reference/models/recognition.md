@@ -45,9 +45,45 @@ is 1.06% on both seen and held-out families, with 64% and 53% exact pages.
 The [full report](https://github.com/frgfm/holocron/blob/main/references/recognition/RESULTS.md)
 includes the control, training budgets, seeds, and residual errors. No public
 pretrained checkpoint is downloaded. These measurements cover separated,
-horizontal, single-column synthetic pages; real scans and general layouts
-remain unvalidated. Page detection and synthetic rendering remain experimental
-reference code.
+horizontal lines on single-column synthetic pages. The compact document
+experiment below also evaluates real scans and multi-column layouts.
+
+## Document recognition
+
+You can specialize the reader for the pages you scan. The
+[invoice example](https://github.com/frgfm/holocron/blob/main/references/recognition/COMPACT.md#train-an-invoice-reader-for-iphone)
+generates French invoices, trains the three models in PyTorch and tests them on
+simulated photos with unseen fonts. On a Mac, the Core ML exporter folds batch
+normalization into the reader's convolutions and compresses eligible weights to 8 bits.
+Bundle the exported models with the [Swift reader](https://github.com/frgfm/holocron/tree/main/apps/shared)
+to run inference offline on your iPhone.
+
+The [iPhone app](https://github.com/frgfm/holocron/tree/main/apps/ios) includes
+[HolOCRon v0.1.0](https://huggingface.co/frgfm/holocron-ocr) for printed English and French.
+The [CPU example](https://github.com/frgfm/holocron/blob/main/references/recognition/COMPACT.md#read-a-page)
+uses ONNX Runtime to produce Markdown and JSON with text, line boxes and table coordinates.
+
+On 58 held-out synthetic pages, the published 8-bit ONNX model had a character error rate
+of 1.72% on known line crops and 12.16% on full pages. The [page evaluation](https://github.com/frgfm/holocron/blob/main/references/recognition/COMPACT.md#accuracy)
+also counts missed lines and reading order errors.
+
+The [compact OCR recipe](https://github.com/frgfm/holocron/blob/main/references/recognition/COMPACT.md)
+combines a U-Net line detector with two additional models. `ConvCTCRecognizer`
+uses the line input and output shapes above. `PairwiseLayout` predicts roles and
+reading order from normalized boxes and six statistics computed from the recognized text.
+The [print data engine](https://github.com/frgfm/holocron/blob/main/synthetic/README.md)
+can replay a document through Rust, Pillow, Chromium and PDFium and project its
+annotations through a page-wide perspective transform.
+
+::: holocron.models.recognition.conv_ctc.ConvCTCRecognizer
+    options:
+        members: no
+        show_bases: false
+
+::: holocron.models.recognition.layout.PairwiseLayout
+    options:
+        members: no
+        show_bases: false
 
 ::: holocron.models.recognition.crnn.CharacterBackbone
     options:

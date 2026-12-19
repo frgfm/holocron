@@ -1,0 +1,156 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Holocron · Synthetic OCR</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;color:#142f38;background:#f8faf9;font:14px/1.45 system-ui,sans-serif}
+header,nav,footer{padding:14px 3vw;background:white;display:flex;align-items:center;gap:12px;flex-wrap:wrap;border-bottom:1px solid #d5dfdd}
+header strong{letter-spacing:.13em;font-size:12px;color:#106e66}
+h1{font-size:18px;margin:0;font-weight:600;letter-spacing:-.03em}
+header span{margin-left:auto;color:#536972;font-variant-numeric:tabular-nums}
+nav{align-items:flex-end;gap:10px;padding-block:10px}
+label{display:grid;gap:4px;color:#536972;font-size:12px}
+select,button{padding:7px 10px;background:white;color:#142f38;border:1px solid #c9d6d3;border-radius:6px;font:inherit;cursor:pointer}
+select{max-width:100%;font-size:14px}
+button:hover{background:#edf5f2}
+button[aria-pressed=true]{color:white;background:#13675e}
+main{display:grid;grid-template-columns:minmax(0,1.8fr) minmax(320px,1fr);height:calc(100dvh - 174px);min-height:440px}
+#stage{overflow:auto;background:#e4eae8;padding:18px;position:relative}
+#sheet{margin:auto;position:relative;box-shadow:0 2px 6px #19313a30;background:white;width:100%}
+img,svg{width:100%;display:block}
+svg{position:absolute;inset:0;height:100%}
+polygon{fill:#08778112;stroke:#087781;stroke-width:1;vector-effect:non-scaling-stroke;cursor:pointer}
+polygon.marked{fill:#fe9b3259;stroke:#cf4b00;stroke-width:2}
+aside{display:flex;flex-direction:column;min-height:0;background:white;overflow:hidden}
+#focus{padding:16px 18px;border-bottom:1px solid #d5dfdd;overflow-wrap:anywhere}
+#info,footer{font-size:12px;color:#536972}
+#selected{margin:6px 0 0;font:500 16px/1.4 system-ui,sans-serif;max-height:100px;overflow:auto;white-space:pre-wrap}
+#items{overflow:auto;padding:6px}
+#items button{width:100%;border:0;text-align:left;display:flex;gap:8px;align-items:baseline;line-height:1.55;border-radius:4px;white-space:pre-wrap;overflow-wrap:anywhere}
+#items small{min-width:28px;color:#60777b;font:11px ui-monospace,monospace}
+#items .active{background:#ffefd9}
+footer{border-top:1px solid #d5dfdd;padding-block:10px}
+@media(max-width:780px){main{grid-template-columns:1fr;height:auto}#stage{height:60vh}aside{height:48vh}header span{margin-left:0}label{max-width:100%}}
+</style>
+<header><strong>HOLOCRON</strong><h1>Synthetic document review</h1><span id="counts"></span></header>
+<nav aria-label="Page and annotation settings">
+<label>Document<select id="source"></select></label>
+<label>Renderer<select id="renderer"></select></label>
+<label>Capture<select id="capture"></select></label>
+<label>Annotations<select id="layer">
+<option value="line">Lines</option><option value="words">Words</option>
+<option value="char_edges">Characters</option><option value="cell_quad">Table cells</option><option value="none">Image only</option>
+</select></label>
+<button id="zoom" aria-pressed="false">Actual size</button>
+</nav>
+<main>
+<section id="stage" aria-label="Generated image"><div id="sheet"><img id="image" alt="Synthetic page"><svg id="overlay" aria-hidden="true"></svg></div></section>
+<aside aria-label="Reading order"><div id="focus"><div id="info"></div><p id="selected"></p></div><div id="items"></div></aside>
+</main>
+<footer id="status"></footer>
+<script id="data" type="application/json"><!-- ROWS --></script>
+<script>
+const rows = JSON.parse(document.getElementById("data").textContent)
+const el = id => document.getElementById(id)
+const labels = {pillow:"Pillow",chromium:"Chromium",pdf:"PDF",clean:"Clean",copy:"Photocopy",scan:"Scan",photo:"Photo"}
+const pretty = s => labels[s] || s[0].toUpperCase()+s.slice(1)
+let row, active=0, selectedShapes=[]
+function options(id,values,format) {
+  const box=el(id), old=box.value
+  box.replaceChildren(...Array.from(new Set(values),v=>new Option(format(v),v)))
+  if(values.includes(old)) box.value=old
+}
+options("source",rows.map(r=>r.source_id),id=>{
+  const r=rows.find(p=>p.source_id===id)
+  return [pretty(r.document_type),r.language.toUpperCase(),r.seed].join(" · ")
+})
+function selectLine(index,fromPage) {
+  const items=el("items")
+  items.children[active]?.classList.remove("active")
+  for(const node of selectedShapes) node.classList.remove("marked")
+  active=index
+  const line=row.lines[index]
+  items.children[index].classList.add("active")
+  selectedShapes=el("overlay").querySelectorAll('[data-index="'+index+'"]')
+  for(const node of selectedShapes) node.classList.add("marked")
+  const details=["Line "+(index+1),pretty(line.kind.replaceAll("_"," ")),line.font,line.size+" px"]
+  if(line.cell_quad) details.push("Row "+(line.row+1)+" / Col "+(line.column+1),"Span "+line.colspan)
+  el("info").textContent=details.join(" · ")
+  el("selected").textContent=line.text
+  if(fromPage) items.scrollTop=items.children[index].offsetTop-items.offsetTop-items.clientHeight/2
+  if(!fromPage && el("zoom").getAttribute("aria-pressed")==="true"){
+    const stage=el("stage")
+    stage.scrollTop=line.bbox[1]-stage.clientHeight/2
+    stage.scrollLeft=line.bbox[0]-stage.clientWidth/4
+  }
+}
+function overlay(){
+  const svg=el("overlay")
+  svg.setAttribute("viewBox","0 0 "+row.width+" "+row.height)
+  svg.replaceChildren()
+  function draw(q,i) {
+    const p=document.createElementNS(svg.namespaceURI,"polygon")
+    p.setAttribute("points",q.map(v=>v.join(",")).join(" "))
+    p.dataset.index=i
+    svg.append(p)
+  }
+  const layer=el("layer").value
+  row.lines.forEach((line,i)=>{
+    if(layer==="line") draw(line.quad,i)
+    if(layer==="cell_quad" && line.cell_quad) draw(line.cell_quad,i)
+    if(layer==="words") line.words.forEach(w=>draw(w.quad,i))
+    if(layer==="char_edges") {
+      const edges=line.char_edges
+      for(let j=1;j<edges.length;j++) draw([edges[j-1][0],edges[j][0],edges[j][1],edges[j-1][1]],i)
+    }
+  })
+  selectLine(active,false)
+}
+function resize(){
+  const fit=el("zoom").getAttribute("aria-pressed")==="false"
+  el("sheet").style.width=(fit?Math.min(el("stage").clientWidth-36,(el("stage").clientHeight-36)*row.width/row.height):row.width)+"px"
+}
+function refresh(){
+  const sources=rows.filter(r=>r.source_id===el("source").value)
+  options("renderer",sources.map(r=>r.renderer),pretty)
+  const choices=sources.filter(r=>r.renderer===el("renderer").value)
+  options("capture",choices.map(r=>r.capture),pretty)
+  const next=choices.find(r=>r.capture===el("capture").value)
+  if(row?.source_id!==next.source_id) active=0
+  row=next
+  el("image").src=row.image
+  el("image").style.aspectRatio=row.width+"/"+row.height
+  el("counts").textContent=row.lines.length+" lines · "+row.width+" × "+row.height+" px"
+  el("status").textContent=[row.page_id,"Generated ground truth","Reading order from 1"].join("   /   ")
+  el("items").replaceChildren(...row.lines.map((l,i)=>{
+    const b=document.createElement("button"),n=document.createElement("small")
+    n.textContent=String(i+1).padStart(3,"0")
+    b.append(n,l.text)
+    b.onclick=()=>selectLine(i,false)
+    return b
+  }))
+  for(const option of el("layer").options){
+    option.disabled=!["none","line"].includes(option.value)&&!row.lines.some(l=>l[option.value])
+    if(option.disabled && option.selected) el("layer").value="line"
+  }
+  resize()
+  overlay()
+  selectLine(active,true)
+}
+el("overlay").onclick=event=>{
+  if(event.target.dataset.index!==undefined) selectLine(Number(event.target.dataset.index),true)
+}
+for(const id of ["source","renderer","capture"]) el(id).onchange=refresh
+el("layer").onchange=overlay
+el("zoom").onclick=()=>{
+  const btn=el("zoom")
+  btn.setAttribute("aria-pressed",btn.getAttribute("aria-pressed")==="false")
+  resize()
+  selectLine(active,false)
+}
+new ResizeObserver(resize).observe(el("stage"))
+refresh()
+</script>
+</html>

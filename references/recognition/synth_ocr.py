@@ -1,0 +1,62 @@
+# Copyright (C) 2019-2026, François-Guillaume Fernandez.
+
+# This program is licensed under the Apache License 2.0.
+# See LICENSE or go to <https://www.apache.org/licenses/LICENSE-2.0> for full license details.
+
+"""Read synthetic page annotations, keeping documents and font splits separate."""
+
+import json
+import re
+
+from PIL import Image
+
+from references.classification._fonts import _sha256
+
+
+def source_group(row):
+    # Multiple pages and degradation variants may come from the same source.
+    if "source_id" in row:
+        return row["source_id"]
+    return re.sub(r"(?:_p\d+)?__d\d+$", "", row["page_id"])
+
+
+def indexed_rows(path):
+    with path.open("rb") as file:
+        offset = 0
+        for record in file:
+            yield offset, json.loads(record)
+            offset += len(record)
+
+
+def source_groups(paths):
+    return {source_group(row) for path in paths for _, row in indexed_rows(path)}
+
+
+def read_page(path, row):
+    image_path = path.parent / row["image"]
+    if "sha256" in row and _sha256(image_path) != row["sha256"]:
+        raise ValueError("external page checksum mismatch")
+    with Image.open(image_path) as source:
+        image = source.convert("L")
+    lines = json.loads(row["lines"]) if isinstance(row["lines"], str) else row["lines"]
+    return image, lines
+
+
+def training_records(path, reserved, held_out):
+    """Check splits before decoding images.
+
+    Yields:
+        byte offset, record and annotations of each eligible synthetic page
+
+    Raises:
+        ValueError: for an explicitly held-out training manifest
+    """
+    blocked = source_groups(reserved)
+    for pos, row in indexed_rows(path):
+        if row.get("split") == "held":
+            raise ValueError("cannot train on a held-out corpus")
+        if source_group(row) in blocked:
+            continue
+        lines = json.loads(row["lines"]) if isinstance(row["lines"], str) else row["lines"]
+        if lines and not any(line.get("font") in held_out for line in lines):
+            yield pos, row, lines

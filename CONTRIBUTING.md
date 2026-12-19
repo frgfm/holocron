@@ -13,6 +13,9 @@ Whatever the way you wish to contribute to the project, please respect the [code
 - [`./docs`](docs) - MkDocs documentation
 - [`./scripts`](scripts) - Example and utilities scripts
 - [`./references`](references) - Reference training scripts
+- [`./synthetic`](synthetic) - Synthetic documents, annotations, font manifest and Rust renderer
+- [`./apps/shared`](apps/shared) - Swift OCR inference, image processing and Core ML models
+- [`./apps/ios`](apps/ios) - The iPhone camera and SwiftUI interface
 - [`./api`](api) - A minimal FastAPI backend to run Holocron models
 - [`./demo`](demo) - A minimal Gradio demo
 
@@ -62,13 +65,26 @@ git remote add upstream https://github.com/frgfm/Holocron.git
 git checkout -b a-short-description
 ```
 
-4 - Install the development dependencies with [uv](https://docs.astral.sh/uv/getting-started/installation/):
+4 - Install stable Rust for the OCR tests and sync the development dependencies with [uv](https://docs.astral.sh/uv/getting-started/installation/):
 ```shell
-uv sync --locked --extra quality --extra test --extra training --extra docs
+uv sync --locked --group ocr --extra quality --extra test --extra training --extra docs
 uv run --no-sync prek install
 ```
 
 ### Developing your feature
+
+#### Disk space
+
+Run `python3 scripts/cleanup.py` to preview ignored test, lint, documentation and Rust build caches
+untouched for 24 hours. Use `--apply` to remove eligible caches. This requires Git and `lsof` on macOS or Linux.
+The script skips tracked files, open caches and directories marked with `.keep`. It leaves the checkout's
+`.venv`, checkpoints and bundled models alone.
+
+Use `--scratch PATH` once per external temporary uv environment, dedicated Rust `target` or Xcode DerivedData
+directory to include it in the scan. Keep shared Cargo targets out of this list. The script skips profiles
+with unknown crates or unexpected files and leaves hidden environments such as `.venv` alone.
+Before a large run, `python3 scripts/cleanup.py --check --reserve-gib 25`
+exits with status 1 if the checkout has less than 25 GiB free. This check never removes files.
 
 #### Commits
 

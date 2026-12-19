@@ -1,0 +1,183 @@
+import json
+import random
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+import torch
+from PIL import Image, ImageDraw
+
+from references.recognition import runtime as ocr
+from references.recognition.data import collate_lines, required_frames
+from references.recognition.documents import Document, Line
+from references.recognition.evaluate_document import external_pages, measure, summary
+from references.recognition.page_detection import detector_sample, patch
+from references.recognition.runtime import CompactOCR, decode_boxes, deskew, merge_fragments, original_box
+from references.recognition.synth_ocr import source_group, training_records
+
+
+def test_repeated_characters_and_batch_padding():
+    image = torch.ones(1, 32, 8)
+    wide, _ = ocr.fit(np.ones((32, 8), np.uint8), minimum=4 * required_frames("AAA"), margin=0)
+    wide = torch.tensor(wide).unsqueeze(0)
+    assert wide.shape == (1, 32, 20)
+    images, lengths, _ = collate_lines([(image, "AB"), (wide, "AAA")], multiple=128)
+    assert images.shape == (2, 1, 32, 128)
+    assert lengths.tolist() == [2, 5]
+    with pytest.raises(ValueError, match="multiple"):
+        collate_lines([(image, "AB")], multiple=3)
+
+
+def test_detection_targets_round_trip_without_merging_columns():
+    boxes = [(10, 12, 120, 32), (143, 12, 280, 32), (9, 45, 300, 65)]
+    quads = [[[x, y], [r, y], [r, b], [x, b]] for x, y, r, b in boxes]
+    page = Document(Image.new("L", (320, 160), 255), [], "en", "columns", quads)
+    target = patch(detector_sample(page, 320), random.Random(12))  # noqa: S311
+    logits = target[1] * 6 - 3
+    offsets = np.log(np.expm1(target[2:]).clip(min=1e-6))
+    np.testing.assert_allclose(decode_boxes(logits, offsets, page.image.size), boxes, atol=1)
+    assert decode_boxes(logits.clip(max=1), offsets, page.image.size) == []
+    assert decode_boxes(np.full_like(logits, -3), offsets, page.image.size) == []
+
+
+def test_narrow_detector_crop_keeps_padding_empty():
+    pixels = np.zeros((80, 120), np.uint8)
+    target = patch((pixels, np.array([[0, 0, 120, 80]])), random.Random(12))  # noqa: S311
+    assert target.shape == (4, 160, 320)
+    assert target[1, 40, 60]
+    assert not target[:, 80:].any()
+    assert not target[:, :, 120:].any()
+
+
+def test_rejoin_a_split_dash_but_preserve_a_column_gap():
+    boxes = [(90, 0, 158, 31), (0, 0, 64, 31)]
+    page = np.full((31, 158), 255, np.uint8)
+    page[4:27, 60:64] = page[4:27, 90:94] = 0
+    assert merge_fragments(page, boxes) == boxes
+    page[14:17, 77:89] = 0
+    assert merge_fragments(page, boxes) == [(0, 0, 158, 31)]
+
+
+def test_table_cells_and_reading_order():
+    cells = [
+        Line("8", (120, 45, 135, 60), "cell"),
+        Line("Code", (0, 20, 45, 36), "cell"),
+        Line("Count", (120, 20, 165, 36), "cell"),
+        Line("A|B", (1, 45, 48, 60), "cell"),
+    ]
+    title = Line("Invoice", (0, 0, 110, 16), "title")
+    ordered = ocr.order_lines([*cells, title], np.float32([[0, 0, 0, 0, -1]] * 4 + [[1, 1, 1, 1, 0]]))
+    assert [line.text for line in ordered] == ["Invoice", "Code", "Count", "A|B", "8"]
+    assert [(cell.row, cell.column) for cell in ordered[1:]] == [(0, 0), (0, 1), (1, 0), (1, 1)]
+    assert ocr.markdown(ordered) == "# Invoice\n\n| Code | Count |\n| --- | --- |\n| A\\|B | 8 |"
+    page = [Line("Part II", title.box, "header"), title, Line("23", title.box, "footer")]
+    assert ocr.markdown(page, body_only=True) == "# Invoice"
+    assert ocr.markdown(page) == "Part II\n\n# Invoice\n\n23"
+    assert ocr.table_cells(cells[:3])[-1].column == 1
+    amounts = [Line("1,289", (85, 70, 165, 86), "cell"), Line("7", (157, 90, 165, 106), "cell")]
+    assert [c.column for c in ocr.table_cells(cells + amounts)] == [0, 1, 0, 1, 1, 1]
+
+
+def test_dense_page_compares_all_lines_with_bounded_batches():
+    def compare(name, *, lines):
+        assert name == "layout"
+        assert len(lines) <= 512
+        return lines[:, :4], lines[:, :1] - lines[:, 0]
+
+    x = np.arange(9470, dtype=np.float32).reshape(-1, 10)
+    roles, scores = CompactOCR._layout(SimpleNamespace(_run=compare, metadata={"roles": ocr.ROLES}), x)
+    np.testing.assert_array_equal(roles, x[:, :4])
+    np.testing.assert_array_equal(scores, x[:, :1] - x[:, 0])
+
+
+def test_metrics_count_extra_boxes_missed_text_and_order():
+    a, b = Line("A", (1, 1, 9, 10), "body"), Line("B", (1, 11, 9, 20), "body")
+    page = Document(Image.new("L", (10, 20), 255), [a, b], "en", "report")
+    good = summary(measure(page, [a, b], ["A", "B"]))
+    assert good["page_cer"] == 0
+    assert good["pair_order_accuracy"] == 1
+    bad = summary(measure(page, [b, a, a], ["A", "B"]))
+    assert bad["pair_order_accuracy"] == 0
+    assert bad["precision"] == 2 / 3
+    assert bad["page_cer"] > 0
+    blank = summary(measure(page, [], ["A", "B"]))
+    assert blank["page_cer"] == 1
+    assert blank["oracle_cer"] == 0
+    assert blank["recall"] == 0
+
+
+def test_external_rows_retain_unseen_labels(tmp_path):
+    Image.new("L", (100, 20), 255).save(tmp_path / "page.png")
+    record = {
+        "image": "page.png",
+        "language": "fr",
+        "document_type": "report",
+        "lines": json.dumps([{"text": "Été ∑", "bbox": [1, 1, 80, 18]}]),
+    }
+    path = tmp_path / "pages.jsonl"
+    path.write_text(json.dumps(record))
+    _, page, _ = next(external_pages(path))
+    assert page.lines[0].text == "Été ∑"
+    path.write_text(json.dumps({**record, "sha256": "incorrect"}))
+    with pytest.raises(ValueError, match="checksum"):
+        next(external_pages(path))
+
+
+def test_scan_alignment_and_original_image_coordinates():
+    page = Image.new("L", (800, 1024), 235)
+    draw = ImageDraw.Draw(page)
+    for y in range(60, 960, 40):
+        draw.rectangle((80, y, 720, y + 8), fill=10)
+    assert deskew(page)[1] is None
+    scan = page.rotate(-2, resample=Image.Resampling.BILINEAR, fillcolor=235)
+    upright, inverse = deskew(scan)
+    assert upright.size == page.size
+    assert inverse is not None
+    left, top, right, bottom = original_box((80, 500, 720, 509), inverse, scan.size)
+    assert abs(left - 80) < 2
+    assert abs(right - 720) < 2
+    assert top < 492
+    assert bottom > 517
+    assert (np.asarray(upright)[504] < 130).sum() > 600
+
+
+def test_photographed_sheet_maps_back_to_all_four_corners():
+    page = Image.new("L", (640, 800), 85)
+    corners = [(50, 20), (612, 84), (582, 744), (20, 780)]
+    ImageDraw.Draw(page).polygon(corners, fill=248)
+    upright, inverse = deskew(page)
+    assert inverse.shape == (3, 3)
+    assert np.asarray(upright)[32:-32, 32:-32].min() > 230
+    bounds = original_box((13, 16, 627, 784), inverse, page.size)
+    np.testing.assert_allclose(bounds, [20, 20, 612, 780], atol=3)
+
+
+def test_synthetic_source_and_font_exclusion(tmp_path):
+    Image.new("L", (480, 640), 255).save(tmp_path / "page.png")
+    labels = [
+        {
+            "role": "paragraph",
+            "text": "Été",
+            "font": "Sample",
+            "bbox": [10, y, 40, y + 16],
+            "quad": [[10, y], [40, y], [40, y + 16], [10, y + 16]],
+        }
+        for y in (20, 60)
+    ]
+    data = {
+        "page_id": "source_p00__d34",
+        "image": "page.png",
+        "language": "fr",
+        "document_type": "report",
+        "lines": labels,
+    }
+    manifest = tmp_path / "train.jsonl"
+    manifest.write_text(json.dumps(data))
+    assert source_group(data) == "source"
+    assert not list(training_records(manifest, [], ["Sample"]))
+    assert next(training_records(manifest, [], []))[2] == labels
+    reserved = tmp_path / "reserved.jsonl"
+    reserved.write_text(json.dumps({"page_id": "source_p02__d19"}))
+    assert not list(training_records(manifest, [reserved], []))
+    with pytest.raises(ValueError, match="source group"):
+        next(external_pages(manifest, ["source"]))

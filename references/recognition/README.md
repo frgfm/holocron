@@ -1,5 +1,11 @@
 # From character classification to synthetic OCR
 
+Try the [iPhone app](../../apps/ios/README.md) with the included Core ML weights. Scan a printed page or read text live, then compare the photo with the reconstructed page.
+
+Start with the [compact document reader](COMPACT.md) to train on synthetic English and French print and export a CPU model. The same command trains the detector, recognizer and reading order model from random weights.
+
+Use the [print data engine](../../synthetic/README.md) to generate annotated English and French documents, audit the labels and inspect the same page across renderers and acquisition conditions.
+
 Measured accuracy, training histories, and error examples are in [RESULTS.md](RESULTS.md).
 
 This experiment extends [synthetic character classification](../classification/README.md#synthetic-character-classification) with a shared visual backbone, character pretraining, variable-width line recognition, and page transcription. It is a reproducible research reference, using only existing Holocron dependencies. It does not download pretrained OCR weights or use a dictionary to correct predictions.

@@ -1,0 +1,201 @@
+# Copyright (C) 2019-2026, François-Guillaume Fernandez.
+
+# This program is licensed under the Apache License 2.0.
+# See LICENSE or go to <https://www.apache.org/licenses/LICENSE-2.0> for full license details.
+
+"""Rasterize the same ordered type specimens with FreeType, Swash, Chromium or PDFium."""
+
+import base64
+import io
+from contextlib import contextmanager
+from functools import lru_cache
+
+import numpy as np
+from holocron_print import strips as native_strips
+from PIL import Image, ImageDraw
+
+from .layout import font
+
+BROWSER_RENDERERS = ("chromium", "pdf")
+RENDERERS = ("pillow", "rust", *BROWSER_RENDERERS)
+
+
+def _rust(slots):
+    # Shape in batches, then restore reading order before placing any ink.
+    groups = {}
+    for i, slot in enumerate(slots):
+        groups.setdefault(slot.face, []).append(i)
+    ordered = [None] * len(slots)
+    for face, indices in groups.items():
+        batch = native_strips(
+            face.record.path.read_bytes(), face.size, face.weight, face.tracking, [slots[i].text for i in indices]
+        )
+        for i, result in zip(indices, batch, strict=True):
+            ordered[i] = result
+    for size, data, edges in ordered:
+        yield Image.frombytes("L", size, data), np.asarray(edges)
+
+
+@lru_cache(maxsize=16384)
+def _advance(face, char):
+    return font(face).getlength(char) + face.tracking
+
+
+def _pillow(slots):
+    for slot in slots:
+        face = slot.face
+        f = font(face)
+        starts = np.cumsum([0, *[_advance(face, c) for c in slot.text]])
+        if face.tracking:
+            mask = Image.new("L", (round(starts[-1]) + 2 * face.size, 3 * face.size))
+            draw = ImageDraw.Draw(mask)
+            for x, char in zip(starts[:-1], slot.text, strict=True):
+                draw.text((face.size + round(x), face.size), char, fill=255, font=f, anchor="ls")
+            starts += face.size
+        else:
+            pixels, offset = f.getmask2(slot.text, mode="L")
+            mask = Image.frombytes("L", pixels.size, bytes(pixels))
+            starts -= offset[0]
+        yield mask, starts
+
+
+# The browser measures shaped advances, including kerning and ligatures, with
+# the same local fonts that it paints. The strip atlas keeps neighboring ink
+# and table rules out of the measured line bounds.
+_MEASURE = """async ({fonts, lines, width, height}) => {
+    document.body.replaceChildren();
+    document.querySelector("style").textContent =
+        '@page { size: '+width+'px '+height+'px; margin:0 } body { margin:0; }';
+    for (const [family, data] of Object.entries(fonts)) {
+        const font = new FontFace(family, "url(data:font/ttf;base64,"+data+")");
+        await font.load();
+        document.fonts.add(font);
+    }
+    const nodes = lines.map(([text, family, size, weight, tracking, top]) => {
+        const el = document.createElement('span');
+        el.style.cssText = "position:absolute;white-space:pre;left:64px;color:black;"+
+            "text-rendering:optimizeLegibility;font-kerning:normal;font-variant-ligatures:common-ligatures;";
+        el.style.fontFamily=family;
+        el.style.fontVariationSettings="'wght' "+weight;
+        el.style.fontSize=size+"px";
+        el.style.lineHeight=(size*2)+"px";
+        el.style.letterSpacing=tracking+"px";
+        el.style.top=top+"px";
+        el.textContent=text;
+        document.body.append(el);
+        return el;
+    });
+    await document.fonts.ready;
+    return nodes.map(el => {
+        const range = document.createRange();
+        const text = el.firstChild;
+        const stops = [64];
+        for(let i=0;i<text.length;i++) {
+            range.setStart(text,i);
+            range.setEnd(text,i+1);
+            stops.push(range.getBoundingClientRect().right);
+        }
+        return stops;
+    });
+}"""
+
+
+def _pdf_image(data):
+    import pypdfium2 as pdfium  # noqa: PLC0415
+
+    with pdfium.PdfDocument(data) as document:
+        if len(document) != 1:
+            raise ValueError("unexpected page break in text atlas")
+        page = document[0]
+        bitmap = page.render(scale=96 / 72, grayscale=True)
+        return bitmap.to_pil().copy()
+
+
+class _Browser:
+    def __init__(self, page):
+        self.page = page
+        self.families = {}
+
+    def strips(self, slots, renderer):
+        # Split large pages to bound screenshot and PDF dimensions.
+        for start in range(0, len(slots), 64):
+            batch = slots[start : start + 64]
+            lines = []
+            fonts = {}
+            height = 8
+            for slot in batch:
+                face = slot.face
+                path = face.record.path
+                if path not in self.families:
+                    family = "f" + str(len(self.families))
+                    self.families[path] = family
+                    fonts[family] = base64.b64encode(path.read_bytes()).decode("ascii")
+                lines.append([slot.text, self.families[path], face.size, face.weight, face.tracking, height])
+                height += 2 * face.size + 8
+            width = (
+                max(round(font(s.face).getlength(s.text) * 1.3 + len(s.text) * s.face.tracking) for s in batch) + 192
+            )
+            self.page.set_viewport_size({"width": width, "height": height})
+            edges = self.page.evaluate(_MEASURE, {"fonts": fonts, "lines": lines, "width": width, "height": height})
+            if renderer == "pdf":
+                raster = _pdf_image(self.page.pdf(prefer_css_page_size=True, print_background=True))
+            else:
+                raster = Image.open(io.BytesIO(self.page.screenshot())).convert("L")
+            for slot, (_, _, size, _, _, top), stops in zip(batch, lines, edges, strict=True):
+                strip = raster.crop((0, top, width, top + 2 * size))
+                mask = strip.point(lambda p: 255 - p)
+                bounds = mask.getbbox()
+                if not bounds or min(bounds[0], bounds[1], width - bounds[2], 2 * size - bounds[3]) <= 0:
+                    raise ValueError(f"empty or clipped {renderer} text in {slot.face.record.family}")
+                yield mask, np.array(stops)
+
+
+@contextmanager
+def browser():
+    """Reuse a local Chromium instance for a stream of rasterizations.
+
+    Yields:
+        A renderer for browser screen or PDF output.
+    """
+    from playwright.sync_api import sync_playwright  # noqa: PLC0415
+
+    with sync_playwright() as runtime, runtime.chromium.launch() as chromium:
+        page = chromium.new_page(offline=True)
+        page.set_content("<style></style><body></body>")
+        yield _Browser(page)
+
+
+def paint(plan, renderer="pillow", session=None):
+    if renderer not in RENDERERS or (renderer in BROWSER_RENDERERS and session is None):
+        raise ValueError("select pillow, rust or supply a browser session for chromium or pdf")
+    if renderer in BROWSER_RENDERERS:
+        strips = session.strips(plan.slots, renderer)
+    else:
+        strips = (_rust if renderer == "rust" else _pillow)(plan.slots)
+    image = Image.new("L", (plan.width, plan.height), 255)
+    draw = ImageDraw.Draw(image)
+    for left, top, right, bottom, gray in plan.marks:
+        draw.rectangle((left, top, right - 1, bottom - 1), fill=gray)
+    positions = []
+    for slot, (strip, starts) in zip(plan.slots, strips, strict=True):
+        bounds = strip.getbbox()
+        if bounds is None:
+            raise ValueError("missing text ink")
+        mask = strip.crop(bounds)
+        # Character positions describe advance intervals on the line. In a
+        # ligature some characters share ink. They are not segmentation masks.
+        stops = np.clip((starts - bounds[0]) / mask.width, 0, 1)
+        stops[0], stops[-1] = 0, 1
+        width = min(slot.width, mask.width)
+        height = min(round(slot.face.size * 1.14), mask.height)
+        if mask.size != (width, height):
+            mask = mask.resize((width, height), Image.Resampling.LANCZOS)
+        offset = {"left": 0, "center": (slot.width - width) // 2, "right": slot.width - width}[slot.align]
+        x = slot.x + offset
+        y = slot.y + round((slot.face.size - height) / 2)
+        box = (x, y, x + width, y + height)
+        if x < 0 or y < 0 or box[2] > plan.width or box[3] > plan.height:
+            raise ValueError("line outside the clean page")
+        image.paste(0, box, mask=mask)
+        positions.append((box, stops))
+    return image, positions

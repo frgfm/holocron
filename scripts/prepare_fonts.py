@@ -8,11 +8,12 @@
 import argparse
 import hashlib
 import json
+import shutil
+import sys
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from urllib.parse import quote
-
-from torch.hub import download_url_to_file
+from urllib.request import urlopen
 
 _DEFAULT_MANIFEST = Path(__file__).resolve().parents[1] / "references" / "fonts" / "latin-starter.json"
 
@@ -54,7 +55,14 @@ def prepare_fonts(manifest_path, output_dir, progress=True):
         with NamedTemporaryFile(dir=output_dir, prefix=f".{filename}.", delete=False) as file:
             temporary = Path(file.name)
         try:
-            download_url_to_file(url, str(temporary), hash_prefix=checksum, progress=progress)
+            if not url.startswith("https://"):
+                raise ValueError("expected an HTTPS font source")
+            if progress:
+                print(f"Downloading {filename}", file=sys.stderr)
+            with urlopen(url, timeout=60) as response, temporary.open("wb") as stream:  # noqa: S310
+                shutil.copyfileobj(response, stream)
+            if _sha256(temporary) != checksum:
+                raise RuntimeError(f"invalid hash value for {filename}")
             temporary.replace(destination)
         finally:
             temporary.unlink(missing_ok=True)

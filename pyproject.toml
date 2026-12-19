@@ -82,6 +82,18 @@ docs = [
     "mkdocs-llmstxt==0.4.0",
 ]
 
+[dependency-groups]
+synthetic = ["holocron-print", "numpy>=1.26,<3", "Pillow>=13,<14"]
+ocr-runtime = [{include-group = "synthetic"}, "onnxruntime>=1.31.0,<2.0.0"]
+ocr = [{include-group = "synthetic"}, "rapidfuzz>=3,<4"]
+ocr-render = [
+    {include-group = "synthetic"},
+    "playwright>=1.55,<2",
+    "pypdfium2>=4.30,<6",
+]
+
+[tool.uv.sources]
+holocron-print = {path = "synthetic/renderers/rust"}
 
 [project.urls]
 documentation = "https://frgfm.github.io/holocron/"
@@ -107,7 +119,7 @@ addopts = "--cov=holocron"
 owner = "François-Guillaume Fernandez"
 starting-year = 2019
 license = "Apache-2.0"
-paths = ["holocron", "scripts", "references", "api/app", "demo", "docs", ".github"]
+paths = ["holocron", "scripts", "references", "synthetic", "api/app", "demo", "docs", ".github"]
 ignore-files = ["__init__.py"]
 ignore-folders = [".github"]
 
@@ -212,7 +224,7 @@ known-third-party = ["wandb", "fastapi"]
 "api/**.py" = ["D103", "D101", "DOC201"]
 "api/app/main.py" = ["ANN"]
 "api/tests/**.py" = ["CPY001", "S101", "ANN", "ARG001"]
-"references/**.py" = ["D101", "D103", "T201", "ANN", "D105", "D102", "SLF001", "PLR0914", "PLR0915", "PLR0912", "PLC2701"]
+"{references,synthetic}/**.py" = ["D101", "D103", "T201", "ANN", "D105", "D102", "SLF001", "PLR0914", "PLR0915", "PLR0912", "PLC2701"]
 "setup.py" = ["T201"]
 "holocron/nn/modules/**.py" = ["N806", "D102"]
 "holocron/models/classification/**.py" = ["N801"]

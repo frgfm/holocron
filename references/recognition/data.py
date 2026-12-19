@@ -8,69 +8,18 @@
 import random
 import string
 from dataclasses import dataclass
-from functools import lru_cache
+from itertools import pairwise
 
 import numpy as np
 import torch
-from PIL import Image, ImageDraw, ImageFilter, ImageFont
+from PIL import Image, ImageDraw, ImageFilter
 from torch.utils.data import Dataset
 
-from references.classification.train_characters import _inspect_fonts
+from references.classification._fonts import inspect_fonts, load_font, split_fonts  # noqa: F401
+from references.recognition.documents import ALPHABET  # noqa: F401
 
-ALPHABET = string.digits + string.ascii_uppercase + string.ascii_lowercase + " .,;:!?-+/=()@%$#'\"_&"
 HEIGHT = 32
 FIELD_NAMES = ("Invoice", "Total", "Date", "Account", "Reference", "Amount", "Email", "Balance")
-
-
-def inspect_fonts(records, alphabet):
-    """Reject missing glyphs and case-collapsing fonts instead of learning tofu labels.
-
-    Returns:
-        inspected records supporting the complete alphabet
-
-    Raises:
-        ValueError: if a font lacks glyphs or renders lowercase as uppercase
-    """
-    visible = [char for char in alphabet if char != " "]
-    inspected, supported = _inspect_fonts(visible, records, 32)
-    complete = set.intersection(*({record.path for record in group} for group in supported))
-    result = []
-    for record in inspected:
-        if record.path not in complete:
-            raise ValueError(f"font does not support the complete alphabet: {record.path}")
-        font = load_font(str(record.path), 28)
-        for char in string.ascii_lowercase:
-            if char in alphabet and char.upper() in alphabet:
-                lower, upper = font.getmask(char), font.getmask(char.upper())
-                if lower.size == upper.size and bytes(lower) == bytes(upper):
-                    raise ValueError(f"font collapses case for {char!r}: {record.path}")
-        result.append(record)
-    return tuple(result)
-
-
-def split_fonts(records, held_out):
-    """Hold out complete font families, including all of their styles.
-
-    Returns:
-        disjoint training and held-out font records
-
-    Raises:
-        ValueError: if the split is empty or requests an unknown family
-    """
-    held_out = set(held_out)
-    available = {record.family for record in records}
-    if held_out - available:
-        raise ValueError(f"unknown held-out families: {sorted(held_out - available)}")
-    train = tuple(record for record in records if record.family not in held_out)
-    test = tuple(record for record in records if record.family in held_out)
-    if not train or not test:
-        raise ValueError("both training and held-out font families are required")
-    return train, test
-
-
-@lru_cache(maxsize=256)
-def load_font(path, size):
-    return ImageFont.truetype(path, size)
 
 
 def render_line(text, record, rng, *, augment=False):
@@ -174,7 +123,18 @@ def sample_text(rng, alphabet, max_length):
 class SyntheticTextDataset(Dataset):
     """Index/epoch-seeded samples reproducible across access order and worker counts."""
 
-    def __init__(self, records, codec, samples, *, seed=0, augment=False, task="lines", max_length=24, deskew=False):
+    def __init__(
+        self,
+        records,
+        codec,
+        samples,
+        *,
+        seed=0,
+        augment=False,
+        task="lines",
+        max_length=24,
+        deskew=False,
+    ):
         if samples <= 0 or max_length <= 0 or not records:
             raise ValueError("samples, max_length, and fonts must be nonempty")
         if task not in {"characters", "lines"}:
@@ -208,15 +168,25 @@ class SyntheticTextDataset(Dataset):
         return image, text
 
 
-def collate_lines(samples):
+def required_frames(text):
+    return len(text) + sum(left == right for left, right in pairwise(text))
+
+
+def collate_lines(samples, *, multiple=4):
     """Pad on white; preserve exact per-example time lengths for CTC and decoding.
 
     Returns:
         image batch, unpadded time lengths, and ordered ground-truth strings
+
+    Raises:
+        ValueError: for an invalid width multiple
     """
+    if multiple <= 0 or multiple % 4:
+        raise ValueError("padding multiple must be positive and divisible by four")
     images, texts = zip(*samples, strict=True)
     widths = torch.tensor([image.shape[-1] for image in images], dtype=torch.long)
-    batch = torch.ones(len(images), 1, HEIGHT, int(widths.max()))
+    width = ((int(widths.max()) + multiple - 1) // multiple) * multiple
+    batch = torch.ones(len(images), 1, HEIGHT, width)
     for index, image in enumerate(images):
         batch[index, :, :, : image.shape[-1]] = image
     return batch, widths // 4, list(texts)

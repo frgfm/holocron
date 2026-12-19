@@ -50,9 +50,10 @@ Implementations of recent Deep Learning tricks in Computer Vision, easily paired
 ## Quick Tour
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/frgfm/notebooks/blob/main/holocron/quicktour.ipynb)
 
-Holocron provides research implementations with PyTorch interfaces.
-Implementations and training recipes may differ from a paper author's code.
-This example uses an explicit checkpoint and its preprocessing and labels:
+With Holocron and PyTorch, you can [train an OCR model for your iPhone](#train-a-specialized-ocr-model-for-your-iphone)
+or start with the pretrained image classifier below. Implementations and training recipes may differ from a paper author's code.
+
+The classification example uses the checkpoint's preprocessing and labels.
 
 <!-- quickstart-example-start -->
 ```python
@@ -96,6 +97,17 @@ parameters when no weights are available. YOLO26 builders instead raise
 `ValueError` for `pretrained=True`. No full detection checkpoints are published; a pretrained
 classification backbone is not a pretrained detector. Train models without
 weights with the [reference scripts](references/).
+
+### Train a specialized OCR model for your iPhone
+
+Choose the documents you scan, from invoices to contracts, and [generate labeled examples](synthetic/)
+with varied fonts, shadows and camera angles. [Train a compact reader in PyTorch](references/recognition/COMPACT.md#train-an-invoice-reader-for-iphone)
+using only synthetic data. The Core ML exporter compresses eligible weights to 8 bits so you can bundle
+the optimized model with the [iPhone app](apps/ios/) and scan offline.
+
+The [HolOCRon](https://huggingface.co/frgfm/holocron-ocr) reader included in the app recognizes printed English
+and French. Its 292,083 parameters fit in a 419 KB Core ML bundle. You can also [run it on CPU](references/recognition/COMPACT.md#read-a-page)
+to get Markdown and JSON with line positions.
 
 ## Loss functions
 
@@ -173,6 +185,7 @@ Reference scripts are provided to train your models using holocron on famous pub
 - [Image classification](references/classification)
 - [Object detection](references/detection)
 - [Semantic segmentation](references/segmentation)
+- [Text recognition](references/recognition)
 
 ### YOLO training status
 

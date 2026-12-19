@@ -10,7 +10,6 @@ import json
 import math
 import platform
 import time
-from itertools import pairwise
 from pathlib import Path
 
 import torch
@@ -21,13 +20,20 @@ from holocron.models.recognition import CharacterClassifier, CTCRecognizer
 from holocron.trainer import resolve_device
 from holocron.utils import CTCCodec
 from references.classification.train_characters import _sha256, resolve_font_records
-from references.recognition.data import ALPHABET, SyntheticTextDataset, collate_lines, inspect_fonts, split_fonts
+from references.recognition.data import (
+    ALPHABET,
+    SyntheticTextDataset,
+    collate_lines,
+    inspect_fonts,
+    required_frames,
+    split_fonts,
+)
 from references.recognition.evaluate import evaluate_characters, evaluate_lines
 
 
 def ctc_loss(probabilities, lengths, texts, codec):
     targets = [codec.encode(text) for text in texts]
-    required = [len(text) + sum(a == b for a, b in pairwise(text)) for text in texts]
+    required = [required_frames(text) for text in texts]
     if any(need > length for need, length in zip(required, lengths.tolist(), strict=True)):
         raise ValueError("rendered width is too short for CTC including repeated characters")
     # MPS has no CTC loss kernel; the differentiable transfer retains MPS model gradients.
