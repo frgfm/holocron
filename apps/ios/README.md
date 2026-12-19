@@ -59,4 +59,6 @@ The reader's batch normalization is folded into the exported convolutions. Paddi
 | reader | `images` [B,1,32,W], B up to 16, W a multiple of 4 through 4104, paper +1 and ink −1. `lengths` [B] Int32 in frames | `logp` [W/4,B,173] with CTC blank at index 0 |
 | layout | `lines` [N,10], 1–512 lines, normalized boxes and six text statistics | `roles` [N,5] and `scores` [N,N] |
 
-The app decodes still images at up to 2,560 pixels on the long side. It detects in overlapping bands, normalizes line crops, batches similar widths, collapses repeated predictions and ranks lines using pairwise scores. It returns plain text. The Swift path has its own tilt correction and fragment joining. It does not reconstruct table cells or math markup. For very dense pages with more than 1,500 initial detections, use a smaller section.
+The app decodes still images at up to 2,560 pixels on the long side. It returns plain text and does not reconstruct table cells or math markup. For pages with more than 1,500 initial detections, scan a smaller section.
+
+Swift uses its own tilt correction and fragment joining. To limit memory use, the app compares up to 256 lines per layout pass, while Python compares up to 512. Each line pair still gets a score, but the surrounding context differs on dense pages. Check reading order when comparing the two outputs.

@@ -209,12 +209,16 @@ struct Highlights: View {
     let selection: Int?
     var boxes = true
 
+    func transform(in bounds: CGSize) -> CGAffineTransform {
+        let frame = AVMakeRect(aspectRatio: size, insideRect: CGRect(origin: .zero, size: bounds))
+        let scale = frame.width / size.width
+        return CGAffineTransform(a: scale, b: 0, c: 0, d: scale, tx: frame.minX, ty: frame.minY)
+    }
+
     var body: some View {
         Canvas { context, bounds in
-            let frame = AVMakeRect(aspectRatio: size, insideRect: CGRect(origin: .zero, size: bounds))
-            let scale = frame.width / size.width
-            let transform = CGAffineTransform(a: scale, b: 0, c: 0, d: scale, tx: frame.minX, ty: frame.minY)
-            context.clip(to: Path(frame))
+            let transform = transform(in: bounds)
+            context.clip(to: Path(CGRect(origin: .zero, size: size).applying(transform)))
             for i in lines.indices where boxes || i == selection {
                 let rect = lines[i].box.applying(transform).insetBy(dx: -1, dy: -1)
                 context.fill(Path(rect), with: .color(Color.prune.opacity(i == selection ? 0.36 : 0.13)))
@@ -239,9 +243,11 @@ private struct Proof: View {
             .overlay {
                 GeometryReader { geo in
                     let size = geo.size
-                    let s = size.width / CGFloat(image.width)
-                    let transform = CGAffineTransform(scaleX: s, y: s)
-                    Highlights(lines: lines, size: CGSize(width: image.width, height: image.height), selection: selection, boxes: boxes)
+                    let highlights = Highlights(lines: lines, size: CGSize(width: image.width, height: image.height),
+                                                selection: selection, boxes: boxes)
+                    let transform = highlights.transform(in: size)
+                    let s = transform.a
+                    highlights
                         .contentShape(Rectangle())
                         .gesture(DragGesture(minimumDistance: 0).onChanged { value in
                             let p = value.location.applying(transform.inverted())
@@ -258,7 +264,7 @@ private struct Proof: View {
                             .background(Color(white: 0.1), in: RoundedRectangle(cornerRadius: 8))
                             .padding(10).frame(
                                 maxHeight: .infinity,
-                                alignment: line.box.midY * s < size.height / 2 ? .bottom : .top
+                                alignment: line.box.applying(transform).midY < size.height / 2 ? .bottom : .top
                             )
                             .allowsHitTesting(false)
                     }
