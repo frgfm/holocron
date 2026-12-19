@@ -13,6 +13,7 @@ This project is meant for:
 
 * :zap: **speed**: architectures in this repo are picked for both pure performances and minimal latency
 * :woman_scientist: **research**: train your models easily to SOTA standards
+* :mobile_phone: **on-device inference** — [train a specialized OCR model](reference/models/recognition.md#document-recognition) in PyTorch and optimize it for offline use on your iPhone
 
 ## Installation
 
@@ -84,8 +85,8 @@ variants also provide ImageNet-1K weights (1,000 classes).
 * YOLOv2 from ["YOLO9000: Better, Faster, Stronger"](https://pjreddie.com/media/files/papers/YOLO9000.pdf)
 * YOLOv4 from ["YOLOv4: Optimal Speed and Accuracy of Object Detection"](https://arxiv.org/pdf/2004.10934.pdf)
 
-### Document OCR
+### Train an OCR model for iPhone
 
-[HolOCRon](reference/models/recognition.md#document-recognition) reads printed
-English and French offline on iPhone or CPU. It detects lines, recognizes text
-and recovers reading order across columns.
+[Train a compact reader](reference/models/recognition.md#document-recognition)
+on synthetic examples of the documents you scan, from invoices to contracts.
+Export the model to Core ML and run it offline on your iPhone.

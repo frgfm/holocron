@@ -1,6 +1,9 @@
 # Compact printed OCR
 
-Train a page reader for English and French from random weights. It learns from Rust-rendered text, local synthetic pages and an optional slice of [SYNTH-OCR](https://huggingface.co/datasets/PleIAs/SYNTH-OCR). Every training label comes from a generator. Training needs no teacher, language model, browser or real scans.
+Train a reader for the documents you scan and run it offline on your iPhone. The
+[invoice example](#train-an-invoice-reader-for-iphone) uses only locally generated pages and text strips.
+The [published model](https://huggingface.co/frgfm/holocron-ocr) also learned from a slice of [SYNTH-OCR](https://huggingface.co/datasets/PleIAs/SYNTH-OCR).
+Both recipes start from random weights and use synthetic labels throughout.
 
 ## Read a page
 
@@ -19,6 +22,37 @@ uv run --no-sync python -m references.recognition.runtime "$sample" "$sample/pag
 The command prints Markdown and saves ordered text, boxes, roles and table coordinates. Use `--body-only` to omit running headers and footers in Markdown. The JSON `text` and `lines` always retain the complete transcript. Omit `--scan` on upright digital images.
 
 In Python, call `CompactOCR(directory, scan=True)` from `references.recognition.runtime` on a Pillow image. To use a PyTorch checkpoint, pass `ocr.pth` to the same command or load `DocumentOCR` from `references.recognition.ocr`. The current reader loads format 2 checkpoints. For the original format 1 experiments, use the [archived training and inference instructions](https://github.com/frgfm/Holocron/blob/915b003332c382a05b67497c9c6838a96e9ca547/references/recognition/DOCUMENTS.md) with that revision.
+
+## Train an invoice reader for iPhone
+
+Suppose you photograph French invoices. Generate each training invoice twice, once clean and once with simulated camera tilt, uneven lighting and blur. Reserve different invoices and font families for evaluation. To specialize for another task, change the [layout, language and capture options](../../synthetic/README.md#control-the-data-distribution).
+
+Run from the repository root on an Apple Silicon Mac with uv and stable Rust. Use a fresh output directory for each experiment. For a quick check of the export workflow, add `--detector-steps 3 --layout-steps 12 --reader-steps 8 --device cpu` to the training command. Use the full training schedule before judging accuracy.
+
+```sh
+uv sync --locked --python 3.11 --group ocr --extra coreml
+source .venv/bin/activate
+fonts=checkpoints/ocr/engine/fonts
+run=checkpoints/ocr/invoices
+python scripts/prepare_fonts.py --manifest synthetic/fonts/ocr-print.json --output "$fonts" --quiet
+
+python -m synthetic.documents --font-dir "$fonts" --manifest synthetic/fonts/ocr-print.json \
+  --renderers rust --detail line --layouts invoice --languages fr --captures clean photo \
+  --pages 64 --seed 1000 --output "$run/train"
+python -m synthetic.documents --font-dir "$fonts" --manifest synthetic/fonts/ocr-print.json \
+  --renderers rust --detail line --layouts invoice --languages fr --captures photo \
+  --split held --pages 12 --seed 2000 --output "$run/held"
+
+python -m references.recognition.train_document --font-dir "$fonts" \
+  --corpus "$run/train/pages.jsonl" --output-dir "$run/model"
+python -m references.recognition.evaluate_document "$run/model/ocr.pth" --scan \
+  --jsonl "$run/held/pages.jsonl" --output "$run/held.json"
+python -m references.recognition.export_coreml "$run/model/ocr.pth" "$run/coreml"
+```
+
+The exporter compresses eligible detector and reader weights to 8 bits and checks the saved models against PyTorch. Replace the contents of [`apps/shared/Models`](../../apps/shared/Models/) with all three `.mlpackage` directories and `ocr.json` from `$run/coreml`. Then [build the iPhone app](../../apps/ios/README.md#run-the-app) with Xcode.
+
+Compare the bundled reader and your export on the same real photos. Check invoice numbers, totals and reading order alongside the app's elapsed time. The [published results](#accuracy) cover the original model.
 
 ## Next steps
 

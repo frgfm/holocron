@@ -50,9 +50,10 @@ Implementations of recent Deep Learning tricks in Computer Vision, easily paired
 ## Quick Tour
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/frgfm/notebooks/blob/main/holocron/quicktour.ipynb)
 
-Holocron provides research implementations with PyTorch interfaces.
-Implementations and training recipes may differ from a paper author's code.
-This example uses an explicit checkpoint and its preprocessing and labels:
+With Holocron and PyTorch, you can [train an OCR model for your iPhone](#train-a-specialized-ocr-model-for-your-iphone)
+or start with the pretrained image classifier below. Implementations and training recipes may differ from a paper author's code.
+
+The classification example uses the checkpoint's preprocessing and labels.
 
 <!-- quickstart-example-start -->
 ```python
@@ -97,14 +98,16 @@ parameters when no weights are available. YOLO26 builders instead raise
 classification backbone is not a pretrained detector. Train models without
 weights with the [reference scripts](references/).
 
-### Document OCR
+### Train a specialized OCR model for your iPhone
 
-[HolOCRon](https://huggingface.co/frgfm/holocron-ocr) is a 292,083-parameter model for printed English and French.
-Use the [iPhone app](apps/ios/) to scan and copy text offline, or [run the CPU example](references/recognition/COMPACT.md#read-a-page)
+Choose the documents you scan, from invoices to contracts, and [generate labeled examples](synthetic/)
+with varied fonts, shadows and camera angles. [Train a compact reader in PyTorch](references/recognition/COMPACT.md#train-an-invoice-reader-for-iphone)
+using only synthetic data. The Core ML exporter compresses eligible weights to 8 bits so you can bundle
+the optimized model with the [iPhone app](apps/ios/) and scan offline.
+
+The [HolOCRon](https://huggingface.co/frgfm/holocron-ocr) reader included in the app recognizes printed English
+and French. Its 292,083 parameters fit in a 419 KB Core ML bundle. You can also [run it on CPU](references/recognition/COMPACT.md#read-a-page)
 to get Markdown and JSON with line positions.
-
-We trained HolOCRon entirely on synthetic data. You can [generate annotated pages](synthetic/)
-and [train and export your own reader](references/recognition/COMPACT.md#train-export-and-evaluate).
 
 ## Loss functions
 

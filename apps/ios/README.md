@@ -1,6 +1,8 @@
 # Holocron for iPhone
 
-This small SwiftUI app runs the [compact printed OCR model](../../references/recognition/COMPACT.md) on iOS 17 or newer. It reads English and French print locally. The app has no server, API key, Python runtime or third-party Swift dependencies.
+Scan printed English and French offline on iOS 17 or newer. Use the bundled model or
+[train a reader for your own documents](../../references/recognition/COMPACT.md#train-an-invoice-reader-for-iphone)
+and bundle it with the same SwiftUI app. The app has no server, API key, Python runtime or third-party Swift dependencies.
 
 ## Run the app
 
