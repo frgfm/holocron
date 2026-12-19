@@ -73,6 +73,17 @@ uv run --no-sync prek install
 
 ### Developing your feature
 
+#### Disk space
+
+Run `python3 scripts/cleanup.py` to preview ignored test, lint, documentation and Rust build caches
+untouched for 24 hours. Use `--apply` to remove eligible caches. This requires Git and `lsof` on macOS or Linux.
+The script skips tracked files, open caches and directories marked with `.keep`. It leaves the checkout's
+`.venv`, checkpoints and bundled models alone.
+
+Use `--scratch PATH` once per external temporary uv environment, Rust `target` or Xcode DerivedData
+directory to include it in the scan. Before a large run, `python3 scripts/cleanup.py --check --reserve-gib 25`
+exits with status 1 if the checkout has less than 25 GiB free. This check never removes files.
+
 #### Commits
 
 - **Code**: ensure to provide docstrings to your Python code. In doing so, please follow [Google-style](https://sphinxcontrib-napoleon.readthedocs.io/en/latest/example_google.html) so it can ease the process of documentation later.
