@@ -41,7 +41,8 @@ footer{border-top:1px solid #d5dfdd;padding-block:10px}
 <label>Capture<select id="capture"></select></label>
 <label>Annotations<select id="layer">
 <option value="line">Lines</option><option value="words">Words</option>
-<option value="char_edges">Characters</option><option value="cell_quad">Table cells</option><option value="none">Image only</option>
+<option value="char_edges">Characters</option><option value="cell_quad">Table cells</option>
+<option value="regions">Graphics and codes</option><option value="none">Image only</option>
 </select></label>
 <button id="zoom" aria-pressed="false">Actual size</button>
 </nav>
@@ -54,7 +55,7 @@ footer{border-top:1px solid #d5dfdd;padding-block:10px}
 <script>
 const rows = JSON.parse(document.getElementById("data").textContent)
 const el = id => document.getElementById(id)
-const labels = {pillow:"Pillow",chromium:"Chromium",pdf:"PDF",clean:"Clean",copy:"Photocopy",scan:"Scan",photo:"Photo"}
+const labels = {pillow:"Pillow",chromium:"Chromium",pdf:"PDF",clean:"Clean",copy:"Photocopy",scan:"Scan",photo:"Photo",qr:"QR code"}
 const pretty = s => labels[s] || s[0].toUpperCase()+s.slice(1)
 let row, active=0, selectedShapes=[]
 function options(id,values,format) {
@@ -76,6 +77,8 @@ function selectLine(index,fromPage) {
   selectedShapes=el("overlay").querySelectorAll('[data-index="'+index+'"]')
   for(const node of selectedShapes) node.classList.add("marked")
   const details=["Line "+(index+1),pretty(line.kind.replaceAll("_"," ")),line.font,line.size+" px"]
+  if(line.angle) details.push(line.angle+"°")
+  if(line.mirrored) details.push("Mirrored")
   if(line.cell_quad) details.push("Row "+(line.row+1)+" / Col "+(line.column+1),"Span "+line.colspan)
   el("info").textContent=details.join(" · ")
   el("selected").textContent=line.text
@@ -97,6 +100,7 @@ function overlay(){
     svg.append(p)
   }
   const layer=el("layer").value
+  if(layer==="regions") row.regions.forEach((g,i)=>draw(g.quad,i))
   row.lines.forEach((line,i)=>{
     if(layer==="line") draw(line.quad,i)
     if(layer==="cell_quad" && line.cell_quad) draw(line.cell_quad,i)
@@ -106,7 +110,15 @@ function overlay(){
       for(let j=1;j<edges.length;j++) draw([edges[j-1][0],edges[j][0],edges[j][1],edges[j-1][1]],i)
     }
   })
-  selectLine(active,false)
+  if(layer==="regions") selectGraphic(0)
+  else selectLine(active,false)
+}
+function selectGraphic(index){
+  const region=row.regions[index]
+  el("items").children[active]?.classList.remove("active")
+  for(const node of el("overlay").children) node.classList.toggle("marked",Number(node.dataset.index)===index)
+  el("info").textContent=[pretty(region.kind),region.symbology,region.style,region.symbol].filter(Boolean).join(" · ")
+  el("selected").textContent=region.payload||row.lines.filter(l=>l.region===index).map(l=>l.text).join(" ")||""
 }
 function resize(){
   const fit=el("zoom").getAttribute("aria-pressed")==="false"
@@ -128,19 +140,25 @@ function refresh(){
     const b=document.createElement("button"),n=document.createElement("small")
     n.textContent=String(i+1).padStart(3,"0")
     b.append(n,l.text)
-    b.onclick=()=>selectLine(i,false)
+    b.onclick=()=>{
+      if(el("layer").value==="regions"){el("layer").value="line";overlay()}
+      selectLine(i,false)
+    }
     return b
   }))
   for(const option of el("layer").options){
-    option.disabled=!["none","line"].includes(option.value)&&!row.lines.some(l=>l[option.value])
+    option.disabled=option.value==="regions"?!row.regions?.length:!["none","line"].includes(option.value)&&!row.lines.some(l=>l[option.value])
     if(option.disabled && option.selected) el("layer").value="line"
   }
   resize()
   overlay()
-  selectLine(active,true)
+  if(el("layer").value!=="regions") selectLine(active,true)
 }
 el("overlay").onclick=event=>{
-  if(event.target.dataset.index!==undefined) selectLine(Number(event.target.dataset.index),true)
+  if(event.target.dataset.index===undefined) return
+  const i=Number(event.target.dataset.index)
+  if(el("layer").value==="regions") selectGraphic(i)
+  else selectLine(i,true)
 }
 for(const id of ["source","renderer","capture"]) el(id).onchange=refresh
 el("layer").onchange=overlay
@@ -148,7 +166,7 @@ el("zoom").onclick=()=>{
   const btn=el("zoom")
   btn.setAttribute("aria-pressed",btn.getAttribute("aria-pressed")==="false")
   resize()
-  selectLine(active,false)
+  if(el("layer").value!=="regions") selectLine(active,false)
 }
 new ResizeObserver(resize).observe(el("stage"))
 refresh()

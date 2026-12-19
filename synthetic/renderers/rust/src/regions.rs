@@ -37,6 +37,44 @@ pub fn flood(
     }
 }
 
+fn mask(py: Python<'_>, indices: PyBuffer<i32>, (w, h): Size) -> PyResult<(Vec<i32>, Vec<u32>)> {
+    check((w, h), w.saturating_mul(h))?;
+    if w * h > 1 << 24 || indices.item_count() > w * h {
+        return Err(PyValueError::new_err("invalid detector planes"));
+    }
+    let indices = indices.to_vec(py)?;
+    let mut mask = vec![0u32; w * h];
+    for (j, &i) in indices.iter().enumerate() {
+        let p = mask
+            .get_mut(i as usize)
+            .ok_or_else(|| PyValueError::new_err("invalid pixel index"))?;
+        *p = j as u32 + 1;
+    }
+    Ok((indices, mask))
+}
+
+// Keep the full set of center pixels for fitting rotated lines.
+#[pyfunction]
+pub fn components(py: Python<'_>, indices: PyBuffer<i32>, size: Size) -> PyResult<Vec<Vec<usize>>> {
+    let (indices, mut mask) = mask(py, indices, size)?;
+    let (mut stack, mut groups) = (Vec::new(), Vec::new());
+    for i in indices {
+        let start = i as usize;
+        if mask[start] != 0 {
+            let mut group = Vec::new();
+            flood(size, start, &mut stack, |p| {
+                if std::mem::take(&mut mask[p]) == 0 {
+                    return false;
+                }
+                group.push(p);
+                true
+            });
+            groups.push(group);
+        }
+    }
+    Ok(groups)
+}
+
 #[pyfunction]
 pub fn regions(
     py: Python<'_>,
@@ -45,22 +83,14 @@ pub fn regions(
     offsets: PyBuffer<f32>,
     size: Size,
 ) -> PyResult<Vec<Region>> {
-    let (w, h) = size;
+    let (w, _) = size;
     let n = indices.item_count();
-    check((w, h), w.saturating_mul(h))?;
-    if w * h > 1 << 24 || n > w * h || scores.item_count() != n || offsets.item_count() != 2 * n {
+    if scores.item_count() != n || offsets.item_count() != 2 * n {
         return Err(PyValueError::new_err("invalid detector planes"));
     }
+    let (indices, mut mask) = mask(py, indices, size)?;
     let scores = scores.to_vec(py)?;
     let offsets = offsets.to_vec(py)?;
-    let mut mask = vec![0u32; w * h];
-    let indices = indices.to_vec(py)?;
-    for (j, &i) in indices.iter().enumerate() {
-        let p = mask
-            .get_mut(i as usize)
-            .ok_or_else(|| PyValueError::new_err("invalid pixel index"))?;
-        *p = j as u32 + 1;
-    }
     let vote = |i: usize| {
         let x = offsets[i];
         8. * (x.max(0.) + (-x.abs()).exp().ln_1p()) as f64

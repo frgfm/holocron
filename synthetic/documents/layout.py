@@ -11,11 +11,12 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 from itertools import accumulate
 
-from PIL import ImageFont
+from PIL import Image, ImageFont
 
 from references.classification._fonts import FontRecord
 
 LAYOUTS = ("invoice", "statement", "catalog", "directory", "newspaper", "paper", "contract")
+SCENES = ("labels", "dispatch", "margin", "plates")
 
 
 @dataclass(frozen=True)
@@ -55,6 +56,9 @@ class Slot:
     column: int = -1
     colspan: int = 1
     cell_box: tuple[int, int, int, int] | None = None
+    angle: float = 0
+    mirrored: bool = False
+    region: int | None = None
 
 
 @dataclass
@@ -66,6 +70,7 @@ class Plan:
     slots: list[Slot] = field(default_factory=list)
     # Filled rectangles (left, top, right, bottom, grayscale) behind the text.
     marks: list[tuple[int, int, int, int, int]] = field(default_factory=list)
+    graphics: list[tuple[Image.Image, dict]] = field(default_factory=list)
 
 
 def _token(rng, length):

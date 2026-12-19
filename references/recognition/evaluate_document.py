@@ -20,19 +20,51 @@ from torchvision.ops import box_iou
 from references.classification._fonts import _sha256
 from references.recognition.documents import Document, Line
 from references.recognition.ocr import DocumentOCR
-from references.recognition.runtime import CompactOCR, markdown
+from references.recognition.runtime import CompactOCR, corners, markdown
 from references.recognition.synth_ocr import read_page, source_group
 from synthetic.documents.corpus import document
 
 
-def match_lines(reference, predicted):
+def quad_iou(a, b):
+    # Clip against the four edges of the second polygon. Its center is
+    # inside every edge even if a reflection reversed the winding.
+    def area(p):
+        return abs(sum(x * b - y * a for (x, y), (a, b) in zip(p, p[1:] + p[:1], strict=True))) / 2
+
+    p, q = a.tolist(), b.tolist()
+    total = area(p) + area(q)
+    cx, cy = b.mean(0)
+    for (x, y), (r, d) in zip(q, q[1:] + q[:1], strict=True):
+        dx, dy = r - x, d - y
+        sign = 1 if dx * (cy - y) > dy * (cx - x) else -1
+        distance = [sign * (dx * (v - y) - dy * (u - x)) for u, v in p]
+        result = []
+        for i, point in enumerate(p):
+            if (distance[i] >= 0) != (distance[i - 1] >= 0):
+                t = distance[i - 1] / (distance[i - 1] - distance[i])
+                result.append([u + t * (v - u) for u, v in zip(p[i - 1], point, strict=True)])
+            if distance[i] >= 0:
+                result.append(point)
+        p = result
+    overlap = area(p)
+    return overlap / max(1e-8, total - overlap)
+
+
+def match_lines(reference, predicted, quads=None):
     if not reference or not predicted:
         return []
     iou = box_iou(torch.tensor([line.box for line in reference]), torch.tensor([line.box for line in predicted]))
-    candidates = [(float(iou[i, j]), i, j) for i, j in (iou >= 0.5).nonzero().tolist()]
+    if quads is None:
+        candidates = [(float(iou[i, j]), i, j) for i, j in (iou >= 0.5).nonzero().tolist()]
+    else:
+        candidates = [
+            (quad_iou(np.asarray(quads[i]), corners(predicted[j])), i, j) for i, j in (iou > 0).nonzero().tolist()
+        ]
     matches = []
     used_ref, used_pred = set(), set()
-    for _, i, j in sorted(candidates, reverse=True):
+    for overlap, i, j in sorted(candidates, reverse=True):
+        if overlap < 0.5:
+            break
         if i not in used_ref and j not in used_pred:
             matches.append((i, j))
             used_ref.add(i)
@@ -40,18 +72,28 @@ def match_lines(reference, predicted):
     return sorted(matches)
 
 
-def measure(page, predicted, oracle_texts):
+def _region_text(lines, q):
+    edges = np.roll(q, -1, axis=0) - q
+    centers = np.array([corners(line).mean(0) for line in lines]).reshape(-1, 1, 2)
+    dx, dy = np.moveaxis(centers - q, 2, 0)
+    cross = edges[:, 0] * dy - edges[:, 1] * dx
+    inside = (cross >= 0).all(1) | (cross <= 0).all(1)
+    return [line.text for line, keep in zip(lines, inside, strict=True) if keep]
+
+
+def measure(page, predicted, oracle_texts, groups=None):
     refs = page.lines
-    matches = match_lines(refs, predicted)
+    matches = match_lines(refs, predicted, page.quads if page.kinds else None)
     text = "\n".join(line.text for line in refs)
     pred = "\n".join(line.text for line in predicted)
     pairs = [(refs[i], predicted[j]) for i, j in matches]
     labelled = [(a, b) for a, b in pairs if a.role]
-    return Counter({
+    counts = Counter({
         "pages": 1,
         "lines": len(refs),
         "predictions": len(predicted),
         "matches": len(matches),
+        "exact_lines": sum(a.text == b.text for a, b in pairs),
         "characters": len(text),
         "errors": Levenshtein.distance(text, pred),
         "oracle_characters": sum(len(line.text) for line in refs),
@@ -66,16 +108,55 @@ def measure(page, predicted, oracle_texts):
         "ordered": sum(i < j for (_, i), (_, j) in combinations(matches, 2)),
         "pairs": len(matches) * (len(matches) - 1) // 2,
     })
+    if groups is not None and page.kinds:
+        lookup = dict(matches)
+        for i, (kind, quad) in enumerate(zip(page.kinds, page.quads, strict=True)):
+            u, v = np.asarray(quad)[[1, 3]] - quad[0]
+            angle = np.degrees(np.arctan2(u[1], u[0]))
+            reflected = np.linalg.det([u, v]) < 0
+            sector = round((angle - 180 * reflected) / 90)
+            name = str(sector % 4 * 90) if abs(angle - 180 * reflected - sector * 90) <= 7 else "oblique"
+            found = i in lookup
+            exact = correct = False
+            if found:
+                line = predicted[lookup[i]]
+                p = corners(line)
+                a, b = p[[1, 3]] - p[0]
+                same_side = (np.linalg.det([a, b]) < 0) == reflected
+                correct = same_side and a @ u > np.cos(np.pi / 12) * np.linalg.norm(a) * np.linalg.norm(u)
+                exact = line.text == refs[i].text
+            for key in ("kind/" + kind, "direction/" + ("mirror-" if reflected else "") + name):
+                groups[key].update(lines=1, matches=int(found), exact_lines=int(exact), aligned=int(correct))
+            counts["aligned"] += int(correct)
+        counts["direction_matches"] = len(matches)
+        for region in page.regions or ():
+            # Captions and axes have their own annotations. Here we score
+            # stray text inside the graphic itself, including on tilted pages.
+            q = np.asarray(region["quad"])
+            correct = _region_text(predicted, q) == _region_text(refs, q)
+            groups["region/" + region["kind"]].update(regions=1, correct_regions=int(correct))
+    return counts
 
 
 def summary(counts):
     def ratio(value, total):
         return value / total if total else None
 
-    return {
+    if "regions" in counts:
+        return {"counts": dict(counts), "exact_region_rate": ratio(counts["correct_regions"], counts["regions"])}
+    line_scores = {
         "counts": dict(counts),
-        "precision": ratio(counts["matches"], counts["predictions"]),
         "recall": ratio(counts["matches"], counts["lines"]),
+        "exact_line_recall": ratio(counts["exact_lines"], counts["lines"]),
+        "direction_accuracy": ratio(counts["aligned"], counts.get("direction_matches", counts["matches"]))
+        if "aligned" in counts
+        else None,
+    }
+    if "predictions" not in counts:
+        return line_scores
+    return {
+        **line_scores,
+        "precision": ratio(counts["matches"], counts["predictions"]),
         "f1": ratio(2 * counts["matches"], counts["lines"] + counts["predictions"]),
         "page_cer": ratio(counts["errors"], counts["characters"]),
         "oracle_cer": ratio(counts["oracle_errors"], counts["oracle_characters"]),
@@ -111,7 +192,7 @@ def evaluate(engine, pages, examples=None):
     for name, page, condition in pages:
         predicted = engine(page.image)
         oracle = engine.recognize(page.image, [line.box for line in page.lines])
-        counts = measure(page, predicted, oracle)
+        counts = measure(page, predicted, oracle, groups)
         keys = ["all", condition, "layout/" + page.layout, "language/" + page.language]
         if page.quads:
             straight = engine.recognize(page.image, [line.box for line in page.lines], quads=page.quads)

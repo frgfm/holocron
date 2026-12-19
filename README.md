@@ -105,9 +105,10 @@ with varied fonts, shadows and camera angles. [Train a compact reader in PyTorch
 using only synthetic data. The Core ML exporter compresses eligible weights to 8 bits so you can bundle
 the optimized model with the [iPhone app](apps/ios/) and scan offline.
 
-The [HolOCRon](https://huggingface.co/frgfm/holocron-ocr) reader included in the app recognizes printed English
-and French. Its 292,083 parameters fit in a 419 KB Core ML bundle. You can also [run it on CPU](references/recognition/COMPACT.md#read-a-page)
-to get Markdown and JSON with line positions.
+The app includes an experimental [mixed-direction reader](references/recognition/COMPACT.md#mixed-directions).
+It recognizes rotated and mirrored English and French print alongside upright text.
+Its 319,981 parameters fit in a 487 KB Core ML bundle. The [published HolOCRon model](https://huggingface.co/frgfm/holocron-ocr)
+reads upright print. [Run it on CPU](references/recognition/COMPACT.md#read-a-page) to get Markdown and JSON with line positions.
 
 ## Loss functions
 

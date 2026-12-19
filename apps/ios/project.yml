@@ -8,17 +8,23 @@ targets:
     platform: iOS
     sources:
       - ../shared/OCR.swift
+      - ../shared/Orientation.swift
+      - ../shared/Highlights.swift
       - ../shared/Reader.swift
       - Scanner.swift
       - Capture.swift
       - Assets.xcassets
       - path: ../shared/Models/detector.mlpackage
         buildPhase: sources
+      - path: ../shared/Models/direction.mlpackage
+        optional: true
+        buildPhase: sources
       - path: ../shared/Models/reader.mlpackage
         buildPhase: sources
       - path: ../shared/Models/layout.mlpackage
         buildPhase: sources
       - ../shared/Models/ocr.json
+      - ../shared/Sample.png
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.frgfm.holocron.ocr
@@ -34,4 +40,4 @@ targets:
         COREML_CODEGEN_LANGUAGE: None
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         MARKETING_VERSION: "0.1.0"
-        CURRENT_PROJECT_VERSION: "3"
+        CURRENT_PROJECT_VERSION: "4"
