@@ -7,17 +7,18 @@ targets:
     type: application
     platform: iOS
     sources:
-      - OCR.swift
+      - ../shared/OCR.swift
+      - ../shared/Reader.swift
       - Scanner.swift
       - Capture.swift
       - Assets.xcassets
-      - path: Models/detector.mlpackage
+      - path: ../shared/Models/detector.mlpackage
         buildPhase: sources
-      - path: Models/reader.mlpackage
+      - path: ../shared/Models/reader.mlpackage
         buildPhase: sources
-      - path: Models/layout.mlpackage
+      - path: ../shared/Models/layout.mlpackage
         buildPhase: sources
-      - Models/ocr.json
+      - ../shared/Models/ocr.json
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.frgfm.holocron.ocr

@@ -14,7 +14,8 @@ Whatever the way you wish to contribute to the project, please respect the [code
 - [`./scripts`](scripts) - Example and utilities scripts
 - [`./references`](references) - Reference training scripts
 - [`./synthetic`](synthetic) - Synthetic documents, annotations, font manifest and Rust renderer
-- [`./apps/ios`](apps/ios) - The SwiftUI OCR app and its bundled Core ML models
+- [`./apps/shared`](apps/shared) - Swift OCR inference, image processing and Core ML models
+- [`./apps/ios`](apps/ios) - The iPhone camera and SwiftUI interface
 - [`./api`](api) - A minimal FastAPI backend to run Holocron models
 - [`./demo`](demo) - A minimal Gradio demo
 

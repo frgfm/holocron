@@ -4,7 +4,7 @@ This small SwiftUI app runs the [compact printed OCR model](../../references/rec
 
 ## Run the app
 
-The [Models](Models) directory includes the detector, line reader, layout model and alphabet. The three Core ML packages come from the 292,083-parameter checkpoint trained on synthetic English and French print. The [model metadata](Models/ocr.json) records its SHA-256. No download or training is needed.
+Keep `apps/ios` and [`apps/shared`](../shared/) together. XcodeGen includes the shared Swift reader and [Core ML models](../shared/Models/) in the app. The detector, line reader and layout model come from the 292,083-parameter checkpoint trained on synthetic English and French print. The [model metadata](../shared/Models/ocr.json) records its SHA-256 and alphabet. No download or training is needed.
 
 On a Mac with Xcode and XcodeGen, run these commands from the repository root.
 
@@ -37,7 +37,7 @@ In the iOS simulator, **Photos** loads a picture into the viewfinder. **Photo** 
 
 ## Export another checkpoint
 
-On Apple Silicon, start at the repository root with a [compact PyTorch checkpoint](../../references/recognition/COMPACT.md), stable Rust, uv and Python 3.11. The exporter needs a new output directory. It verifies the saved models with the local Core ML runtime. To try them in the app, replace the contents of `Models` with the exported files and rebuild.
+On Apple Silicon, start at the repository root with a [compact PyTorch checkpoint](../../references/recognition/COMPACT.md), stable Rust, uv and Python 3.11. The exporter needs a new output directory. It verifies the saved models with the local Core ML runtime. To try them in the app, replace the contents of `apps/shared/Models` with the exported files and rebuild.
 
 ```sh
 uv sync --locked --group ocr --extra coreml --inexact
