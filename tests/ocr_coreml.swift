@@ -1,18 +1,31 @@
 // SPDX-License-Identifier: Apache-2.0
+import CoreImage
 import Foundation
-import ImageIO
 
 // Exercise the Swift decoder and the four packages shipped with the iPhone app.
 @main
 struct MixedPageTest {
     static func main() async throws {
-        let models = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
-        let engine = try await OCR(directory: models)
-        let url = URL(fileURLWithPath: "apps/shared/Sample.png")
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
-              let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else { throw OCR.Failure.image }
+        let reader = Reader()
+        func sample(_ name: String) async throws -> ResultPage {
+            let url = URL(fileURLWithPath: "apps/shared/\(name).png")
+            return try await reader.run(Data(contentsOf: url))
+        }
 
-        let lines = try await engine.recognize(engine.straighten(image))
+        let sheet = try await sample("Codes")
+        let codes = sheet.codes
+        precondition(codes.map(\.type) == ["QR code", "EAN-13"])
+        precondition(codes.map(\.value) == ["LOT-FG8VCVG4X", "9359076466588"])
+        precondition(codes[0].path.contains(CGPoint(x: 1005, y: 280)))
+        precondition(codes[1].contains(CGPoint(x: 275, y: 470), padding: 18))
+        precondition(sheet.lines.contains { $0.text == codes[1].value })
+        precondition(!sheet.lines.contains { $0.text == codes[0].value })
+        let live = try await reader.live(CIImage(cgImage: sheet.image))
+        precondition(live.codes.map(\.value) == codes.map(\.value))
+
+        let page = try await sample("Sample")
+        precondition(page.codes.isEmpty)
+        let lines = page.lines
         let expected = ["Bureau 421", "Caisse centrale", "Freight office", "Région Sud", "Sortie Nord"]
         precondition(lines.map(\.text) == expected, "Unexpected transcript: \(lines.map(\.text))")
         precondition(lines.map(\.mirrored) == [false, false, true, false, false])

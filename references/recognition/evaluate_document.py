@@ -20,7 +20,7 @@ from torchvision.ops import box_iou
 from references.classification._fonts import _sha256
 from references.recognition.documents import Document, Line
 from references.recognition.ocr import DocumentOCR
-from references.recognition.runtime import CompactOCR, corners, markdown
+from references.recognition.runtime import CompactOCR, centers_in_quad, corners, markdown
 from references.recognition.synth_ocr import read_page, source_group
 from synthetic.documents.corpus import document
 
@@ -73,12 +73,7 @@ def match_lines(reference, predicted, quads=None):
 
 
 def _region_text(lines, q):
-    edges = np.roll(q, -1, axis=0) - q
-    centers = np.array([corners(line).mean(0) for line in lines]).reshape(-1, 1, 2)
-    dx, dy = np.moveaxis(centers - q, 2, 0)
-    cross = edges[:, 0] * dy - edges[:, 1] * dx
-    inside = (cross >= 0).all(1) | (cross <= 0).all(1)
-    return [line.text for line, keep in zip(lines, inside, strict=True) if keep]
+    return [line.text for line, keep in zip(lines, centers_in_quad(lines, q), strict=True) if keep]
 
 
 def measure(page, predicted, oracle_texts, groups=None):

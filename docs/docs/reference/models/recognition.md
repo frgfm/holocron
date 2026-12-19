@@ -61,6 +61,8 @@ to run inference offline on your iPhone.
 The [iPhone app](https://github.com/frgfm/holocron/tree/main/apps/ios) includes the experimental
 [mixed-direction model](https://github.com/frgfm/holocron/blob/main/references/recognition/COMPACT.md#mixed-directions).
 It finds rotated and mirrored lines on the same page as upright print.
+The app also reads [barcodes and QR codes](https://github.com/frgfm/holocron/blob/main/references/recognition/COMPACT.md#read-barcodes-and-qr-codes)
+offline. The CPU runner includes their values and positions in JSON with `--codes`.
 The [CPU example](https://github.com/frgfm/holocron/blob/main/references/recognition/COMPACT.md#read-a-page)
 uses [HolOCRon v0.1.0](https://huggingface.co/frgfm/holocron-ocr) and ONNX Runtime
 to produce Markdown and JSON with text, line boxes and table coordinates.

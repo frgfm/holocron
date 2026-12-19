@@ -7,6 +7,7 @@
 
 import argparse
 import json
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, replace
 from functools import cache
 from itertools import combinations, groupby
@@ -15,7 +16,7 @@ from statistics import median
 
 import holocron_print as native
 import numpy as np
-from PIL import Image, ImageOps
+from PIL import Image, ImageChops, ImageOps
 
 from references.recognition.documents import ROLES, Line, OrientedLine
 from references.recognition.orientation import order_features, rectified_strip, select
@@ -151,6 +152,20 @@ def corners(line):
         return np.asarray(line.quad)
     x, y, r, b = line.box
     return np.array([[x, y], [r, y], [r, b], [x, b]], np.float32)
+
+
+def centers_in_quad(lines, quad):
+    """Test line centers against a convex quadrilateral of either winding.
+
+    Returns:
+        One boolean per line, in input order.
+    """
+    q = np.asarray(quad)
+    edges = np.roll(q, -1, axis=0) - q
+    centers = np.array([corners(line).mean(0) for line in lines]).reshape(-1, 1, 2)
+    dx, dy = np.moveaxis(centers - q, 2, 0)
+    cross = edges[:, 0] * dy - edges[:, 1] * dx
+    return (cross >= 0).all(1) | (cross <= 0).all(1)
 
 
 def original_box(box, inverse, size):
@@ -401,6 +416,32 @@ class CompactOCR:
             scores[i::groups, i::groups] /= groups - 1
         return roles / (groups - 1), scores
 
+    def read_with_codes(self, image):
+        """Read text and codes concurrently on the same page.
+
+        Returns:
+            Ordered OCR lines outside decoded symbols and a separate list of codes.
+        """
+        if image.mode != "L":
+            image = image.convert("L")
+        image.load()  # Finish lazy decoding before the two readers share the pixels.
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pending = pool.submit(read_codes, image)
+            lines = self(image)
+            codes = pending.result()
+        for code in codes:
+            quad = np.asarray(code["quad"])
+            inside = centers_in_quad(lines, quad)
+            # Guard bars beyond the rectangle can read as dashes. Never
+            # expand the exclusion zone for alphanumeric captions.
+            near = centers_in_quad(lines, quad + 0.25 * (quad - quad.mean(0)))
+            lines = [
+                line
+                for line, skip, edge in zip(lines, inside, near, strict=True)
+                if not skip and (not edge or any(c.isalnum() for c in line.text))
+            ]
+        return lines, codes
+
     def __call__(self, image):
         if image.mode != "L":
             image = image.convert("L")
@@ -469,12 +510,53 @@ class CompactOCR:
         return mapped
 
 
+def read_codes(image):
+    """Decode barcodes and QR codes without loading an OCR model.
+
+    Returns:
+        Decoded text, symbology, corners and box in the input image's pixel coordinates.
+
+    Raises:
+        ImportError: if the optional code reader is missing.
+    """
+    try:
+        import zxingcpp as zx  # noqa: PLC0415
+    except ImportError as e:
+        raise ImportError("code reading requires uv sync --group ocr-symbols --inexact") from e
+
+    gray = image if image.mode == "L" else image.convert("L")
+    linear = (zx.Code128, zx.Code39, zx.Code93, zx.EAN8, zx.EAN13, zx.UPCE, zx.ITF)
+    # Downsampling can alias adjacent bars into a different, valid number.
+    found = zx.read_barcodes(gray, formats=(zx.QRCode, *linear), text_mode=zx.TextMode.Plain, try_downscale=False)
+    if all(code.format == zx.QRCode for code in found):
+        # Uneven lighting can hide thin bars. Retry only linear codes at
+        # full resolution after subtracting the local paper brightness.
+        size = tuple(max(1, round(n / 48)) for n in gray.size)
+        paper = gray.resize(size, Image.Resampling.BOX).resize(gray.size, Image.Resampling.BILINEAR)
+        normalized = ImageChops.subtract(gray, paper, offset=127)
+        found.extend(zx.read_barcodes(normalized, formats=linear, text_mode=zx.TextMode.Plain, try_downscale=False))
+    codes = []
+    for code in found:
+        if not code.text:
+            continue
+        p = code.position
+        quad = [(v.x, v.y) for v in (p.top_left, p.top_right, p.bottom_right, p.bottom_left)]
+        codes.append({
+            "symbology": code.format.name,
+            "payload": code.text,
+            "quad": quad,
+            "box": bounds(np.asarray(quad), gray.size),
+        })
+    return sorted(codes, key=lambda item: (item["box"][1], item["box"][0]))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("checkpoint", type=Path)
     parser.add_argument("image", type=Path)
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--scan", action="store_true", help="correct paper shading, mild tilt and page perspective")
+    parser.add_argument("--codes", action="store_true", help="include decoded barcodes and QR codes in JSON")
     parser.add_argument("--body-only", action="store_true", help="omit running headers and footers in Markdown")
     parser.add_argument("--output", type=Path, help="write JSON with boxes, roles, text and Markdown")
     parser.add_argument("--threads", type=int, default=3)
@@ -495,7 +577,7 @@ def main():
     with Image.open(args.image) as source:
         ImageOps.exif_transpose(source, in_place=True)
         image = source.convert("L")
-    lines = ocr(image)
+    lines, codes = ocr.read_with_codes(image) if args.codes else (ocr(image), [])
     result = {
         "width": image.width,
         "height": image.height,
@@ -508,10 +590,12 @@ def main():
         "text": "\n".join(line.text for line in lines),
         "markdown": markdown(lines, body_only=args.body_only),
     }
+    if args.codes:
+        result["codes"] = codes
     if args.output:
         args.output.parent.mkdir(exist_ok=True, parents=True)
         args.output.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    print(result["markdown"])
+    print(json.dumps(result, ensure_ascii=False) if args.codes and not args.output else result["markdown"])
 
 
 if __name__ == "__main__":

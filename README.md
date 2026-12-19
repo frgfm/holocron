@@ -109,6 +109,7 @@ The app includes an experimental [mixed-direction reader](references/recognition
 It recognizes rotated and mirrored English and French print alongside upright text.
 Its 319,981 parameters fit in a 487 KB Core ML bundle. The [published HolOCRon model](https://huggingface.co/frgfm/holocron-ocr)
 reads upright print. [Run it on CPU](references/recognition/COMPACT.md#read-a-page) to get Markdown and JSON with line positions.
+Both the app and the CPU runner can [read barcodes and QR codes](references/recognition/COMPACT.md#read-barcodes-and-qr-codes) separately from the transcript.
 
 ## Loss functions
 
