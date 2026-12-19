@@ -8,7 +8,10 @@ on:
       - '.github/actions/setup-python-uv/**'
       - '.github/workflows/package.yml'
       - 'holocron/**'
-      - 'references/recognition/export_coreml.py'
+      - 'apps/ios/**'
+      - 'apps/shared/**'
+      - 'references/recognition/**.py'
+      - 'synthetic/**'
       - 'scripts/export_to_coreml.py'
       - 'scripts/export_to_onnx.py'
       - 'tests/**'
@@ -21,7 +24,10 @@ on:
       - '.github/actions/setup-python-uv/**'
       - '.github/workflows/package.yml'
       - 'holocron/**'
-      - 'references/recognition/export_coreml.py'
+      - 'apps/ios/**'
+      - 'apps/shared/**'
+      - 'references/recognition/**.py'
+      - 'synthetic/**'
       - 'scripts/export_to_coreml.py'
       - 'scripts/export_to_onnx.py'
       - 'tests/**'
@@ -52,6 +58,14 @@ jobs:
           test "$(uname -m)" = arm64
           sw_vers
           sysctl -n machdep.cpu.brand_string
+      - name: Check iPhone sources and bundled models
+        run: |
+          xcrun --sdk iphonesimulator swiftc -typecheck -parse-as-library \
+            -target arm64-apple-ios17.0-simulator -sdk "$(xcrun --sdk iphonesimulator --show-sdk-path)" \
+            apps/ios/*.swift apps/shared/*.swift
+          for model in detector reader layout; do
+            xcrun coremlcompiler compile "apps/shared/Models/$model.mlpackage" "$RUNNER_TEMP"
+          done
       - uses: ./.github/actions/setup-python-uv
         with:
           architecture: arm64
