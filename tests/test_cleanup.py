@@ -23,6 +23,7 @@ def checkout(tmp_path, monkeypatch):
     monkeypatch.setattr(cleanup, "open_paths", set)
     cleanup.command("git", "init", "-q", root)
     write(root / ".gitignore", ".pytest_cache/\n.ruff_cache/\ndocs/site/\ntarget/\n")
+    write(root / "synthetic/renderers/rust/Cargo.lock", '[[package]]\nname = "holocron-print"\n')
     return root
 
 
@@ -57,6 +58,16 @@ def test_preview_age_and_apply(checkout, tmp_path, capsys):
     assert "Removed 0 paths" in capsys.readouterr().out
 
 
+def test_shared_rust_target_is_preserved(checkout):
+    target = checkout.parent / "target"
+    ours = write(target / "release/.fingerprint/holocron-print-abc/lib")
+    other = write(target / "release/.fingerprint/unrelated-abc/lib")
+    binary = write(target / "debug/other-program")
+    write(target / "debug/.fingerprint/holocron-print-def/lib")
+    cleanup.main(["--apply", "--hours", "0", "--scratch", str(target)])
+    assert all(path.exists() for path in (ours, other, binary))
+
+
 def test_unverified_or_nested_cache_is_preserved(checkout, monkeypatch):
     nested = write(checkout / ".pytest_cache/repo/.git/config")
     cache = write(checkout / ".ruff_cache/data")
@@ -69,6 +80,7 @@ def test_unverified_or_nested_cache_is_preserved(checkout, monkeypatch):
 def test_external_caches_are_opt_in(checkout, tmp_path, monkeypatch):
     env = tmp_path / "test env"
     write(env / "pyvenv.cfg", "home = /usr/bin\nuv = 1\n")
+    (env / "include").mkdir()
     write(env / "CACHEDIR.TAG", "Signature: 8a477f597d28d172789f06886806bc55")
     build = tmp_path / "derived"
     cache = write(build / "Build/cache")

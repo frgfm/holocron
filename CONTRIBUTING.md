@@ -80,8 +80,10 @@ untouched for 24 hours. Use `--apply` to remove eligible caches. This requires G
 The script skips tracked files, open caches and directories marked with `.keep`. It leaves the checkout's
 `.venv`, checkpoints and bundled models alone.
 
-Use `--scratch PATH` once per external temporary uv environment, Rust `target` or Xcode DerivedData
-directory to include it in the scan. Before a large run, `python3 scripts/cleanup.py --check --reserve-gib 25`
+Use `--scratch PATH` once per external temporary uv environment, dedicated Rust `target` or Xcode DerivedData
+directory to include it in the scan. Keep shared Cargo targets out of this list. The script skips profiles
+with unknown crates or unexpected files and leaves hidden environments such as `.venv` alone.
+Before a large run, `python3 scripts/cleanup.py --check --reserve-gib 25`
 exits with status 1 if the checkout has less than 25 GiB free. This check never removes files.
 
 #### Commits

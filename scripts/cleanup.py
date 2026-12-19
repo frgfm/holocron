@@ -19,7 +19,18 @@ ROOT = Path(__file__).resolve().parents[1]
 GIB = 1024**3
 TOOLS = (".pytest_cache", ".ruff_cache", ".mypy_cache", "docs/.cache", "docs/site")
 XCODE = ("Build", "ModuleCache.noindex", "CompilationCache.noindex", "SDKStatCaches.noindex", "Index.noindex")
-ENV_FILES = {".gitignore", ".lock", "CACHEDIR.TAG", "bin", "lib", "share", "pyvenv.cfg"}
+ENV_FILES = {".gitignore", ".lock", "CACHEDIR.TAG", "bin", "include", "lib", "share", "pyvenv.cfg"}
+CARGO_FILES = {
+    ".cargo-lock",
+    ".fingerprint",
+    "build",
+    "deps",
+    "examples",
+    "incremental",
+    "libholocron_print.d",
+    "libholocron_print.so",
+    "libholocron_print.dylib",
+}
 
 
 def candidates(scratch):
@@ -71,6 +82,17 @@ def ignored(path):
     )
 
 
+def renderer_build(path):
+    # A shared Cargo target can contain our crate alongside unrelated projects.
+    fingerprints = path / ".fingerprint"
+    if fingerprints.is_symlink() or not fingerprints.is_dir() or any(p.name not in CARGO_FILES for p in path.iterdir()):
+        return False
+    lock = ROOT / "synthetic/renderers/rust/Cargo.lock"
+    packages = set(lock.read_text(encoding="utf-8").splitlines())
+    built = {p.name.rpartition("-")[0] for p in fingerprints.iterdir()}
+    return "holocron-print" in built and all(f'name = "{name}"' in packages for name in built)
+
+
 def generated(path, kind):
     if kind == "env":
         config, tag = path / "pyvenv.cfg", path / "CACHEDIR.TAG"
@@ -84,8 +106,7 @@ def generated(path, kind):
             and {p.name for p in path.iterdir()} <= ENV_FILES
         )
     if kind == "rust":
-        fingerprint = path / ".fingerprint"
-        return not fingerprint.is_symlink() and any(fingerprint.glob("holocron-print-*"))
+        return renderer_build(path)
     if kind == "xcode":
         info = path.parent / "info.plist"
         if info.is_symlink() or not info.is_file():
