@@ -35,7 +35,7 @@ def upright(size, quads):
 def detector_sample(page, side):
     # Train against the same upright boxes the detector sees after deskew.
     scale = side / max(page.image.size)
-    size = tuple(round(dim * scale) for dim in page.image.size)
+    size = tuple(max(1, round(dim * scale)) for dim in page.image.size)
     pixels = resize(np.asarray(page.image), size)
     matrix, boxes = upright(size, np.asarray(page.quads) * scale)
     return warp(pixels, inverse(matrix), size, border=None), boxes
@@ -44,9 +44,13 @@ def detector_sample(page, side):
 def patch(sample, rng):
     pixels, boxes = sample
     h, w = 160, 320
-    i, j = rng.randrange(pixels.shape[0] - h + 1), rng.randrange(pixels.shape[1] - w + 1)
+    i = rng.randrange(max(1, pixels.shape[0] - h + 1))
+    j = rng.randrange(max(1, pixels.shape[1] - w + 1))
+    # Leave white padding and empty targets beyond the edges of narrow receipts.
+    crop = pixels[i : i + h, j : j + w]
     target = np.zeros((4, h, w), np.float32)
-    target[0] = 1 - pixels[i : i + h, j : j + w] / 255
+    target[0, : crop.shape[0], : crop.shape[1]] = 1 - crop / 255
+    h, w = crop.shape
     for left, top, right, bottom in boxes - [j, i, j, i]:
         height = bottom - top
         dx = min(0.1 * (right - left), 0.12 * height)

@@ -104,7 +104,7 @@ def _export_splits(records, tmp_path):
     return fonts
 
 
-def test_pipeline_and_holdout_guards(records, tmp_path):
+def test_pipeline_and_holdout_guards(records, tmp_path, monkeypatch):
     fonts = _export_splits(records, tmp_path)
     train = tmp_path / "train" / "pages.jsonl"
     held = tmp_path / "held" / "pages.jsonl"
@@ -115,13 +115,14 @@ def test_pipeline_and_holdout_guards(records, tmp_path):
     corpus = Corpus(train)
     with pytest.raises(ValueError, match="source group"):
         next(external_pages(held, corpus.sources))
-    assert next(external_pages(held))[1].lines[0].role == "body"
+    assert next(external_pages(held))[1].lines[0].role == "header"
     viewer = build_review(held, limit=1).read_text()
     assert "<!-- ROWS -->" not in viewer
     assert "invoice-pillow-clean.png" in viewer
     assert "invoice-pillow-photo.png" not in viewer
     page = next(corpus.windows(random.Random(8), size=1))[0]  # noqa: S311
     assert page.quads
+    assert [line.role for line in page.lines[:3]] == ["header", "header", "title"]
     assert sum(line.role == "cell" for line in page.lines) > 0
     args = train_document.get_parser().parse_args([
         "--font-dir",
@@ -151,8 +152,7 @@ def test_pipeline_and_holdout_guards(records, tmp_path):
     assert engine.metadata["history"][-1]["stage"] == "refine"
     with pytest.raises(ValueError, match="held-out"):
         corpus.include(held, [])
-    export.export(args.output_dir / "ocr.pth", tmp_path / "bundle")
-    runtime = CompactOCR(tmp_path / "bundle")
+    runtime = _export_with_retry(args.output_dir / "ocr.pth", tmp_path / "bundle", monkeypatch)
     boxes = [line.box for line in page.lines[:5]]
     assert runtime.recognize(page.image, boxes, batch_size=3) == engine.recognize(page.image, boxes, batch_size=3)
     image_path = train.parent / json.loads(train.read_text().splitlines()[0])["image"]
@@ -162,6 +162,22 @@ def test_pipeline_and_holdout_guards(records, tmp_path):
     train.write_bytes(b"changed")
     with pytest.raises(ValueError, match="checksum"):
         Corpus(train)
+
+
+def _export_with_retry(checkpoint, bundle, monkeypatch):
+    def fail_validation(path):
+        assert path.is_file()
+        raise ValueError("invalid graph")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(export, "_compact_names", fail_validation)
+        with pytest.raises(ValueError, match="invalid graph"):
+            export.export(checkpoint, bundle)
+    assert not bundle.exists()
+    export.export(checkpoint, bundle)
+    with pytest.raises(FileExistsError):
+        export.export(checkpoint, bundle)
+    return CompactOCR(bundle)
 
 
 def test_photocopy_preserves_thin_statement_dashes():

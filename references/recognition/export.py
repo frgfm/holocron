@@ -68,6 +68,8 @@ def calibration(corpus):
 
 
 def export(checkpoint, output, corpus=None):
+    if output.exists() or output.is_symlink():
+        raise FileExistsError(output)
     net = DocumentOCR(checkpoint)
     samples = {}
     if corpus is not None:
@@ -75,7 +77,7 @@ def export(checkpoint, output, corpus=None):
         if net.metadata["corpus_sha256"] != data.recipe["pages_sha256"]:
             raise ValueError("calibrate on the original synthetic training corpus")
         samples = calibration(data)
-    output.mkdir(exist_ok=True, parents=True)
+    output.parent.mkdir(exist_ok=True, parents=True)
     inputs = {
         "detector": ({"images": torch.zeros(1, 1, 160, 320)}, {"images": {0: "batch", 2: "height", 3: "width"}}),
         "reader": (
@@ -85,8 +87,10 @@ def export(checkpoint, output, corpus=None):
         "layout": ({"lines": torch.zeros(3, 10)}, {"lines": {0: "count"}}),
     }
     with TemporaryDirectory(dir=output.parent) as tmp:
+        bundle = Path(tmp) / "bundle"
+        bundle.mkdir()
         for name, (example, axes) in inputs.items():
-            dest = output / (name + ".onnx")
+            dest = bundle / (name + ".onnx")
             path = Path(tmp) / dest.name if name in samples else dest
             torch.onnx.export(
                 getattr(net, name),
@@ -108,9 +112,10 @@ def export(checkpoint, output, corpus=None):
                     per_channel=True,
                 )
             _compact_names(dest)
-    meta = {key: net.metadata[key] for key in ("format", "alphabet", "roles", "parameters", "external_groups")}
-    meta["checkpoint_sha256"] = _sha256(checkpoint)
-    (output / "metadata.json").write_text(json.dumps(meta, ensure_ascii=False) + "\n", encoding="utf-8")
+        meta = {key: net.metadata[key] for key in ("format", "alphabet", "roles", "parameters", "external_groups")}
+        meta["checkpoint_sha256"] = _sha256(checkpoint)
+        (bundle / "metadata.json").write_text(json.dumps(meta, ensure_ascii=False) + "\n", encoding="utf-8")
+        bundle.rename(output)
 
 
 if __name__ == "__main__":

@@ -14,6 +14,7 @@ import numpy as np
 from synthetic.imaging import inverse, jpeg, perspective, project, rotation
 
 CAPTURES = ("clean", "scan", "copy", "photo")
+_ROLES = {"running_head": "header", "title": "title", "footer": "footer"}
 
 
 def capture(image, mode, seed, *, threads=4):
@@ -104,7 +105,7 @@ def annotations(plan, positions, matrix, detail):
     lines = []
     for index, (slot, (box, stops)) in enumerate(zip(plan.slots, positions, strict=True)):
         kind = slot.kind
-        role = "cell" if slot.row >= 0 else kind if kind in {"title", "footer"} else "body"
+        role = "cell" if slot.row >= 0 else _ROLES.get(kind, "body")
         face = slot.face
         line = {
             "text": slot.text,

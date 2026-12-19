@@ -40,6 +40,15 @@ def test_detection_targets_round_trip_without_merging_columns():
     assert decode_boxes(np.full_like(logits, -3), offsets, page.image.size) == []
 
 
+def test_narrow_detector_crop_keeps_padding_empty():
+    pixels = np.zeros((80, 120), np.uint8)
+    target = patch((pixels, np.array([[0, 0, 120, 80]])), random.Random(12))  # noqa: S311
+    assert target.shape == (4, 160, 320)
+    assert target[1, 40, 60]
+    assert not target[:, 80:].any()
+    assert not target[:, :, 120:].any()
+
+
 def test_rejoin_a_split_dash_but_preserve_a_column_gap():
     boxes = [(90, 0, 158, 31), (0, 0, 64, 31)]
     page = np.full((31, 158), 255, np.uint8)

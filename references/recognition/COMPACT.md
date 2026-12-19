@@ -98,6 +98,8 @@ python -m references.recognition.prepare_synth_ocr "$run/v2/train" --offset 3000
 
 ## Train, export and evaluate
 
+Choose a new directory for the ONNX bundle. Export writes the three models and metadata together and refuses to overwrite an existing directory.
+
 ```sh
 python -m references.recognition.train_document --font-dir "$run/engine/fonts" \
   --corpus "$run/v2/rust/pages.jsonl" --synth-ocr "$run/v2/train/pages.jsonl" \
@@ -122,7 +124,9 @@ The default 62,500 reader updates sample two million lines. The command above sa
 
 The measured configuration uses seed 610, 14,000 detector updates on CPU, 80,000 layout updates on one CPU thread and 125,000 reader updates on Apple MPS. The final 18,000 updates continue the same reader with seed 611. Omitting both detector overrides uses the main device. Weights and timings can vary by device.
 
-The selected stages took about 107 minutes in total on a shared M3 Pro. A full command replay used the previous four-role layout. We repeated the complete five-role layout stage separately after adding running headers. Across those runs, all 122 detector, reader and layout tensors in the release matched exactly. The clean-install smoke test ran all stages together with the final code.
+The selected stages took about 107 minutes in total on a shared M3 Pro. A full command replay used the previous four-role layout. We repeated the complete five-role layout stage separately after adding running headers. Across those runs, all 122 detector, reader and layout tensors in the release matched exactly.
+
+The published run used local pages that labeled running heads as `body`. New pages label them as `header`, matching SYNTH-OCR. Regenerate older local corpora to train this role. Expect different layout weights when training on the corrected labels.
 
 ## What changed
 
