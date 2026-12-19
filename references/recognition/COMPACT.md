@@ -7,7 +7,7 @@ Both recipes start from random weights and use synthetic labels throughout.
 
 ## Read a page
 
-For an iPhone, follow the [Core ML export and SwiftUI app guide](../../apps/ios/README.md). The app runs the detector, line reader and layout model locally.
+The [iPhone app](../../apps/ios/) includes the experimental [mixed-direction model](#mixed-directions) and runs locally using Core ML.
 
 Try [HolOCRon v0.1.0](https://huggingface.co/frgfm/holocron-ocr) from the repository root with uv and stable Rust. This downloads the full-precision ONNX models and a sample page. The CPU runner uses ONNX Runtime and the same Rust image kernels as the generator. It runs without PyTorch.
 
@@ -21,7 +21,7 @@ uv run --no-sync python -m references.recognition.runtime "$sample" "$sample/pag
 
 The command prints Markdown and saves ordered text, boxes, roles and table coordinates. Use `--body-only` to omit running headers and footers in Markdown. The JSON `text` and `lines` always retain the complete transcript. Omit `--scan` on upright digital images.
 
-In Python, call `CompactOCR(directory, scan=True)` from `references.recognition.runtime` on a Pillow image. To use a PyTorch checkpoint, pass `ocr.pth` to the same command or load `DocumentOCR` from `references.recognition.ocr`. The current reader loads format 2 checkpoints. For the original format 1 experiments, use the [archived training and inference instructions](https://github.com/frgfm/Holocron/blob/915b003332c382a05b67497c9c6838a96e9ca547/references/recognition/DOCUMENTS.md) with that revision.
+In Python, call `CompactOCR(directory, scan=True)` from `references.recognition.runtime` on a Pillow image. To use a PyTorch checkpoint, pass `ocr.pth` to the same command or load `DocumentOCR` from `references.recognition.ocr`. The CPU reader loads format 2 and experimental format 3 checkpoints. For the original format 1 experiments, use the [archived training and inference instructions](https://github.com/frgfm/Holocron/blob/915b003332c382a05b67497c9c6838a96e9ca547/references/recognition/DOCUMENTS.md) with that revision.
 
 ## Train an invoice reader for iPhone
 
@@ -54,11 +54,64 @@ The exporter compresses eligible detector and reader weights to 8 bits and check
 
 Compare the bundled reader and your export on the same real photos. Check invoice numbers, totals and reading order alongside the app's elapsed time. The [published results](#accuracy) cover the original model.
 
+## Mixed directions
+
+Train a detector to find sideways, upside-down, oblique and mirrored Latin text alongside ordinary print. The new branch shares features with the original detector. It estimates the center, height and axis of each line. A small classifier chooses which way to read the strip and can reject a graphic. Each detected strip is straightened before the original reader sees it. The original detector, reader and layout weights stay frozen.
+
+Start with the format 2 checkpoint and fonts from [the compact recipe](#train-export-and-evaluate). Use the same held-out families for every corpus. The [new layouts](../../synthetic/README.md#mixed-directions-and-graphics) include non-text regions, so the classifier can learn from false detections on graphics.
+
+```sh
+uv sync --locked --python 3.11 --group ocr --group ocr-symbols --extra scripts
+source .venv/bin/activate
+run=checkpoints/ocr
+mix="$run/mixed"
+fonts=(--font-dir "$run/engine/fonts" --manifest synthetic/fonts/ocr-print.json
+       --held-out "Atkinson Hyperlegible" "Barlow Condensed" Bitter Cousine "DM Sans"
+       "IBM Plex Sans" "Libre Franklin" Merriweather "Space Grotesk" Spectral Ubuntu
+       "Zilla Slab" "Noto Serif")
+python -m synthetic.documents "${fonts[@]}" --renderers rust --layouts labels dispatch \
+  --pages 768 --seed 900800 --detail line --output "$mix/train"
+python -m synthetic.documents "${fonts[@]}" --renderers rust pillow --layouts labels dispatch \
+  --pages 96 --seed 971400 --split held --captures clean photo --detail line --output "$mix/held"
+python -m references.recognition.train_mixed "$run/v2/release/ocr.pth" \
+  --documents "$run/v2/rust/pages.jsonl" --scenes "$mix/train/pages.jsonl" --font-dir "$run/engine/fonts" \
+  --synth-ocr "$run/v2/train/pages.jsonl" --reserve "$run/pleias-dev/pages.jsonl" \
+  "$run/pleias/pages.jsonl" "$run/v2/test/pages.jsonl" --output-dir "$mix/model"
+python -m references.recognition.export "$mix/model/ocr.pth" "$mix/fp32"
+python -m references.recognition.evaluate_document "$mix/fp32" --scan \
+  --jsonl "$mix/held/pages.jsonl" --output "$mix/results.json"
+```
+
+Omit `--synth-ocr` and `--reserve` together to use only local pages for this stage. Try `--detector-steps 2 --direction-steps 2` to check the workflow. Use a new directory for each run. Format 3 supports full-precision ONNX export. Omit the format 2 calibration flag `--corpus`.
+
+The bundled format 3 model has 319,981 parameters, including the 16 weights for ordering mixed lines. To export your checkpoint for iPhone, run the following on Apple Silicon. The exporter checks both detector outputs and several batch sizes against PyTorch.
+
+```sh
+uv sync --locked --group ocr --extra coreml --inexact
+python -m references.recognition.export_coreml "$mix/model/ocr.pth" "$mix/coreml"
+```
+
+Replace the contents of [`apps/shared/Models`](../../apps/shared/Models/) with the four exported packages and `ocr.json`. Regenerate the Xcode project and rebuild. The app also accepts the three-package format 2 export for upright print.
+
+On a mixed page, the JSON `quad` follows the reading direction and `box` encloses it. `angle` gives the clockwise rotation in degrees after applying `mirrored`. The evaluator matches quadrilaterals at 50% intersection over union. `exact_line_recall` requires both a match and an exact transcript. `direction_accuracy` checks the reflection and a 15° tolerance among matched lines. `region/` scores compare the text inside each annotated region, including empty graphics where any predicted text is an error. They do not measure code decoding or graphic detection.
+
+### Mixed-direction results
+
+We compared both full-precision ONNX models on the same images with `--scan`. Page character error rate (CER) includes omissions and reading order. Lower is better.
+
+| Synthetic images | Upright CER | Mixed CER |
+|---|---:|---:|
+| 384 labels and dispatch sheets | 51.61% | 3.90% |
+| 96 mock plate sheets | 71.98% | 6.84% |
+| 48 documents with a vertical margin label | 2.67% | 1.23% |
+| 297 earlier documents | 11.224% | 11.220% |
+| 120 additional SYNTH-OCR pages | 12.320% | 12.336% |
+
+The 384 images use 96 sources, two renderers, two capture conditions and 13 held-out font families. The model found 8,167 of 8,300 lines and read 7,674 exactly. We adjusted postprocessing after reviewing errors. These are regression checks. They do not measure real camera accuracy. See the [iPhone measurements](../../apps/ios/README.md#scan-text) for the latency cost.
+
 ## Next steps
 
-The current model reads horizontal print. It can correct small page tilts, but it assumes all lines share one orientation. Plan the following work as separate pull requests.
-
-1. **Mixed orientations.** Detect and straighten each line independently. Start with a synthetic page containing a horizontal heading and a 90° label that reads from top to bottom. Require both transcripts in the same scan, with highlights and reconstructed text at their original positions and angles. Test 180°, 270° and arbitrary angles next.
+1. **Camera evaluation.** Check mixed directions on real photos and live frames. Measure short labels, plates, word positions and reading order separately.
 2. **Barcodes and QR codes.** Locate each code, report its type and decoded value separately, and keep the printed caption in the transcript. Test unreadable codes and exact value matches.
 3. **Charts and other graphics.** Identify figure regions and preserve their space in the reconstructed page. Read titles, axes, legends and captions without turning bars or grid lines into text. Evaluate numerical data extraction separately.
 4. **Handwriting, later.** Start with synthetic handwritten notes alongside print. Measure recognition errors on held-out writing styles separately from the printed-text results.

@@ -84,6 +84,7 @@ docs = [
 
 [dependency-groups]
 synthetic = ["holocron-print", "numpy>=1.26,<3", "Pillow>=13,<14"]
+ocr-symbols = [{include-group = "synthetic"}, "zxing-cpp>=3.0,<4"]
 ocr-runtime = [{include-group = "synthetic"}, "onnxruntime>=1.31.0,<2.0.0"]
 ocr = [{include-group = "synthetic"}, "rapidfuzz>=3,<4"]
 ocr-render = [

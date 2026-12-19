@@ -3,7 +3,7 @@
 # This program is licensed under the Apache License 2.0.
 # See LICENSE or go to <https://www.apache.org/licenses/LICENSE-2.0> for full license details.
 
-"""Export a compact OCR checkpoint as three flexible Core ML programs on macOS."""
+"""Export an upright or mixed-direction OCR checkpoint as flexible Core ML programs."""
 
 import argparse
 import json
@@ -15,6 +15,7 @@ import torch
 
 from references.classification._fonts import _sha256
 from references.recognition.ocr import DocumentOCR
+from references.recognition.page_detection import MixedDetector
 
 
 class AlignedUp(torch.nn.Module):
@@ -33,8 +34,9 @@ def align_decoder(detector):
     """Skip dynamic cropping for inputs padded to multiples of eight."""
     # Pixel unshuffle and two pools divide the dimensions by eight, so each
     # 2x upsample already matches its skip, including at the band edges.
-    unet = detector[1]
-    unet.decoder = torch.nn.ModuleList(AlignedUp(stage) for stage in unet.decoder).eval()
+    branches = (detector.base[1], detector.oriented) if isinstance(detector, MixedDetector) else (detector[1],)
+    for unet in branches:
+        unet.decoder = torch.nn.ModuleList(AlignedUp(stage) for stage in unet.decoder).eval()
 
 
 @torch.inference_mode()
@@ -45,6 +47,7 @@ def export(checkpoint: Path, output: Path) -> None:
     if output.exists() or output.is_symlink():
         raise FileExistsError(output)
     net = DocumentOCR(checkpoint)
+    mixed = net.metadata["format"] == 3
     align_decoder(net.detector)
 
     batch = ct.RangeDim(1, 16, default=1)
@@ -90,9 +93,16 @@ def export(checkpoint: Path, output: Path) -> None:
                     "images", shape=(1, 1, ct.RangeDim(8, 1536, default=256), ct.RangeDim(8, 1536, default=320))
                 )
             ],
-            ["regions"],
+            ["regions", "oriented"] if mixed else ["regions"],
             [(torch.rand(1, 1, h, w, generator=rng),) for h, w in [(256, 320), (320, 192)]],
         )
+        if mixed:
+            convert(
+                "direction",
+                [ct.TensorType("images", shape=(ct.RangeDim(1, 128, default=16), 1, 16, 96))],
+                ["logits"],
+                [(torch.rand(n, 1, 16, 96, generator=rng),) for n in (16, 1, 53)],
+            )
         convert(
             "reader",
             [
@@ -115,6 +125,8 @@ def export(checkpoint: Path, output: Path) -> None:
             [(torch.rand(n, 10, generator=rng),) for n in (5, 1, 29)],
         )
         info = {key: net.metadata[key] for key in ("alphabet", "roles", "parameters")}
+        if mixed:
+            info.update(format=3, scene_order=net.metadata["scene_order"])
         info["checkpoint_sha256"] = _sha256(checkpoint)
         (folder / "ocr.json").write_text(json.dumps(info, ensure_ascii=False) + "\n", encoding="utf-8")
         folder.rename(output)

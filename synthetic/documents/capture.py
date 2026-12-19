@@ -98,12 +98,14 @@ def _project(matrix, quads):
 def annotations(plan, positions, matrix, detail):
     if detail not in {"line", "word", "character"}:
         raise ValueError("choose line, word or character detail")
-    quads = _project(matrix, [_corners(box) for box, _ in positions])
+    source = np.asarray([quad for quad, _ in positions])
+    quads = _project(matrix, source)
+    boxes = np.concatenate((source.min(1), source.max(1)), axis=1)
     bounds = np.concatenate((quads.min(1), quads.max(1)), axis=1)
     cells = [_corners(slot.cell_box) for slot in plan.slots if slot.cell_box is not None]
     cell_quads = iter(_project(matrix, cells)) if cells else iter(())
     lines = []
-    for index, (slot, (box, stops)) in enumerate(zip(plan.slots, positions, strict=True)):
+    for index, (slot, (_, stops)) in enumerate(zip(plan.slots, positions, strict=True)):
         kind = slot.kind
         role = "cell" if slot.row >= 0 else _ROLES.get(kind, "body")
         face = slot.face
@@ -120,8 +122,12 @@ def annotations(plan, positions, matrix, detail):
             "size": face.size,
             "weight": face.weight,
             "tracking": face.tracking,
-            "source_box": list(box),
+            "source_box": boxes[index].tolist(),
         }
+        if slot.angle or slot.mirrored:
+            line.update(angle=slot.angle, mirrored=slot.mirrored, source_quad=source[index].tolist())
+        if slot.region is not None:
+            line["region"] = slot.region
         if slot.cell_box is not None:
             line.update(
                 row=slot.row,
@@ -130,10 +136,11 @@ def annotations(plan, positions, matrix, detail):
                 cell_quad=next(cell_quads).tolist(),
             )
         if detail != "line":
-            left, top, right, bottom = box
-            xs = left + stops * (right - left)
+            a, b, c, d = source[index]
+            top = a + stops[:, None] * (b - a)
+            bottom = d + stops[:, None] * (c - d)
             spans = [m.span() for m in re.finditer(r"\S+", slot.text)]
-            words = _project(matrix, [_corners((xs[a], top, xs[b], bottom)) for a, b in spans])
+            words = _project(matrix, [[top[i], top[j], bottom[j], bottom[i]] for i, j in spans])
             line["words"] = [
                 {"text": slot.text[a:b], "start": a, "end": b, "quad": q.tolist()}
                 for (a, b), q in zip(spans, words, strict=True)
@@ -143,7 +150,7 @@ def annotations(plan, positions, matrix, detail):
                 # shared edges once, including spaces, rather than duplicate quads.
                 if any(a >= b for a, b in pairwise(stops)):
                     raise ValueError("nonpositive character advance")
-                edges = np.stack([np.column_stack([xs, np.full_like(xs, y)]) for y in (top, bottom)], axis=1)
+                edges = np.stack([top, bottom], axis=1)
                 line["char_edges"] = _project(matrix, edges).tolist()
         lines.append(line)
     return lines

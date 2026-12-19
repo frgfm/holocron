@@ -5,6 +5,7 @@
 
 """Synthetic printed English and French documents."""
 
+import math
 import string
 from dataclasses import dataclass
 
@@ -26,6 +27,23 @@ class Line:
     column: int = -1
 
 
+@dataclass(frozen=True, kw_only=True)
+class OrientedLine(Line):
+    """Four corners in reading order, starting at the first glyph's upper left."""
+
+    quad: tuple[tuple[float, float], ...]
+
+    @property
+    def mirrored(self):
+        (x, y), (a, b), _, (c, d) = self.quad
+        return (a - x) * (d - y) < (b - y) * (c - x)
+
+    @property
+    def angle(self):
+        (x, y), (a, b), *_ = self.quad
+        return round(math.degrees(math.atan2(b - y, a - x)) + 180 * self.mirrored, 3) % 360
+
+
 @dataclass
 class Document:
     image: Image.Image
@@ -34,3 +52,5 @@ class Document:
     layout: str
     quads: list | None = None
     renderer: str | None = None
+    kinds: list[str] | None = None
+    regions: list[dict] | None = None

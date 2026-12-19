@@ -297,6 +297,12 @@ pub fn resize(
 // Quantile normalization and tightly cropped coverage for a single text line.
 #[pyfunction]
 pub fn ink(src: &[u8], size: Size, scan: bool) -> PyResult<(Vec<u8>, usize)> {
+    let (data, [left, _, right, _]) = ink_bounds(src, size, scan)?;
+    Ok((data, right - left))
+}
+
+#[pyfunction]
+pub fn ink_bounds(src: &[u8], size: Size, scan: bool) -> PyResult<(Vec<u8>, [usize; 4])> {
     check(size, src.len())?;
     let (w, h) = size;
     let mut hist = [0usize; 256];
@@ -346,5 +352,5 @@ pub fn ink(src: &[u8], size: Size, scan: bool) -> PyResult<(Vec<u8>, usize)> {
                 .map(|&p| lut[p as usize]),
         );
     }
-    Ok((out, right - left))
+    Ok((out, [left, top, right, bottom]))
 }

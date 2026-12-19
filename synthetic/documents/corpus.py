@@ -13,6 +13,8 @@ from references.classification._fonts import _sha256
 from references.recognition.documents import Document, Line
 from references.recognition.synth_ocr import indexed_rows, read_page, source_group, training_records
 
+from .layout import SCENES
+
 _ROLES = {
     "table_cell": "cell",
     "running_head": "header",
@@ -46,8 +48,8 @@ class Corpus:
         if not self.offsets:
             raise ValueError("empty synthetic corpus")
 
-    def include(self, path, reserved):
-        held = self.recipe["configuration"]["held_out"]
+    def include(self, path, reserved, *, held_out=()):
+        held = set(self.recipe["configuration"]["held_out"]).union(held_out)
         # Some external fonts include a style suffix such as "Bitter Thin".
         prefixes = tuple(f"{family} " for family in held)
         count = 0
@@ -100,4 +102,7 @@ def document(image, row):
         box = (int(left), int(top), int(np.ceil(right)), int(np.ceil(bottom)))
         lines.append(Line(item["text"], box, item["role"], item.get("row", -1), item.get("column", -1)))
         quads.append(item["quad"])
-    return Document(image, lines, row["language"], row["document_type"], quads, row["renderer"])
+    kinds = [line["kind"] for line in row["lines"]] if row["document_type"] in SCENES else None
+    return Document(
+        image, lines, row["language"], row["document_type"], quads, row["renderer"], kinds, row.get("regions")
+    )

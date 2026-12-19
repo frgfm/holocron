@@ -14,6 +14,7 @@ import numpy as np
 from holocron_print import strips as native_strips
 from PIL import Image, ImageDraw
 
+from .capture import _corners
 from .layout import font
 
 BROWSER_RENDERERS = ("chromium", "pdf")
@@ -176,6 +177,8 @@ def paint(plan, renderer="pillow", session=None):
     draw = ImageDraw.Draw(image)
     for left, top, right, bottom, gray in plan.marks:
         draw.rectangle((left, top, right - 1, bottom - 1), fill=gray)
+    for graphic, region in plan.graphics:
+        image.paste(graphic, region["source_box"])
     positions = []
     for slot, (strip, starts) in zip(plan.slots, strips, strict=True):
         bounds = strip.getbbox()
@@ -193,9 +196,25 @@ def paint(plan, renderer="pillow", session=None):
         offset = {"left": 0, "center": (slot.width - width) // 2, "right": slot.width - width}[slot.align]
         x = slot.x + offset
         y = slot.y + round((slot.face.size - height) / 2)
-        box = (x, y, x + width, y + height)
+        if slot.mirrored:
+            mask = mask.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
+        if slot.angle:
+            mask = mask.rotate(-slot.angle, expand=True, resample=Image.Resampling.BICUBIC)
+            x += (width - mask.width) // 2
+            y += (height - mask.height) // 2
+        box = (x, y, x + mask.width, y + mask.height)
         if x < 0 or y < 0 or box[2] > plan.width or box[3] > plan.height:
             raise ValueError("line outside the clean page")
         image.paste(0, box, mask=mask)
-        positions.append((box, stops))
+        quad = _corners(box)
+        if slot.angle or slot.mirrored:
+            # Keep corners in reading order, including the half-pixel translation
+            # when a quarter turn swaps an even and an odd side length.
+            a = np.deg2rad(slot.angle)
+            c, s = np.cos(a), np.sin(a)
+            local = np.array(_corners((0, 0, width, height))) - np.array([width, height]) / 2
+            if slot.mirrored:
+                local[:, 0] *= -1
+            quad = local @ [[c, s], [-s, c]] + [x + mask.width / 2, y + mask.height / 2]
+        positions.append((quad, stops))
     return image, positions

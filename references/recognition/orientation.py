@@ -1,0 +1,312 @@
+# Copyright (C) 2019-2026, François-Guillaume Fernandez.
+
+# This program is licensed under the Apache License 2.0.
+# See LICENSE or go to <https://www.apache.org/licenses/LICENSE-2.0> for full license details.
+
+"""Fit a line axis to each connected strip and recover its reading direction."""
+
+import math
+
+import holocron_print as native
+import numpy as np
+from PIL import Image
+
+from synthetic.imaging import inverse, perspective, warp
+
+# Reversing the along/across axes moves both the pixels and their corners.
+_CORNERS = np.array([[0, 1, 2, 3], [1, 0, 3, 2], [3, 2, 1, 0], [2, 3, 0, 1]])
+
+
+def rectified_strip(image, quad):
+    points = np.array(quad, np.float32)
+    sides = np.linalg.norm(points - np.roll(points, 1, axis=0), axis=1)
+    w = max(1, round(float((sides[1] + sides[3]) / 2)))
+    h = max(1, round(float((sides[0] + sides[2]) / 2)))
+    x, y = np.floor(points.min(0)).astype(int)
+    end, base = np.ceil(points.max(0)).astype(int)
+    # Crop first so a batch of short strings never copies a full page per string.
+    crop = np.asarray(image.crop((x - 2, y - 2, end + 2, base + 2)).convert("L"))
+    points -= [x - 2, y - 2]
+    target = np.array([[0, 0], [w, 0], [w, h], [0, h]], np.float32)
+    # Quads describe pixel edges. The sampler maps integer pixel centers.
+    # Without the half-pixel translation a reflection loses the last column.
+    return Image.fromarray(warp(crop, perspective(target - 0.5, points - 0.5), (w, h), border=255, cubic=True))
+
+
+def thumbnail(coverage, rng=None):
+    # Sample the central characters at a common height, keeping their proportions.
+    h, w = coverage.shape
+    scale = (rng.uniform(11, 16) if rng else 14) / h
+    sx = scale * (rng.uniform(0.8, 1.15) if rng else 1)
+    mid = rng.uniform(0.25, 0.75) * w if rng and w * sx > 96 else w * 0.5
+    slope = rng.uniform(-1.6, 1.6) / w if rng else 0
+    shift = rng.uniform(-0.6, 0.6) if rng else 0
+    matrix = np.float32([[sx, 0, 47.5 - sx * (mid - 0.5)], [slope, scale, 7.5 - scale * (h - 1) * 0.5 + shift]])
+    return warp(coverage, inverse(matrix), (96, 16))
+
+
+def regions(out, scale, *, strong=2.1):
+    # The long axis of the center pixels is more precise than an average
+    # angle, especially on long lines. The learned axis handles short labels.
+    active = np.flatnonzero(out[0] >= -1.05).astype(np.int32)
+    for group in native.components(active, out.shape[:0:-1]):
+        if len(group) < 3:
+            continue
+        y, x = np.divmod(group, out.shape[2])
+        data = out[:, y, x]
+        if data[0].max() < strong:
+            continue
+        height = 16 * math.exp(float(np.clip(np.median(data[1]), -3, 3)))
+        coords = np.stack((x, y), axis=1) * 2 + 1
+        center = coords.mean(0)
+        points = coords - center
+        xx, xy, _, yy = (points.T @ points).ravel()
+        angle = math.atan2(2 * xy, xx - yy) / 2
+        if max(xx, yy) < 0.22 * len(group) * height**2:
+            a, b = data[2:].mean(1)
+            angle = math.atan2(b, a) / 2
+        if angle < -math.pi / 4:
+            angle += math.pi
+        delta = math.remainder(angle, math.pi / 2)
+        if abs(delta) < math.radians(4):
+            angle -= delta
+        axis = np.array([math.cos(angle), math.sin(angle)])
+        normal = np.array([-axis[1], axis[0]])
+        offsets = points @ axis
+        left = offsets.min() - 1 - 0.24 * height
+        right = offsets.max() + 1 + 0.24 * height
+        top = center - normal * (0.66 * height)
+        bottom = center + normal * (0.66 * height)
+        quad = np.array([top + left * axis, top + right * axis, bottom + right * axis, bottom + left * axis])
+        yield quad * scale
+
+
+def strip(image, quad, *, extend=False):
+    raw = np.asarray(rectified_strip(image, quad))
+    pixels, (x, y, r, b) = native.ink_bounds(raw.tobytes(), raw.shape[::-1], True)
+    a, c, _, d = quad
+    # A clipped accent or descender can change a letter. Extra paper is
+    # helpful only at the ink boundary. Avoid pulling in a frame or another row.
+    if extend and min(y, raw.shape[0] - b) <= 1 and min(raw.shape) >= 7:
+        pad = (d - a) * 0.2
+        wider = strip(image, quad + np.array([-pad, -pad, pad, pad]))
+        if wider[0].shape[0] <= 1.25 * raw.shape[0]:
+            return wider
+    u, v = (c - a) / raw.shape[1], (d - a) / raw.shape[0]
+    points = np.array([a + i * u + j * v for i, j in ((x, y), (r, y), (r, b), (x, b))])
+    return np.frombuffer(pixels, np.uint8).reshape(b - y, r - x), points
+
+
+def _flip(a, cls):
+    return a[:: -1 if cls & 2 else 1, :: -1 if cls & 1 else 1]
+
+
+def orient(candidates, model):
+    if not candidates:
+        return []
+    x = np.stack([thumbnail(a) for a, _ in candidates]).astype(np.float32)
+    scores = model(x[:, None] / 255)
+    if len(candidates) > 1:
+        # A nearby parallel line can disambiguate a short number. Borrow
+        # bounded evidence only from the closest line in the same column.
+        q = np.stack([quad for _, quad in candidates])
+        center = q.mean(1)
+        axis = q[:, 1] - q[:, 0]
+        axis /= np.linalg.norm(axis, axis=1)[:, None]
+        height = np.linalg.norm(q[:, 3] - q[:, 0], axis=1)
+        votes = (scores[:, :4] - scores.max(1, keepdims=True)).clip(-5, 0)
+        for i, u in enumerate(axis):
+            delta = center - center[i]
+            along = abs(delta @ u)
+            across = abs(delta @ [-u[1], u[0]])
+            h = np.maximum(height[i], height)
+            near = (along < 0.82 * h) & (across > 0.72 * height[i]) & (across < 3.1 * h) & (abs(axis @ u) > 0.985)
+            if near.any():
+                j = np.where(near, along + across, np.inf).argmin()
+                if votes[j].max() == 0:
+                    row = scores[i, :4]
+                    peak = row.max()
+                    row += votes[j] if axis[j] @ u > 0 else votes[j, ::-1]
+                    row += peak - row.max()
+    output = []
+    for (a, quad), logits in zip(candidates, scores, strict=True):
+        if logits[4] > logits[:4].max() + 2.5:
+            continue
+        # A few symmetric digits can have two valid readings. Prefer a
+        # conventional upright line if the pixels provide little evidence.
+        direction = quad[1] - quad[0]
+        if abs(direction[1]) < abs(direction[0]) * 0.12:
+            logits[0] += 3 if a.shape[1] < a.shape[0] * 3 else 1.5
+        cls = int(logits[:4].argmax())
+        output.append((_flip(a, cls), quad[_CORNERS[cls]], logits))
+    return output
+
+
+def _connected(image, point, axis, normal, width, height, gap):
+    # A dotted leader can span several character widths. A blank column
+    # gutter of the same size must not join two unrelated lines.
+    start = point + axis * (width / 2)
+    end = start + gap * axis
+    shift = normal * (0.43 * height)
+    gray = np.asarray(rectified_strip(image, [start - shift, end - shift, end + shift, start + shift]))
+    hi = int(gray.max())
+    contrast = hi - int(gray.min())
+    occupied = gray.min(0) < hi - 0.33 * contrast
+    return contrast >= 72 and np.diff(np.flatnonzero([True, *occupied, True])).max() <= 1.07 * height
+
+
+def join(image, quads):
+    # Gaps inside a wide reference number can break its center strip.
+    # Join only fragments of similar height on a common local baseline.
+    if len(quads) < 2:
+        return quads
+    q = np.asarray(quads)
+    points = q.mean(1)
+    axis = q[:, 1] - q[:, 0]
+    width = np.linalg.norm(axis, axis=1)
+    height = np.linalg.norm(q[:, 3] - q[:, 0], axis=1)
+    u = axis / width[:, None]
+    normal = np.column_stack((-u[:, 1], u[:, 0]))
+    groups = np.arange(len(q))
+    for i, center in enumerate(points):
+        delta = points - center
+        gap = delta @ u[i] - (width + width[i]) / 2
+        ok = (gap > -0.62 * height[i]) & (gap < 4.2 * height[i]) & (abs(delta @ normal[i]) < 0.26 * height[i])
+        single = (width < 1.4 * height) & (width[i] > 2.5 * height[i])
+        ok &= (abs(height - height[i]) < 0.46 * height[i]) & ((u @ u[i] > 0.955) | single)
+        for j in np.flatnonzero(ok):
+            if gap[j] <= 1.1 * height[i] or _connected(image, center, u[i], normal[i], width[i], height[i], gap[j]):
+                groups[groups == groups[j]] = groups[i]
+    out = []
+    for group in np.unique(groups):
+        idx = np.flatnonzero(groups == group)
+        if len(idx) == 1:
+            out.append(q[idx[0]])
+        else:
+            k = idx[width[idx].argmax()]
+            axes = np.array([u[k], normal[k]])
+            z = q[idx].reshape(-1, 2) @ axes.T
+            a, b = z.min(0)
+            c, d = z.max(0)
+            out.append(np.array([[a, b], [c, b], [c, d], [a, d]]) @ axes)
+    return out
+
+
+def select(image, boxes, out, scale, model, read):
+    quads = join(image, list(regions(out, scale)))
+    lines = orient([strip(image, q, extend=True) for q in quads], model)
+    # Vertical rules and paper folds can look like text. Ask the reader to
+    # corroborate an isolated change of direction before replacing any lines.
+    possible = []
+    count = max(len(lines), sum(r - x > 2.5 * (b - y) for x, y, r, b in boxes))
+    small = count <= 6
+    for i, (a, q, scores) in enumerate(lines):
+        dx, dy = q[1] - q[0]
+        sideways = abs(dy) > (0.07 if small else 0.28) * abs(dx)
+        if not sideways and scores[1:4].max() <= scores[0] + (0 if small else 3):
+            continue
+        best, second = np.sort(scores[:4])[-1:-3:-1]
+        long_side = abs(dy) > 4 * a.shape[0]
+        if small or long_side or (a.shape[1] > 1.8 * a.shape[0] and best - second > 1):
+            possible.append(i)
+    if not possible:
+        return boxes, []
+    # In a mostly upright document only the likely exceptions need reading.
+    quorum = max(2, count / 15)
+    multiple = len(possible) >= quorum or small
+    ids = list(range(len(lines))) if multiple else list(possible)
+    readings = dict(zip(ids, read([lines[i][0] for i in ids]), strict=True))
+    support = []
+    side, uncertain = [], []
+    for i in possible:
+        a, q, scores = lines[i]
+        text, confidence = readings[i]
+        n = sum(c.isalnum() for c in text)
+        # A page number alone cannot settle orientation (e.g. 68 vs 89).
+        if confidence < 0.7 or n < 3:
+            continue
+        if small or (n >= max(3, 0.72 * a.shape[1] / a.shape[0]) and len(set(text.replace(" ", ""))) >= 3):
+            support.append(q)
+            if abs(q[1, 1] - q[0, 1]) > max(0.6 * a.shape[1], 2.5 * a.shape[0]):
+                side.append((text, q))
+            elif n >= 5 and confidence > 0.92 and scores[:4].argmax():
+                uncertain.append(i)
+    # One row of slanted tick labels should not change how the document's
+    # paragraphs and tables are ordered. Check for a common horizontal band.
+    if not support:
+        return boxes, []
+    spans = np.asarray(support)[:, :, 1]
+    distributed = spans.min(1).max() > spans.max(1).min()
+    if small or (len(support) >= quorum and (len(support) * 3 >= count or (len(side) >= 2 and distributed))):
+        return [], [(t, lines[i][1]) for i, (t, prob) in readings.items() if prob >= 0.7]
+    # A column of separate amounts can resemble a line of sideways glyphs.
+    alternate = [
+        (text, q)
+        for text, q in side
+        if sum(c.isalnum() for c in text) >= 5 and any(len(word) >= 3 for word in text.split())
+    ]
+    # A lone upside-down or mirrored line has no supporting angle. Require
+    # independent agreement from the direction classifier and the reader.
+    if uncertain:
+        # Reject faint mirrored ink showing through from the back of a page.
+        contrast = np.ptp(np.percentile(np.asarray(image)[::8, ::8], [1, 99]))
+        original = [_flip(lines[i][0], int(lines[i][2][:4].argmax())) for i in uncertain]
+        alternate.extend(
+            (readings[i][0], lines[i][1])
+            for i, (_, score) in zip(uncertain, read(original), strict=True)
+            if readings[i][1] > score + 0.08
+            and np.ptp(np.percentile(rectified_strip(image, lines[i][1]), [10, 90])) >= 0.5 * contrast
+        )
+    # Remove horizontal fragments whose center falls inside the new polygon.
+    centers = np.asarray(boxes).reshape(-1, 2, 2).mean(1)
+    keep = np.ones(len(boxes), bool)
+    for _, q in alternate:
+        axes = q[[1, 3]] - q[0]
+        uv = (centers - q.mean(0)) @ axes.T / (axes * axes).sum(1)
+        keep &= (abs(uv) > 0.62).any(1)
+    return [b for b, k in zip(boxes, keep, strict=True) if k], alternate
+
+
+def order_features(quads, size):
+    # Positive differences favor reading i before j. Compare separate blocks
+    # in page coordinates, but adjacent lines along their local down axis.
+    q = np.asarray(quads, dtype=float)
+    u, v = q[:, 1] - q[:, 0], q[:, 3] - q[:, 0]
+    h = np.linalg.norm(v, axis=1).clip(1)
+    w = np.linalg.norm(u, axis=1).clip(1)
+    u /= w[:, None]
+    v /= h[:, None]
+    x, y = (q.mean(1) / size).T
+
+    def diff(a):
+        return a - a[:, None]
+
+    dx, dy = diff(x), diff(y)
+    sx, sy = np.tanh(dx * 15), np.tanh(dy * 15)
+    across = dx * (v[:, 0] + v[:, 0, None]) + dy * (v[:, 1] + v[:, 1, None])
+    near = np.exp(-126 * (dx**2 + dy**2))
+    local = near * np.tanh(50 * across)
+    tall = diff(abs(u[:, 1]))
+    dw, dh = diff(np.log(w)), diff(np.log(h))
+    row = np.exp(-((dy * 6) ** 2))
+    return np.stack(
+        (
+            sx,
+            sy,
+            dx,
+            dy,
+            np.tanh(dx * 4),
+            np.tanh(dy * 4),
+            sx * near,
+            sy * near,
+            local,
+            local * np.maximum(0, u @ u.T),
+            tall,
+            tall * np.exp(-((dy * 4) ** 2)),
+            dw,
+            dh,
+            dw * row,
+            dh * row,
+        ),
+        axis=-1,
+    ).astype(np.float32)
