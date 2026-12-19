@@ -31,11 +31,21 @@ Allow camera access. In Photo or Live, tap the part of the page you want to focu
 
 On **Page**, tap or drag over a line and use **Copy line**. Tap empty space to clear the selection. **Text** places the recognized words back on a clean page. Pinch or double-tap to zoom. **Copy text** copies the plain transcript in reading order. The menu can hide highlights, filter headers and footers, or run the still-image recognizer again. **Camera** discards the result. The app keeps scans in memory and copies text locally only on request.
 
+### Barcodes and QR codes
+
+Tap **Holocron → Try barcodes and QR**. The sample contains a QR code with `LOT-FG8VCVG4X` and an EAN-13 barcode with `9359076466588`. Tap an outline to inspect or copy the value. In **Live**, center a code and pause to review it.
+
+**Codes** appears when Vision decodes a value. Tap a row to locate it on the page, or copy all values, one per line. The app treats URLs as plain text and never opens them. **Text** keeps printed captions separate from encoded values. An unreadable symbol has no entry. Move closer or use **Photo** for fine bars.
+
+Vision runs alongside OCR on the same image. It checks QR, EAN-8, EAN-13, UPC-E, Code 39, Code 93, Code 128 and ITF-14. Simulator uses a CPU-compatible Vision revision and can show a scan line across a barcode.
+
+### Timing and layout
+
 Word positions are estimates. The reader locates spaces as it decodes each line, refines the gaps against the image and maps them back to page coordinates. The Text tab uses an in-memory PDF with selectable system type. It keeps the space occupied by figures and images empty. Opening Text requires no additional OCR pass.
 
-Live accepts at most five frames per second, skipping frames while the model is busy. It uses up to 1,920 pixels on the long side and skips tilt correction to keep highlights aligned with the preview. Hold the phone steady and level. The timer measures OCR and any tilt correction, excluding capture, decoding, model loading and display. Check names, amounts, accents and punctuation against the original.
+Live accepts at most five frames per second, skipping frames while the model is busy. It uses up to 1,920 pixels on the long side and skips tilt correction to keep highlights aligned with the preview. Hold the phone steady and level. The timer includes page correction, OCR and code reading. It excludes capture, image decoding, model loading and display. Check names, amounts, accents and punctuation against the original.
 
-The app runs all four Core ML models on CPU. On an iPhone 13 mini, 22 images scanned twice after warm-up took a median of 116 ms on CPU. Allowing the Neural Engine for the detector took 113 ms and allowing the GPU took 139 ms. All three produced identical transcripts. These measurements use stored images and exclude camera capture.
+The app runs all four Core ML models on CPU. Before barcode support, 22 images scanned twice after warm-up on an iPhone 13 mini took a median of 116 ms on CPU. Allowing the Neural Engine for the detector took 113 ms and allowing the GPU took 139 ms. All three produced identical transcripts. These measurements use stored images and exclude camera capture.
 
 On the original 12-image set, median CPU time rose from 104 ms to 147 ms. Character error fell from 5.26% to 4.33% on the 11 labeled images. The ten additional mixed-direction images took a median of 100 ms.
 
@@ -68,4 +78,4 @@ The reader's batch normalization is folded into the exported convolutions. Paddi
 
 The app decodes still images at up to 2,560 pixels on the long side. It returns plain text and does not reconstruct table cells or math markup. For pages with more than 1,500 initial detections, scan a smaller section.
 
-On still images, Vision can locate the four edges of a tilted sheet for perspective correction. HolOCRon handles all text recognition. The Swift app and Python use different image processing and fragment joining. Swift compares up to 256 lines per layout pass, while Python compares up to 512. Check reading order on dense pages and verify short labels and plates. Codes and icons can appear alongside print. The app does not decode their contents.
+On still images, Vision can locate the four edges of a tilted sheet for perspective correction. HolOCRon handles all text recognition. The Swift app and Python use different image processing and fragment joining. Swift compares up to 256 lines per layout pass, while Python compares up to 512. Check reading order on dense pages and verify short labels and plates.

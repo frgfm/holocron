@@ -225,10 +225,8 @@ struct Capture: View {
         VStack(spacing: 0) {
             HStack(spacing: 9) {
                 Menu {
-                    Button("Try mixed directions", systemImage: "text.viewfinder") {
-                        if let url = Bundle.main.url(forResource: "Sample", withExtension: "png"),
-                           let data = try? Data(contentsOf: url) { accept(.snap(data)) }
-                    }
+                    Button("Try mixed directions", systemImage: "text.viewfinder") { sample("Sample") }
+                    Button("Try barcodes and QR", systemImage: "qrcode") { sample("Codes") }
                     let info = Bundle.main.infoDictionary
                     Text("\(info?["CFBundleShortVersionString"] as? String ?? "") · Build \(info?["CFBundleVersion"] as? String ?? "")")
                 } label: {
@@ -414,6 +412,12 @@ struct Capture: View {
         }
     }
 
+    private func sample(_ name: String) {
+        guard let url = Bundle.main.url(forResource: name, withExtension: "png"),
+              let data = try? Data(contentsOf: url) else { failed = true; return }
+        accept(.snap(data))
+    }
+
     private func capture() {
         if live {
             if let result { accept(.frozen(result)) }
@@ -448,15 +452,20 @@ private struct LiveOverlay: View {
             let dx = max(0, abs(line.local.midX - center.x) - line.local.width / 2)
             return hypot(dx, line.local.midY - center.y)
         }
-        let index = lines.indices.min { distance(lines[$0]) < distance(lines[$1]) }
-        return Highlights(lines: lines, size: size, selection: index).overlay(alignment: .bottom) {
-            Text(error ?? index.map { lines[$0].text } ?? (page == nil ? "Reading…" : "No text found"))
-                .font(.body.weight(.medium)).lineLimit(2).minimumScaleFactor(0.8)
-                .padding(.vertical, 10).padding(.horizontal, 14)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(.black.opacity(0.85), in: RoundedRectangle(cornerRadius: 10))
-                .padding(10)
-        }
+        let codes = page?.codes ?? []
+        let center = CGPoint(x: size.width / 2, y: size.height / 2)
+        let code = codes.first { $0.contains(center, padding: size.width * 0.02) } ?? (lines.isEmpty ? codes.first : nil)
+        let index = code == nil ? lines.indices.min { distance(lines[$0]) < distance(lines[$1]) } : nil
+        let caption = code.map { "\($0.type)  ·  \($0.value)" } ?? index.map { lines[$0].text }
+        return Highlights(lines: lines, size: size, selection: index, codes: codes, selectedCode: code)
+            .overlay(alignment: .bottom) {
+                Text(error ?? caption ?? (page == nil ? "Reading…" : "No text found"))
+                    .font(.body.weight(.medium)).lineLimit(2).minimumScaleFactor(0.8)
+                    .padding(.vertical, 10).padding(.horizontal, 14)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(.black.opacity(0.85), in: RoundedRectangle(cornerRadius: 10))
+                    .padding(10)
+            }
     }
 }
 

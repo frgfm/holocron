@@ -5,10 +5,56 @@ import CoreImage
 import Foundation
 import ImageIO
 import QuartzCore
+import Vision
+
+struct Barcode: Equatable {
+    let type, value: String
+    let path: CGPath
+
+    // Some Vision revisions report a single scan line for a linear barcode.
+    func contains(_ point: CGPoint, padding: CGFloat) -> Bool {
+        if path.contains(point) { return true }
+        guard padding > 0 else { return false }
+        return path.copy(strokingWithWidth: 2 * padding, lineCap: .round, lineJoin: .round, miterLimit: 1).contains(point)
+    }
+
+    private static let types: [VNBarcodeSymbology: String] = [
+        .qr: "QR code", .code128: "Code 128", .code39: "Code 39", .code93: "Code 93",
+        .ean13: "EAN-13", .ean8: "EAN-8", .upce: "UPC-E", .itf14: "ITF-14",
+    ]
+
+    static func detect(_ image: CGImage) -> [Barcode] {
+        let request = VNDetectBarcodesRequest()
+        #if targetEnvironment(simulator)
+            // Simulator has no working GPU context for this request on iOS 18.
+            request.revision = VNDetectBarcodesRequestRevision2
+            if let cpu = try? request.supportedComputeStageDevices[.main]?.first {
+                request.setComputeDevice(cpu, for: .main)
+            }
+        #endif
+        request.symbologies = Array(types.keys)
+        // A failed code scan must not discard a valid transcript.
+        try? VNImageRequestHandler(cgImage: image).perform([request])
+        return (request.results ?? []).compactMap { code -> Barcode? in
+            guard let type = types[code.symbology], let value = code.payloadStringValue, !value.isEmpty else { return nil }
+            // Vision uses normalized coordinates measured from the lower left.
+            let path = CGMutablePath()
+            path.addLines(between: [code.topLeft, code.topRight, code.bottomRight, code.bottomLeft].map {
+                CGPoint(x: $0.x * CGFloat(image.width), y: (1 - $0.y) * CGFloat(image.height))
+            })
+            path.closeSubpath()
+            return Barcode(type: type, value: value, path: path)
+        }.sorted {
+            let a = $0.path.boundingBox, b = $1.path.boundingBox
+            return (a.minY, a.minX) < (b.minY, b.minX)
+        }
+    }
+}
 
 struct ResultPage {
     let image: CGImage
     let lines: [OCR.Line]
+    let codes: [Barcode]
     let ms: Int
 }
 
@@ -53,7 +99,28 @@ actor Reader {
         try Task.checkCancellation()
         let start = CACurrentMediaTime()
         let upright = straighten ? try await engine.straighten(image) : image
-        let lines = try await engine.recognize(upright)
-        return ResultPage(image: upright, lines: lines, ms: Int((CACurrentMediaTime() - start) * 1000))
+        async let symbols = Barcode.detect(upright)
+        var lines: [OCR.Line]
+        do {
+            lines = try await engine.recognize(upright)
+        } catch OCR.Failure.dense {
+            guard !(await symbols).isEmpty else { throw OCR.Failure.dense }
+            lines = []
+        }
+        let codes = await symbols
+        try Task.checkCancellation()
+        // Bars can look like punctuation. Keep the printed caption outside the code.
+        if !codes.isEmpty {
+            lines.removeAll { line in
+                let center = CGPoint(x: line.box.midX, y: line.box.midY)
+                // Guard bars can extend beyond the decoded rectangle.
+                let marks = !line.text.contains { $0.isLetter || $0.isNumber }
+                return codes.contains { code in
+                    let box = code.path.boundingBox
+                    return code.contains(center, padding: marks ? 0.06 * max(box.width, box.height) : 0)
+                }
+            }
+        }
+        return ResultPage(image: upright, lines: lines, codes: codes, ms: Int((CACurrentMediaTime() - start) * 1000))
     }
 }

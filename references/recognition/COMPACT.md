@@ -23,6 +23,25 @@ The command prints Markdown and saves ordered text, boxes, roles and table coord
 
 In Python, call `CompactOCR(directory, scan=True)` from `references.recognition.runtime` on a Pillow image. To use a PyTorch checkpoint, pass `ocr.pth` to the same command or load `DocumentOCR` from `references.recognition.ocr`. The CPU reader loads format 2 and experimental format 3 checkpoints. For the original format 1 experiments, use the [archived training and inference instructions](https://github.com/frgfm/Holocron/blob/915b003332c382a05b67497c9c6838a96e9ca547/references/recognition/DOCUMENTS.md) with that revision.
 
+### Read barcodes and QR codes
+
+The [iPhone app](../../apps/ios/README.md#barcodes-and-qr-codes) uses Vision. On CPU, add the existing optional ZXing-C++ dependency and pass `--codes`. With the sample model from [Read a page](#read-a-page), run
+
+```sh
+uv sync --locked --only-group ocr-runtime --only-group ocr-symbols --python 3.11
+uv run --no-sync python -m references.recognition.runtime "$sample" apps/shared/Codes.png --codes --output page.json
+jq -r '.codes[] | [.symbology, .payload] | @tsv' page.json
+```
+
+```text
+QRCode  LOT-FG8VCVG4X
+EAN13   9359076466588
+```
+
+Each entry includes a pixel `box` and four corners in `quad` on the input after EXIF orientation. Printed captions stay in the transcript. Decoded values stay in `codes`, including repeated values at different locations. Without `--output`, `--codes` prints JSON. Omit `--codes` for the original OCR output and dependencies.
+
+In Python, `reader.read_with_codes(image)` returns `(lines, codes)`. Call `read_codes(image)` from `references.recognition.runtime` for codes alone without model weights. Both accept a Pillow image. Unreadable symbols have no entry. Check values before using them.
+
 ## Train an invoice reader for iPhone
 
 Suppose you photograph French invoices. Generate each training invoice twice, once clean and once with simulated camera tilt, uneven lighting and blur. Reserve different invoices and font families for evaluation. To specialize for another task, change the [layout, language and capture options](../../synthetic/README.md#control-the-data-distribution).
@@ -112,8 +131,8 @@ The 384 images use 96 sources, two renderers, two capture conditions and 13 held
 ## Next steps
 
 1. **Camera evaluation.** Check mixed directions on real photos and live frames. Measure short labels, plates, word positions and reading order separately.
-2. **Barcodes and QR codes.** Locate each code, report its type and decoded value separately, and keep the printed caption in the transcript. Test unreadable codes and exact value matches.
-3. **Charts and other graphics.** Identify figure regions and preserve their space in the reconstructed page. Read titles, axes, legends and captions without turning bars or grid lines into text. Evaluate numerical data extraction separately.
+2. **Barcodes and QR codes.** Measure exact values and missed codes on real packaging under glare, motion blur and steep angles.
+3. **Graphic localization.** Detect logos, icons, charts and figures. Measure location and class separately from brand identification and chart data extraction. Keep printed titles, axes and captions in the transcript.
 4. **Handwriting, later.** Start with synthetic handwritten notes alongside print. Measure recognition errors on held-out writing styles separately from the printed-text results.
 
 For each change, compare detection recall and character error by orientation or content type. Recheck horizontal print, reading order, word placement, model size, peak memory and latency on the same inputs.
