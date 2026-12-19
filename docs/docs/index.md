@@ -56,10 +56,8 @@ To adapt this checkpoint to your own classes, follow the
 
 ## Model zoo
 
-Holocron implements all three tasks below, but they do not have the same level
-of checkpoint and benchmark coverage. See the
-[capability and maturity matrix](reference/models/models.md#support-status)
-before choosing a model.
+See the [support table](reference/models/models.md#support-status) for available
+checkpoints and benchmarks for each task.
 
 ### Image classification — validated checkpoints
 
@@ -85,3 +83,9 @@ variants also provide ImageNet-1K weights (1,000 classes).
 * YOLO from ["You Only Look Once: Unified, Real-Time Object Detection"](https://pjreddie.com/media/files/papers/yolo_1.pdf)
 * YOLOv2 from ["YOLO9000: Better, Faster, Stronger"](https://pjreddie.com/media/files/papers/YOLO9000.pdf)
 * YOLOv4 from ["YOLOv4: Optimal Speed and Accuracy of Object Detection"](https://arxiv.org/pdf/2004.10934.pdf)
+
+### Document OCR
+
+[HolOCRon](reference/models/recognition.md#document-recognition) reads printed
+English and French offline on iPhone or CPU. It detects lines, recognizes text
+and recovers reading order across columns.

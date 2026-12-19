@@ -50,6 +50,16 @@ experiment below also evaluates real scans and multi-column layouts.
 
 ## Document recognition
 
+[HolOCRon v0.1.0](https://huggingface.co/frgfm/holocron-ocr) reads printed English
+and French. The [iPhone app](https://github.com/frgfm/holocron/tree/main/apps/ios)
+bundles the [Swift reader and Core ML models](https://github.com/frgfm/holocron/tree/main/apps/shared).
+The [CPU example](https://github.com/frgfm/holocron/blob/main/references/recognition/COMPACT.md#read-a-page)
+uses ONNX Runtime to produce Markdown and JSON with text, line boxes and table coordinates.
+
+On 58 held-out synthetic pages, the 8-bit ONNX model had a character error rate
+of 1.72% on known line crops and 12.16% on full pages. The [page evaluation](https://github.com/frgfm/holocron/blob/main/references/recognition/COMPACT.md#accuracy)
+also counts missed lines and reading order errors.
+
 The [compact OCR recipe](https://github.com/frgfm/holocron/blob/main/references/recognition/COMPACT.md)
 combines a U-Net line detector with two additional models. `ConvCTCRecognizer`
 uses the line input and output shapes above. `PairwiseLayout` predicts roles and

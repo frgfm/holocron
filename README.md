@@ -97,6 +97,15 @@ parameters when no weights are available. YOLO26 builders instead raise
 classification backbone is not a pretrained detector. Train models without
 weights with the [reference scripts](references/).
 
+### Document OCR
+
+[HolOCRon](https://huggingface.co/frgfm/holocron-ocr) is a 292,083-parameter model for printed English and French.
+Use the [iPhone app](apps/ios/) to scan and copy text offline, or [run the CPU example](references/recognition/COMPACT.md#read-a-page)
+to get Markdown and JSON with line positions.
+
+We trained HolOCRon entirely on synthetic data. You can [generate annotated pages](synthetic/)
+and [train and export your own reader](references/recognition/COMPACT.md#train-export-and-evaluate).
+
 ## Loss functions
 
 `PolyLoss` expects raw logits and either `torch.int64` class indices or soft
@@ -166,10 +175,6 @@ The project includes a minimal demo app using [Gradio](https://gradio.app/)
 You can check the live demo, hosted on :hugs: [HuggingFace Spaces](https://huggingface.co/spaces) :hugs: over here :point_down:
 [![Hugging Face Spaces](https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-Spaces-blue)](https://huggingface.co/spaces/frgfm/Holocron)
 
-
-### Document OCR
-
-Try the [iPhone app](apps/ios/) with its bundled Core ML models, [generate synthetic documents](synthetic/) or [train the compact page reader](references/recognition/COMPACT.md).
 
 ### Reference scripts
 
