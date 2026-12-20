@@ -117,7 +117,7 @@ bench-latency: ${PYPROJECT_FILE} ${LATENCY_SCRIPT} ## Measure model inference la
 ########################################################
 
 install-docs: ${PYPROJECT_FILE}
-	uv sync --locked --extra docs
+	uv sync --locked --extra docs --python '>=3.11.5'
 
 # Build documentation for current version
 serve-docs: ${DOCS_DIR}

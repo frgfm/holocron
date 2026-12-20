@@ -71,6 +71,10 @@ uv sync --locked --group ocr --extra quality --extra test --extra training --ext
 uv run --no-sync prek install
 ```
 
+Holocron supports Python 3.11 and newer. To build the documentation, run `make install-docs`
+then `make build-docs`. The first command selects Python 3.11.5 or newer because the
+`llms.txt` plugin depends on Soup Sieve.
+
 ### Developing your feature
 
 #### Disk space
