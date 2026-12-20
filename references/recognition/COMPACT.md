@@ -56,9 +56,7 @@ Compare the bundled reader and your export on the same real photos. Check invoic
 
 ## Mixed directions
 
-Train a detector to find sideways, upside-down, oblique and mirrored Latin text alongside ordinary print. The new branch shares features with the original detector. It estimates the center, height and axis of each line. A small classifier chooses which way to read the strip and can reject a graphic. Each detected strip is straightened before the original reader sees it. The original detector, reader and layout weights stay frozen.
-
-Start with the format 2 checkpoint and fonts from [the compact recipe](#train-export-and-evaluate). Use the same held-out families for every corpus. The [new layouts](../../synthetic/README.md#mixed-directions-and-graphics) include non-text regions, so the classifier can learn from false detections on graphics.
+Extend the [format 2 checkpoint](#train-export-and-evaluate) with [rotated and mirrored print](../../synthetic/README.md#mixed-directions-and-graphics). A new branch locates each line and estimates its axis. A classifier chooses the reading direction or rejects the crop. Only these additions and 16 reading-order coefficients are trained.
 
 ```sh
 uv sync --locked --python 3.11 --group ocr --group ocr-symbols --extra scripts
@@ -82,41 +80,27 @@ python -m references.recognition.evaluate_document "$mix/fp32" --scan \
   --jsonl "$mix/held/pages.jsonl" --output "$mix/results.json"
 ```
 
-Omit `--synth-ocr` and `--reserve` together to use only local pages for this stage. Try `--detector-steps 2 --direction-steps 2` to check the workflow. Use a new directory for each run. Format 3 supports full-precision ONNX export. Omit the format 2 calibration flag `--corpus`.
+Use fresh directories and the same held-out fonts throughout. Omit `--synth-ocr` and `--reserve` together for local data only. For a smoke test, add `--detector-steps 2 --direction-steps 2`. Export full-precision ONNX without `--corpus`, or [export to Core ML](../../apps/ios/README.md#export-another-checkpoint).
 
-The bundled format 3 model has 319,981 parameters, including the 16 weights for ordering mixed lines. To export your checkpoint for iPhone, run the following on Apple Silicon. The exporter checks both detector outputs and several batch sizes against PyTorch.
-
-```sh
-uv sync --locked --group ocr --extra coreml --inexact
-python -m references.recognition.export_coreml "$mix/model/ocr.pth" "$mix/coreml"
-```
-
-Replace the contents of [`apps/shared/Models`](../../apps/shared/Models/) with the four exported packages and `ocr.json`. Regenerate the Xcode project and rebuild. The app also accepts the three-package format 2 export for upright print.
-
-On a mixed page, the JSON `quad` follows the reading direction and `box` encloses it. `angle` gives the clockwise rotation in degrees after applying `mirrored`. The evaluator matches quadrilaterals at 50% intersection over union. `exact_line_recall` requires both a match and an exact transcript. `direction_accuracy` checks the reflection and a 15° tolerance among matched lines. `region/` scores compare the text inside each annotated region, including empty graphics where any predicted text is an error. They do not measure code decoding or graphic detection.
+In JSON, `quad` follows reading order and `box` encloses it. Apply `mirrored` before the clockwise `angle`. Mixed scenes use a learned reading order and treat every line as body text. Header filtering applies to document layouts. Evaluation pairs lines at 50% polygon intersection over union. `direction_accuracy` checks reflection and a 15° tolerance among matches. `region/` scores compare text inside graphics.
 
 ### Mixed-direction results
 
-We compared both full-precision ONNX models on the same images with `--scan`. Page character error rate (CER) includes omissions and reading order. Lower is better.
+Page character error rate (CER) on synthetic images with full-precision ONNX and `--scan`. Lower is better.
 
 | Synthetic images | Upright CER | Mixed CER |
 |---|---:|---:|
-| 384 labels and dispatch sheets | 51.61% | 3.90% |
-| 96 mock plate sheets | 71.98% | 6.84% |
+| 384 labels and dispatch sheets | 51.61% | 3.55% |
+| 96 mock plate sheets | 71.98% | 6.40% |
 | 48 documents with a vertical margin label | 2.67% | 1.23% |
 | 297 earlier documents | 11.224% | 11.220% |
 | 120 additional SYNTH-OCR pages | 12.320% | 12.336% |
 
-The 384 images use 96 sources, two renderers, two capture conditions and 13 held-out font families. The model found 8,167 of 8,300 lines and read 7,674 exactly. We adjusted postprocessing after reviewing errors. These are regression checks. They do not measure real camera accuracy. See the [iPhone measurements](../../apps/ios/README.md#scan-text) for the latency cost.
+The 384 images cover 96 sources, two renderers, two captures and 13 held-out font families. These are regression checks. See [iPhone timings](../../apps/ios/README.md#scan-text).
 
 ## Next steps
 
-1. **Camera evaluation.** Check mixed directions on real photos and live frames. Measure short labels, plates, word positions and reading order separately.
-2. **Barcodes and QR codes.** Locate each code, report its type and decoded value separately, and keep the printed caption in the transcript. Test unreadable codes and exact value matches.
-3. **Charts and other graphics.** Identify figure regions and preserve their space in the reconstructed page. Read titles, axes, legends and captions without turning bars or grid lines into text. Evaluate numerical data extraction separately.
-4. **Handwriting, later.** Start with synthetic handwritten notes alongside print. Measure recognition errors on held-out writing styles separately from the printed-text results.
-
-For each change, compare detection recall and character error by orientation or content type. Recheck horizontal print, reading order, word placement, model size, peak memory and latency on the same inputs.
+Check reading order and latency on real photos. Localize barcodes and QR codes separately from their captions. Then add logos, charts and figures, with handwriting later.
 
 ## Prepare training data
 

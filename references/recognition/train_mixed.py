@@ -116,7 +116,7 @@ def _geometry_loss(out, target):
     )
 
 
-def _train(model, batches, loss, lr, steps, stage):
+def _train(model, batches, loss, steps, stage):
     with ThreadPoolExecutor(max_workers=1) as pool:
         pending = pool.submit(next, batches)
 
@@ -126,11 +126,11 @@ def _train(model, batches, loss, lr, steps, stage):
             pending = pool.submit(next, batches, None)
             return loss(net(x), y)
 
-        return optimize(model, step, lr, steps, stage, warmup=True)
+        return optimize(model, step, 0.003, steps, stage, warmup=True)
 
 
 @torch.inference_mode()
-def _negatives(net, scenes, rng, limit=160):
+def _negatives(net, scenes, rng, limit):
     # Keep proposals inside known graphics and clear of all annotated text.
     if "dispatch" not in scenes.recipe["configuration"]["layouts"]:
         return []
@@ -241,6 +241,45 @@ def get_parser():
     return parser
 
 
+def _train_orientation(args, base, pages, scenes, fonts):
+    torch.set_num_threads(1)
+    torch.manual_seed(args.seed)
+    rng = random.Random(args.seed)  # noqa: S311
+    detector = MixedDetector()
+    detector.base.load_state_dict(base["detector"])
+    detector.to(memory_format=torch.channels_last)
+    direction = direction_classifier().to(memory_format=torch.channels_last)
+    order = train_order(scenes)
+    torch.set_num_threads(args.threads)
+    sizes = dict(base["parameters"], order=len(order))
+    sizes["detector"] = sum(p.numel() for p in detector.parameters())
+    sizes["direction"] = sum(p.numel() for p in direction.parameters())
+    if sum(sizes.values()) >= 320000:
+        raise ValueError("mixed OCR parameter budget exceeded")
+    print(
+        f"{sum(sizes.values()):,} parameters, {len(pages.offsets)} documents, {len(scenes.offsets)} scenes", flush=True
+    )
+    batches = _geometry_batches(pages, scenes, rng, args.detector_steps)
+    # Backpropagate only through the new branch.
+    branch = torch.nn.Sequential(detector.base[0], detector.base[1].encoder[0], detector.oriented)
+    geometry = _train(branch, batches, _geometry_loss, args.detector_steps, "geometry")
+    rng.seed(args.seed + 1)
+    negatives = _negatives(detector, scenes, rng, min(160, args.detector_steps))
+    print(f"{len(negatives)} non-text proposals", flush=True)
+    torch.set_num_threads(1)
+    batches = _directions(scenes, fonts, negatives, rng, args.direction_steps)
+    directions = _train(direction, batches, F.cross_entropy, args.direction_steps, "direction")
+    base.update(
+        format=3,
+        detector=detector.state_dict(),
+        direction=direction.state_dict(),
+        scene_order=order,
+        parameters=sizes,
+        history=geometry + directions,
+        negatives=len(negatives),
+    )
+
+
 def main(args):
     if min(args.detector_steps, args.direction_steps, args.threads) < 1:
         raise ValueError("steps and threads must be positive")
@@ -252,59 +291,21 @@ def main(args):
     pages, scenes = Corpus(args.documents), Corpus(args.scenes)
     if not set(scenes.recipe["configuration"]["layouts"]).intersection(SCENES):
         raise ValueError("generate a mixed orientation corpus for --scenes")
-    held = set(base["held_out"])
-    for corpus in (pages, scenes):
-        held.update(corpus.recipe["configuration"]["held_out"])
+    held = set(base["held_out"]).union(*(c.recipe["configuration"]["held_out"] for c in (pages, scenes)))
     if any(f["family"] in held for group in (base, pages.recipe, scenes.recipe) for f in group["fonts"]):
         raise ValueError("a training font belongs to the held-out split")
     if args.synth_ocr:
         pages.include(args.synth_ocr, args.reserve or [], held_out=held)
     fonts = lines.font_data(args.font_dir, scenes.recipe["fonts"])
     args.output_dir.mkdir(parents=True, exist_ok=False)
-    torch.set_num_threads(args.threads)
-    torch.manual_seed(args.seed)
-    rng = random.Random(args.seed)  # noqa: S311
-    detector = MixedDetector()
-    detector.base.load_state_dict(base["detector"])
-    detector.to(memory_format=torch.channels_last)
-    direction = direction_classifier().to(memory_format=torch.channels_last)
-    torch.set_num_threads(1)
-    order = train_order(scenes)
-    torch.set_num_threads(args.threads)
-    sizes = dict(base["parameters"], order=len(order))
-    sizes.update(
-        detector=sum(p.numel() for p in detector.parameters()), direction=sum(p.numel() for p in direction.parameters())
-    )
-    if sum(sizes.values()) >= 320000:
-        raise ValueError("mixed OCR parameter budget exceeded")
-    print(
-        f"{sum(sizes.values()):,} parameters, {len(pages.offsets)} documents and {len(scenes.offsets)} scenes",
-        flush=True,
-    )
-    batches = _geometry_batches(pages, scenes, rng, args.detector_steps)
-    # Backpropagate only through the new branch.
-    branch = torch.nn.Sequential(detector.base[0], detector.base[1].encoder[0], detector.oriented)
-    geometry = _train(branch, batches, _geometry_loss, 0.003, args.detector_steps, "geometry")
-    rng.seed(args.seed + 1)
-    negatives = _negatives(detector, scenes, rng, min(160, args.detector_steps))
-    print(f"{len(negatives)} non-text proposals", flush=True)
-    torch.set_num_threads(1)
-    batches = _directions(scenes, fonts, negatives, rng, args.direction_steps)
-    directions = _train(direction, batches, F.cross_entropy, 0.003, args.direction_steps, "direction")
+    _train_orientation(args, base, pages, scenes, fonts)
     base.update(
-        format=3,
-        detector=detector.state_dict(),
-        direction=direction.state_dict(),
-        scene_order=order,
-        parameters=sizes,
         external_groups=sorted(set(base["external_groups"]) | pages.sources | scenes.sources),
         held_out=sorted(held),
         base_sha256=_sha256(args.checkpoint),
         documents_sha256=pages.recipe["pages_sha256"],
         scenes_sha256=scenes.recipe["pages_sha256"],
         configuration=json.loads(json.dumps(vars(args), default=str)),
-        history=geometry + directions,
-        negatives=len(negatives),
         device="cpu",
         torch=str(torch.__version__),
     )

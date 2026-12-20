@@ -22,14 +22,18 @@ struct Highlights: View {
     var body: some View {
         Canvas { context, bounds in
             let transform = transform(in: bounds)
+            guard transform.a > 0 else { return }
             context.clip(to: Path(CGRect(origin: .zero, size: size).applying(transform)))
             for i in lines.indices where boxes || i == selection {
                 let t = lines[i].transform.concatenating(transform)
-                let rect = lines[i].local.insetBy(dx: -1 / transform.a, dy: -1 / transform.a)
+                let unit = 1 / transform.a
+                let rect = lines[i].local.insetBy(dx: -unit, dy: -unit)
                 context.fill(Path(rect).applying(t), with: .color(Color.prune.opacity(i == selection ? 0.36 : 0.13)))
                 if selection == i {
+                    let x = rect.minX - 5 * unit
+                    let start = lines[i].transform.isIdentity ? max(0, x) : x
                     context.fill(
-                        Path(CGRect(x: rect.minX - 5 / transform.a, y: rect.minY, width: 4 / transform.a,
+                        Path(CGRect(x: start, y: rect.minY, width: 4 * unit,
                                     height: rect.height)).applying(t),
                         with: .color(Color.prune)
                     )

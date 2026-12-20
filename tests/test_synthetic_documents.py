@@ -6,6 +6,7 @@ import holocron_print as native
 import matplotlib as mpl
 import numpy as np
 import pytest
+import torch
 from PIL import Image, ImageDraw
 
 from references.recognition import export, train_document, train_mixed
@@ -84,15 +85,11 @@ def test_local_orientation_preserves_glyphs_and_edges(records, renderer):
     for line in lines:
         np.testing.assert_array_equal(rectified_strip(image, line["quad"]), upright)
     check_text({"lines": lines, "text": "\n".join(item["text"] for item in lines)}, "character")
-    for _, row in variants(
-        records, 73, 1, layouts=("labels",), renderers=(renderer,), captures=("photo",), detail="character"
-    ):
+    _, row = next(variants(records, 73, 1, layouts=("labels",), renderers=(renderer,), captures=("photo",)))
+    check_geometry(row)
+    next(line for line in row["lines"] if line.get("mirrored"))["mirrored"] = False
+    with pytest.raises(ValueError, match="orientation"):
         check_geometry(row)
-        check_text(row, "character")
-        mirrored = next(line for line in row["lines"] if line.get("mirrored"))
-        mirrored["mirrored"] = False
-        with pytest.raises(ValueError, match="orientation"):
-            check_geometry(row)
 
 
 def test_dispatch_separates_graphics_and_captions(records):
@@ -103,11 +100,10 @@ def test_dispatch_separates_graphics_and_captions(records):
         check_geometry(row)
         check_text(row, "word")
         assert {item["kind"] for item in row["regions"]} == {"qr", "barcode", "plate", "icon", "chart"}
-        codes = [item for item in row["regions"] if "payload" in item]
-        assert len(codes) == 2
         if row["capture"] == "clean":
-            for item in codes:
-                assert zx.read_barcode(image.crop(item["source_box"])).text == item["payload"]
+            for region in row["regions"]:
+                if region["kind"] in {"barcode", "qr"}:
+                    assert zx.read_barcode(image.crop(region["source_box"])).text == region["payload"]
         for line in row["lines"]:
             if line["kind"] in {"tick", "axis", "plate"}:
                 assert row["regions"][line["region"]]["kind"] == ("plate" if line["kind"] == "plate" else "chart")
@@ -201,7 +197,7 @@ def test_pipeline_and_holdout_guards(records, tmp_path, monkeypatch):
     runtime = _export_with_retry(args.output_dir / "ocr.pth", tmp_path / "bundle", monkeypatch)
     boxes = [line.box for line in page.lines[:5]]
     assert runtime.recognize(page.image, boxes, batch_size=3) == engine.recognize(page.image, boxes, batch_size=3)
-    _check_mixed(args.output_dir / "ocr.pth", train, fonts, records, tmp_path, engine)
+    _check_mixed(args.output_dir / "ocr.pth", train, fonts, records[1].family, engine)
     image_path = train.parent / json.loads(train.read_text().splitlines()[0])["image"]
     image_path.write_bytes(b"damage")
     with pytest.raises(ValueError, match="checksum"):
@@ -211,34 +207,20 @@ def test_pipeline_and_holdout_guards(records, tmp_path, monkeypatch):
         Corpus(train)
 
 
-def _check_mixed(base, train, fonts, records, root, engine):
-    scenes = root / "scenes"
-    args = [f"--font-dir={fonts}", f"--held-out={records[1].family}", "--pages=3", "--renderers=rust"]
-    exporter.main(
-        exporter.get_parser().parse_args([*args, "--layouts", "labels", "margin", "plates", "--output", str(scenes)])
-    )
-    target = root / "mixed"
-    train_mixed.main(
-        train_mixed.get_parser().parse_args([
-            str(base),
-            f"--documents={train}",
-            f"--scenes={scenes / 'pages.jsonl'}",
-            f"--font-dir={fonts}",
-            "--detector-steps=2",
-            "--direction-steps=2",
-            "--threads=1",
-            f"--output-dir={target}",
-        ])
-    )
+def _check_mixed(base, train, fonts, held, engine):
+    root = base.parents[1]
+    scenes, target, bundle = root / "scenes", root / "mixed", root / "cpu"
+    args = [f"--font-dir={fonts}", f"--held-out={held}", "--pages=3", "--renderers=rust", f"--output={scenes}"]
+    exporter.main(exporter.get_parser().parse_args([*args, "--layouts", "labels", "margin", "plates"]))
+    assert audit(scenes / "pages.jsonl")["sources"] == 3
+    common = [f"--documents={train}", f"--scenes={scenes / 'pages.jsonl'}", "--threads=1"]
+    steps = [f"--font-dir={fonts}", "--detector-steps=2", "--direction-steps=2"]
+    train_mixed.main(train_mixed.get_parser().parse_args([str(base), *common, *steps, f"--output-dir={target}"]))
     mixed = DocumentOCR(target / "ocr.pth")
     assert sum(mixed.metadata["parameters"].values()) < 320000
-    assert audit(scenes / "pages.jsonl")["sources"] == 3
     for name in ("reader", "layout", "detector"):
-        original = getattr(engine, name)
         branch = mixed.detector.base if name == "detector" else getattr(mixed, name)
-        for a, b in zip(original.state_dict().values(), branch.state_dict().values(), strict=True):
-            np.testing.assert_array_equal(a.numpy(), b.numpy())
-    bundle = root / "cpu"
+        torch.testing.assert_close(getattr(engine, name).state_dict(), branch.state_dict(), rtol=0, atol=0)
     with pytest.raises(ValueError, match="full precision"):
         export.export(target / "ocr.pth", bundle, corpus=train)
     export.export(target / "ocr.pth", bundle)

@@ -1,18 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 import Foundation
-import ImageIO
 
 // Exercise the Swift decoder and the four packages shipped with the iPhone app.
 @main
 struct MixedPageTest {
     static func main() async throws {
-        let models = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
-        let engine = try await OCR(directory: models)
         let url = URL(fileURLWithPath: "apps/shared/Sample.png")
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
-              let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else { throw OCR.Failure.image }
-
-        let lines = try await engine.recognize(engine.straighten(image))
+        let lines = try await Reader().run(Data(contentsOf: url)).lines
         let expected = ["Bureau 421", "Caisse centrale", "Freight office", "Région Sud", "Sortie Nord"]
         precondition(lines.map(\.text) == expected, "Unexpected transcript: \(lines.map(\.text))")
         precondition(lines.map(\.mirrored) == [false, false, true, false, false])

@@ -83,7 +83,7 @@ private struct Review: View {
                     ContentUnavailableView("Unable to read image", systemImage: "exclamationmark.triangle",
                                            description: Text(error))
                 } else if let page {
-                    if textMode && lines.isEmpty {
+                    if textMode, lines.isEmpty {
                         Text("No text found").foregroundStyle(.secondary)
                     } else if textMode {
                         Reconstruction(image: page.image, lines: lines).id(bodyOnly)
@@ -126,22 +126,21 @@ private struct Review: View {
         }
         .padding(.horizontal, 18).padding(.bottom, 10).buttonStyle(.plain)
         .onChange(of: bodyOnly) { copied = false; selection = nil }
-        .onChange(of: selection) { if selection != nil { copied = false }}
+        .onChange(of: selection) { copied = false }
         .onChange(of: index) { restart() }
         .task(id: copied) {
             if copied { try? await Task.sleep(for: .seconds(1.7)); if !Task.isCancelled { copied = false } }
         }
         .task(id: revision) {
             do {
-                let result: ResultPage
-                switch source {
+                let result: ResultPage = switch source {
                 case let .frozen(frame):
-                    result = revision == 0 ? frame : try await reader.read(frame.image)
-                case let .snap(data): result = try await reader.run(data)
+                    revision == 0 ? frame : try await reader.read(frame.image)
+                case let .snap(data): try await reader.run(data)
                 case let .photo(photo):
-                    result = try await reader.run(photo.loadTransferable(type: Data.self))
+                    try await reader.run(photo.loadTransferable(type: Data.self))
                 case let .scan(scan):
-                    result = try await reader.run(scan.imageOfPage(at: index).jpegData(compressionQuality: 0.97))
+                    try await reader.run(scan.imageOfPage(at: index).jpegData(compressionQuality: 0.97))
                 }
                 if !Task.isCancelled { page = result }
             } catch let cause {

@@ -68,6 +68,7 @@ options("source",rows.map(r=>r.source_id),id=>{
   return [pretty(r.document_type),r.language.toUpperCase(),r.seed].join(" · ")
 })
 function selectLine(index,fromPage) {
+  if(el("layer").value==="regions") return
   const items=el("items")
   items.children[active]?.classList.remove("active")
   for(const node of selectedShapes) node.classList.remove("marked")
@@ -152,7 +153,7 @@ function refresh(){
   }
   resize()
   overlay()
-  if(el("layer").value!=="regions") selectLine(active,true)
+  selectLine(active,true)
 }
 el("overlay").onclick=event=>{
   if(event.target.dataset.index===undefined) return
@@ -166,7 +167,7 @@ el("zoom").onclick=()=>{
   const btn=el("zoom")
   btn.setAttribute("aria-pressed",btn.getAttribute("aria-pressed")==="false")
   resize()
-  if(el("layer").value!=="regions") selectLine(active,false)
+  selectLine(active,false)
 }
 new ResizeObserver(resize).observe(el("stage"))
 refresh()

@@ -499,7 +499,7 @@ struct OCR {
                 width: 4
             )
         }
-        return ink.fit(local: box, ink: tight, transform: .identity)
+        return ink.fit(local: box, frame: tight, transform: .identity)
     }
 
     struct Ink {
@@ -507,18 +507,22 @@ struct OCR {
         let pitch: Int
         let bounds: CGRect
 
-        init(_ raw: [UInt8], width w: Int) {
-            var a = raw
+        static func levels(_ bytes: [UInt8], _ tail: Int) -> (Int, Int, Int) {
             var hist = [Int](repeating: 0, count: 256)
-            let h = a.count / w
-            for level in a {
-                hist[Int(level)] += 1
+            for x in bytes {
+                hist[Int(x)] += 1
             }
-            for i in 1 ..< 256 {
+            for i in 1 ..< hist.count {
                 hist[i] += hist[i - 1]
             }
-            func quantile(_ p: Int) -> Int { hist.firstIndex { $0 * 100 >= p * a.count } ?? 255 }
-            var lo = quantile(2), mid = quantile(50), hi = quantile(98)
+            func quantile(_ p: Int) -> Int { hist.firstIndex { $0 * 100 >= p * bytes.count } ?? 255 }
+            return (quantile(tail), quantile(50), quantile(100 - tail))
+        }
+
+        init(_ raw: [UInt8], width w: Int) {
+            var a = raw
+            let h = a.count / w
+            var (lo, mid, hi) = Self.levels(a, 2)
             if hi - lo < 6 { lo = 0; hi = 255 }
             let dark = hi - mid > 2 * (mid - lo)
             if dark { (lo, mid, hi) = (255 - hi, 255 - mid, 255 - lo) }
@@ -536,30 +540,35 @@ struct OCR {
             bounds = x1 > x0 && y1 > y0 ? CGRect(x: x0, y: y0, width: x1 - x0, height: y1 - y0) : .zero
         }
 
-        func fit(local: CGRect, ink: CGRect, transform: CGAffineTransform, flip: Int = 0) -> Strip {
-            let x0 = Int(bounds.minX), x1 = Int(bounds.maxX), y0 = Int(bounds.minY), y1 = Int(bounds.maxY)
-            let scale = 32 * 0.86 / Double(y1 - y0)
-            let width = min(4096, max(4, Int((scale * Double(x1 - x0)).rounded())))
+        // Both readers sample the same ink rectangle, with paper beyond its edges.
+        @inline(__always) func sample(_ fx: Double, _ fy: Double, flip: Int = 0) -> Float {
+            let x = Int(floor(fx)), y = Int(floor(fy))
+            let u = Float(fx - Double(x)), v = Float(fy - Double(y))
+            func pixel(_ i: Int, _ j: Int) -> Float {
+                let w = Int(bounds.width), h = Int(bounds.height)
+                guard i >= 0, i < w, j >= 0, j < h else { return 0 }
+                let col = Int(bounds.minX) + (flip & 1 == 0 ? i : w - i - 1)
+                let row = Int(bounds.minY) + (flip & 2 == 0 ? j : h - j - 1)
+                return Float(data[row * pitch + col])
+            }
+            let a = pixel(x, y) * (1 - u) + pixel(x + 1, y) * u
+            let b = pixel(x, y + 1) * (1 - u) + pixel(x + 1, y + 1) * u
+            return (1 - v) * a + v * b
+        }
+
+        func fit(local: CGRect, frame: CGRect, transform: CGAffineTransform, flip: Int = 0) -> Strip {
+            let scale = 32 * 0.86 / bounds.height
+            let width = min(4096, max(4, Int((scale * bounds.width).rounded())))
             let pitch = (width + 11) / 4 * 4
             var result = [Float](repeating: 1, count: 32 * pitch)
-            func pixel(_ x: Int, _ y: Int) -> Float {
-                guard x >= x0, x < x1, y >= y0, y < y1 else { return 0 }
-                let i = flip & 1 == 0 ? x : x1 + x0 - 1 - x
-                let j = flip & 2 == 0 ? y : y1 + y0 - 1 - y
-                return Float(data[j * self.pitch + i])
-            }
             for j in 0 ..< 32 {
-                let fy = (Double(j) - 15.5) / scale + Double(y0 + y1 - 1) / 2
-                let y = Int(floor(fy)), v = Float(fy - Double(y))
+                let y = (Double(j) - 15.5) / scale + (bounds.height - 1) / 2
                 for i in 0 ..< pitch {
-                    let fx = (Double(i) - 3.5) * Double(x1 - x0) / Double(width) + Double(x0) - 0.5
-                    let x = Int(floor(fx)), u = Float(fx - Double(x))
-                    let upper = pixel(x, y) * (1 - u) + pixel(x + 1, y) * u
-                    let lower = pixel(x, y + 1) * (1 - u) + pixel(x + 1, y + 1) * u
-                    result[j * pitch + i] = 1 - ((1 - v) * upper + v * lower) / 127.5
+                    let x = (Double(i) - 3.5) * bounds.width / Double(width) - 0.5
+                    result[j * pitch + i] = 1 - sample(x, y, flip: flip) / 127.5
                 }
             }
-            return Strip(local: local, transform: transform, pixels: result, ink: ink, width: width)
+            return Strip(local: local, transform: transform, pixels: result, ink: frame, width: width)
         }
     }
 
@@ -697,16 +706,18 @@ struct OCR {
         let size = CGSize(width: image.width, height: image.height)
         let initial = joined(boxes, image)
         let page = try await source
-        // On dense, mostly upright pages the reader can start while we check
-        // directions. Rebuild its batches if any boxes were removed.
-        let overlap = initial.count >= 32 && !regions.isEmpty &&
-            regions.lazy.filter { abs($0.x.y) > 2 * $0.height }.prefix(3).count < 3
+        // Start large upright batches early only when no long sideways line suggests a mixed page.
+        let overlap = initial.count >= 48 && regions.allSatisfy { abs($0.x.y) <= 2 * $0.height }
         async let direct = overlap ? upright(initial, page, image.width) : []
         var normal = initial
-        let extras = try await select(&normal, regions, page, image.width)
+        let (extras, mixed) = try await select(&normal, regions, page, image.width)
         guard normal.count + extras.count <= 1500 else { throw Failure.dense }
         if normal.isEmpty { return scene(extras, size) }
         var lines = try await (overlap && initial.count == normal.count ? direct : upright(normal, page, image.width))
+        if mixed {
+            let reliable = lines.filter { $0.confidence >= 0.92 && $0.text.filter { $0.isLetter || $0.isNumber }.count >= 2 }
+            return scene(extras + reliable, size)
+        }
         if lines.isEmpty { return scene(extras, size) }
         let extent = lines.reduce(CGRect.null) { $0.union($1.box) }
         var margin = [Line]()

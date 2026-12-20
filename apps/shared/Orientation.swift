@@ -163,25 +163,17 @@ extension OCR {
             let v = region.y * ((f & 2 == 0 ? 2.0 : -2.0) / size.height)
             let origin = region.center - u * (size.width / 2) - v * (size.height / 2)
             let t = CGAffineTransform(a: u.x, b: u.y, c: v.x, d: v.y, tx: origin.x, ty: origin.y)
-            return ink.fit(local: local, ink: local, transform: t, flip: f)
+            return ink.fit(local: local, frame: local, transform: t, flip: f)
         }
 
         func thumbnail(_ buffer: inout [Float], at start: Int) {
             let b = ink.bounds
             let scale = Double(b.height) / 14
-            func value(_ x: Int, _ y: Int) -> Float {
-                if x < 0 || y < 0 || x >= Int(b.width) || y >= Int(b.height) { return 0 }
-                return Float(ink.data[(Int(b.minY) + y) * ink.pitch + Int(b.minX) + x])
-            }
             for j in 0 ..< 16 {
-                let fy = (Double(j) - 7.5) * scale + (Double(b.height) - 1) / 2
-                let y = Int(floor(fy)), v = Float(fy - Double(y))
+                let y = (Double(j) - 7.5) * scale + (b.height - 1) / 2
                 for i in 0 ..< 96 {
-                    let fx = (Double(i) - 47.5) * scale + (Double(b.width) - 1) / 2
-                    let x = Int(floor(fx)), u = Float(fx - Double(x))
-                    let a = value(x, y) * (1 - u) + value(x + 1, y) * u
-                    let c = value(x, y + 1) * (1 - u) + value(x + 1, y + 1) * u
-                    buffer[start + j * 96 + i] = ((1 - v) * a + v * c) / 255
+                    let x = (Double(i) - 47.5) * scale + (b.width - 1) / 2
+                    buffer[start + j * 96 + i] = ink.sample(x, y) / 255
                 }
             }
         }
@@ -209,8 +201,7 @@ extension OCR {
         return candidates.indices.compactMap { i in
             var c = candidates[i]
             var s = Array(logits[i].prefix(4))
-            let peak = s.max()!
-            if logits[i][4] > peak + 2.5 { return nil }
+            if logits[i][4] > s.max()! + 2.5 { return nil }
             let u = axes[i], v = Vec(-u.y, u.x)
             var near: Int?, distance = Double.infinity
             for j in candidates.indices where j != i {
@@ -231,7 +222,7 @@ extension OCR {
             if abs(u.y) < 0.12 * abs(u.x) { s[0] += c.ink.bounds.width < 3 * c.ink.bounds.height ? 3 : 1.5 }
             c.flip = s.indices.max { s[$0] < s[$1] }!
             let sorted = s.sorted(by: >)
-            c.evidence = s[c.flip] - s[0]
+            c.evidence = sorted[0] - s[0]
             c.gap = sorted[0] - sorted[1]
             return c
         }
@@ -251,9 +242,9 @@ extension OCR {
             guard ids.count > 1, let k = ids.max(by: { joined[$0].width < joined[$1].width }),
                   abs(joined[k].axis.y) < 0.07, joined[k].width < b.width * 0.85,
                   ids.allSatisfy({ i in
-                    let r = joined[i]
-                    return !used.contains(i) && r.height > b.height * 0.6 && r.height < b.height * 1.5 &&
-                        (abs(r.axis.y) < 0.12 || r.width < 1.5 * b.height)
+                      let r = joined[i]
+                      return !used.contains(i) && r.height > b.height * 0.6 && r.height < b.height * 1.5 &&
+                          (abs(r.axis.y) < 0.12 || r.width < 1.5 * b.height)
                   }) else { continue }
             joined[k] = Region(center: Vec(b.midX, b.midY), x: Vec(b.width / 2, 0), y: Vec(0, b.height / 2))
             used.formUnion(ids.filter { $0 != k })
@@ -271,8 +262,8 @@ extension OCR {
         return joined
     }
 
-    func select(_ boxes: inout [CGRect], _ regions: [Region], _ page: [UInt8], _ width: Int) async throws -> [Line] {
-        guard !regions.isEmpty else { return [] }
+    func select(_ boxes: inout [CGRect], _ regions: [Region], _ page: [UInt8], _ width: Int) async throws -> ([Line], Bool) {
+        guard !regions.isEmpty else { return ([], false) }
         let joined = try reconcile(join(regions, page, width), boxes)
         let candidates = try await Self.concurrent(joined) { $0.crop(page, width) }.compactMap { $0 }
         let lines = try await directions(candidates)
@@ -284,11 +275,11 @@ extension OCR {
             return (tilted || lines[i].evidence > (small ? 0 : 3)) &&
                 (small || abs(q.x.y) > 2 * q.height || (q.width > 1.8 * q.height && lines[i].gap > 1))
         }
-        if possible.isEmpty { return [] }
+        if possible.isEmpty { return ([], false) }
         let quorum = max(2.0, Double(count) / 15)
         let multiple = small || Double(possible.count) >= quorum
         let ids = multiple ? Array(lines.indices) : possible
-        let results = try await read(Self.concurrent(ids) { lines[$0].prepared() })
+        var results = try await read(Self.concurrent(ids) { lines[$0].prepared() })
         var support = 0, side = 0, top = 0.0, bottom = Double.infinity
         var extras = [Line](), uncertain = [Int]()
         for (index, i) in possible.enumerated() {
@@ -305,31 +296,27 @@ extension OCR {
                 if n >= 5, line.text.split(separator: " ").contains(where: { $0.count >= 3 }) { extras.append(line) }
             } else if n >= 5, line.confidence > 0.92, lines[i].flip != 0 { uncertain.append(index) }
         }
-        guard support > 0 else { return [] }
+        guard support > 0 else { return ([], false) }
         // A single row of diagonal chart ticks must not reorder the entire page.
-        if small || (Double(support) >= quorum && (support * 3 >= count || (side >= 2 && top > bottom))) {
-            boxes.removeAll()
-            return results.compactMap { $0 }.filter { $0.confidence >= 0.7 }
-        }
-        if !uncertain.isEmpty {
+        let mixed = small || (Double(support) >= quorum && (support * 3 >= count || (side >= 2 && top > bottom)))
+        if mixed {
+            // Check weak flips against the upright reading before discarding it.
+            let weak = lines.indices.filter {
+                lines[$0].flip != 0 && lines[$0].evidence < 1 && (results[$0]?.confidence ?? 0) < 0.92
+            }
+            let direct = try await read(weak.map { lines[$0].prepared(0) })
+            for (i, candidate) in zip(weak, direct) {
+                if let candidate, candidate.text.count > 1, candidate.confidence > (results[i]?.confidence ?? 0) + 0.08 { results[i] = candidate }
+            }
+            extras = results.compactMap { $0 }.filter { $0.confidence >= 0.7 }
+        } else if !uncertain.isEmpty {
             let upright = try await read(uncertain.map { lines[possible[$0]].prepared(0) })
-            var levels = [UInt8]()
-            for j in stride(from: 0, to: page.count / width, by: 8) {
-                for i in stride(from: 0, to: width, by: 8) {
-                    levels.append(page[j * width + i])
-                }
+            let levels = stride(from: 0, to: page.count / width, by: 8).flatMap { row in
+                stride(from: 0, to: width, by: 8).map { page[row * width + $0] }
             }
             func contrast(_ bytes: [UInt8], _ pct: Int) -> Int {
-                guard !bytes.isEmpty else { return 0 }
-                var hist = [Int](repeating: 0, count: 256)
-                for x in bytes {
-                    hist[Int(x)] += 1
-                }
-                for i in 1 ..< 256 {
-                    hist[i] += hist[i - 1]
-                }
-                func quantile(_ p: Int) -> Int { hist.firstIndex { $0 * 100 >= p * bytes.count } ?? 255 }
-                return quantile(100 - pct) - quantile(pct)
+                let (lo, _, hi) = Ink.levels(bytes, pct)
+                return hi - lo
             }
             let threshold = contrast(levels, 1) / 2
             for (j, index) in uncertain.enumerated() {
@@ -344,7 +331,7 @@ extension OCR {
                 return line.local.insetBy(dx: -0.12 * line.local.width, dy: -0.12 * line.local.height).contains(p)
             }
         }
-        return extras
+        return (extras, mixed)
     }
 
     func scene(_ lines: [Line], _ size: CGSize) -> [Line] {

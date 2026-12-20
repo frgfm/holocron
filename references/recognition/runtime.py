@@ -337,7 +337,7 @@ class CompactOCR:
                 if not crop.size:
                     raise ValueError("line box must overlap the image")
             crops.append(fit(ink(crop, scan=self.scan))[0])
-        return [text if score >= min_confidence else "" for text, score in self._read(crops, batch_size)]
+        return [text if score >= (min_confidence or 0) else "" for text, score in self._read(crops, batch_size)]
 
     def _read(self, crops, batch_size):
         alphabet = self.metadata["alphabet"]
@@ -408,65 +408,71 @@ class CompactOCR:
         gray = np.asarray(image)
         boxes, extra = self._detect(gray)
         boxes = merge_fragments(gray, boxes)
-        additions = []
+        additions, scene = [], False
         if extra is not None:
-            boxes, additions = select(
+            boxes, additions, scene = select(
                 image,
                 boxes,
                 *extra,
                 lambda x: self._run("direction", images=x)[0],
                 lambda pixels: self._read([fit(a)[0] for a in pixels], 16),
             )
-        texts = self.recognize(gray, boxes, min_confidence=0.7)
+        texts = self.recognize(gray, boxes, min_confidence=0.92 if scene else 0.7)
         lines = [Line(t, b, "") for b, t in zip(boxes, texts, strict=True) if t]
-        side = []
-        if additions:
-            # Marginal labels should not change table grouping or paragraph order.
-            weights = self.metadata.get("scene_order")
-            if not lines and weights and len(additions) <= 512:
-                scores = order_features([q for _, q in additions], image.size) @ np.asarray(weights, np.float32)
-                additions = [additions[i] for i in reading_order(scores)]
-            left = min((item.box[0] for item in lines), default=image.width)
-            right = max((item.box[2] for item in lines), default=0)
-            for text, q in additions:
-                dx, dy = q[1] - q[0]
-                group = lines if lines and (abs(dx) > abs(dy) or left < q[:, 0].mean() < right) else side
-                group.append(OrientedLine(text, bounds(q, image.size), "body", quad=tuple(map(tuple, q.tolist()))))
-        if lines:
-            # Place embedded vertical headings in their row using the lower
-            # edge and the glyph height. Preserve their entire output polygons.
-            layout_boxes = []
-            for line in lines:
-                x, y, r, b = line.box
-                if isinstance(line, OrientedLine) and b - y > r - x:
-                    y = b - (r - x)
-                layout_boxes.append((x, y, r, b))
-            features = layout_inputs(layout_boxes, [line.text for line in lines], image.size)
-            roles, scores = self._layout(features)
-            names = self.metadata["roles"]
-            lines = order_lines(
-                [replace(line, role=names[r]) for line, r in zip(lines, roles.argmax(1), strict=True)], scores
-            )
-        ordered = lines + side
-        if not additions:
+        rotated = [OrientedLine(t, bounds(q, image.size), "body", quad=tuple(map(tuple, q))) for t, q in additions]
+        if scene:
+            # Uncovered upright boxes also pick up isolated bars and punctuation.
+            rotated.extend(line for line in lines if sum(map(str.isalnum, line.text)) >= 2)
+            lines = []
+        ordered = self._order(lines, rotated, image.size)
+        if not rotated:
             if inverse is None:
                 return ordered
             return [replace(line, box=original_box(line.box, inverse, image.size)) for line in ordered]
         mapped = []
         for line in ordered:
-            points = corners(line)
-            quad = project(points, inverse) if inverse is not None else points
+            quad = corners(line)
+            if inverse is not None:
+                quad = project(quad, inverse)
             mapped.append(
                 OrientedLine(
                     line.text,
                     bounds(quad, image.size),
-                    line.role,
+                    line.role or "body",
                     line.row,
                     line.column,
                     quad=tuple(map(tuple, quad.tolist())),
                 )
             )
         return mapped
+
+    def _order(self, lines, rotated, size):
+        if not lines:
+            weights = self.metadata.get("scene_order")
+            if weights and 1 < len(rotated) <= 512:
+                scores = order_features([corners(line) for line in rotated], size) @ np.asarray(weights, np.float32)
+                return [rotated[i] for i in reading_order(scores)]
+            return rotated
+        # Outer margin labels stay out of paragraph and table layout.
+        margin = []
+        if rotated:
+            left = min(line.box[0] for line in lines)
+            right = max(line.box[2] for line in lines)
+            for line in rotated:
+                q = corners(line)
+                dx, dy = abs(q[1] - q[0])
+                (lines if dx > dy or left < q[:, 0].mean() < right else margin).append(line)
+        # Anchor vertical headings at the bottom of their row.
+        boxes = []
+        for line in lines:
+            x, y, r, b = line.box
+            if isinstance(line, OrientedLine):
+                y = max(y, b - (r - x))
+            boxes.append((x, y, r, b))
+        roles, scores = self._layout(layout_inputs(boxes, [line.text for line in lines], size))
+        names = self.metadata["roles"]
+        labeled = [replace(line, role=names[r]) for line, r in zip(lines, roles.argmax(1), strict=True)]
+        return order_lines(labeled, scores) + margin
 
 
 def main():
