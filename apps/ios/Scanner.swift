@@ -126,7 +126,7 @@ private struct Review: View {
         }
         .padding(.horizontal, 18).padding(.bottom, 10).buttonStyle(.plain)
         .onChange(of: bodyOnly) { copied = false; selection = nil }
-        .onChange(of: selection) { copied = false }
+        .onChange(of: selection) { if selection != nil { copied = false }}
         .onChange(of: index) { restart() }
         .task(id: copied) {
             if copied { try? await Task.sleep(for: .seconds(1.7)); if !Task.isCancelled { copied = false } }
