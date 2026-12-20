@@ -456,7 +456,7 @@ private struct LiveOverlay: View {
         let center = CGPoint(x: size.width / 2, y: size.height / 2)
         let code = codes.first { $0.contains(center, padding: size.width * 0.02) } ?? (lines.isEmpty ? codes.first : nil)
         let index = code == nil ? lines.indices.min { distance(lines[$0]) < distance(lines[$1]) } : nil
-        let caption = code.map { "\($0.type)  ·  \($0.value)" } ?? index.map { lines[$0].text }
+        let caption = code?.type ?? index.map { lines[$0].text }
         return Highlights(lines: lines, size: size, selection: index, codes: codes, selectedCode: code)
             .overlay(alignment: .bottom) {
                 Text(error ?? caption ?? (page == nil ? "Reading…" : "No text found"))

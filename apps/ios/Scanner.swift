@@ -53,17 +53,18 @@ private struct Review: View {
     @State private var revision = 0
     @State private var selection: Int?
     @State private var selectedCode: Barcode?
+    @State private var reading: Barcode?
+    @State private var decoded: String?
 
     var body: some View {
         let lines = page?.lines.filter { !bodyOnly || ($0.role != "header" && $0.role != "footer") } ?? []
         let codes = page?.codes ?? []
-        let copyingCodes = tab == .codes || (tab == .page && lines.isEmpty && !codes.isEmpty)
-        let copy: (label: String, value: String) = if let selectedCode {
-            ("Copy code", selectedCode.value)
+        let showCodes = tab == .page && lines.isEmpty && !codes.isEmpty && selectedCode == nil
+        let readCode = selectedCode != nil && (decoded ?? "").isEmpty
+        let copy: (label: String, value: String) = if selectedCode != nil {
+            ("Copy code", decoded ?? "")
         } else if let selection, lines.indices.contains(selection) {
             ("Copy line", lines[selection].text)
-        } else if copyingCodes {
-            (codes.count == 1 ? "Copy code" : "Copy codes", codes.map(\.value).joined(separator: "\n"))
         } else {
             ("Copy text", lines.map(\.text).joined(separator: "\n"))
         }
@@ -96,13 +97,13 @@ private struct Review: View {
                                            description: Text(error))
                 } else if let page {
                     if tab == .codes {
-                        codeList(codes)
-                    } else if tab == .text && lines.isEmpty {
+                        codeList(codes, in: page.image)
+                    } else if tab == .text, lines.isEmpty {
                         Text("No text found").foregroundStyle(.secondary)
                     } else if tab == .text {
                         Reconstruction(image: page.image, lines: lines).id(bodyOnly)
                     } else {
-                        Proof(image: page.image, lines: lines, codes: codes, boxes: boxes,
+                        Proof(image: page.image, lines: lines, codes: codes, boxes: boxes, decoded: decoded,
                               selection: $selection, selectedCode: $selectedCode)
                     }
                 } else { ProgressView("Reading on device…").tint(Color.pruneLight) }
@@ -119,46 +120,58 @@ private struct Review: View {
                 }
                 Spacer(minLength: 0)
                 if let page {
-                    let count = copyingCodes ? (codes.count == 1 ? "1 code" : "\(codes.count) codes") : "\(lines.count) lines"
+                    let count = tab == .codes || showCodes || selectedCode != nil
+                        ? (codes.count == 1 ? "1 code" : "\(codes.count) codes") : "\(lines.count) lines"
                     Text("\(count)  ·  \(page.ms) ms")
                         .font(.system(.caption, design: .monospaced)).foregroundStyle(.secondary)
                         .lineLimit(1).minimumScaleFactor(0.75)
                 }
             }
-            Button {
-                UIPasteboard.general.setItems(
-                    [["public.utf8-plain-text": copy.value]],
-                    options: [.localOnly: true]
-                )
-                copied = true; selection = nil; selectedCode = nil
-            } label: {
-                Label(
-                    copied ? "Copied" : copy.label,
-                    systemImage: copied ? "checkmark" : "doc.on.doc"
-                )
-                .font(.headline).frame(maxWidth: .infinity, minHeight: 54)
-                .foregroundStyle(.white).background(Color.prune, in: RoundedRectangle(cornerRadius: 14))
-            }.disabled(copy.value.isEmpty).sensoryFeedback(.success, trigger: copied) { _, value in value }
+            if tab != .codes {
+                Button {
+                    if showCodes { tab = .codes; return }
+                    if readCode { reading = selectedCode; return }
+                    UIPasteboard.general.setItems([["public.utf8-plain-text": copy.value]], options: [.localOnly: true])
+                    copied = true
+                } label: {
+                    Group {
+                        if reading != nil { ProgressView() }
+                        else if readCode { Label("Read code", systemImage: "viewfinder") }
+                        else if showCodes { Label("Show codes", systemImage: "barcode.viewfinder") }
+                        else { Label(copied ? "Copied" : copy.label, systemImage: copied ? "checkmark" : "doc.on.doc") }
+                    }
+                    .font(.headline).frame(maxWidth: .infinity, minHeight: 54)
+                    .foregroundStyle(.white).background(Color.prune, in: RoundedRectangle(cornerRadius: 14))
+                }
+                .disabled(reading != nil || (copy.value.isEmpty && !readCode && !showCodes))
+                .sensoryFeedback(.success, trigger: copied) { _, value in value }
+            }
         }
         .padding(.horizontal, 18).padding(.bottom, 10).buttonStyle(.plain)
         .onChange(of: bodyOnly) { copied = false; selection = nil }
-        .onChange(of: selection) { if selection != nil { copied = false }}
-        .onChange(of: selectedCode) { if selectedCode != nil { copied = false } }
+        .onChange(of: selection) { copied = false }
+        .onChange(of: selectedCode) { copied = false; reading = nil; decoded = nil }
         .onChange(of: index) { restart() }
+        .task(id: reading) {
+            guard let code = reading, code == selectedCode, let page else { return }
+            let value = await code.decode(in: page.image)
+            guard !Task.isCancelled, code == selectedCode else { return }
+            decoded = value ?? ""
+            reading = nil
+        }
         .task(id: copied) {
             if copied { try? await Task.sleep(for: .seconds(1.7)); if !Task.isCancelled { copied = false } }
         }
         .task(id: revision) {
             do {
-                let result: ResultPage
-                switch source {
+                let result: ResultPage = switch source {
                 case let .frozen(frame):
-                    result = revision == 0 ? frame : try await reader.read(frame.image)
-                case let .snap(data): result = try await reader.run(data)
+                    revision == 0 ? frame : try await reader.read(frame.image)
+                case let .snap(data): try await reader.run(data)
                 case let .photo(photo):
-                    result = try await reader.run(photo.loadTransferable(type: Data.self))
+                    try await reader.run(photo.loadTransferable(type: Data.self))
                 case let .scan(scan):
-                    result = try await reader.run(scan.imageOfPage(at: index).jpegData(compressionQuality: 0.97))
+                    try await reader.run(scan.imageOfPage(at: index).jpegData(compressionQuality: 0.97))
                 }
                 if !Task.isCancelled { page = result }
             } catch let cause {
@@ -167,7 +180,7 @@ private struct Review: View {
         }
     }
 
-    private func codeList(_ codes: [Barcode]) -> some View {
+    private func codeList(_ codes: [Barcode], in image: CGImage) -> some View {
         ScrollView {
             LazyVStack(spacing: 0) {
                 ForEach(codes.indices, id: \.self) { index in
@@ -177,14 +190,11 @@ private struct Review: View {
                         selectedCode = code
                     } label: {
                         HStack(spacing: 14) {
-                            Image(systemName: code.type == "QR code" ? "qrcode" : "barcode")
-                                .font(.title2).foregroundStyle(Color.pruneLight).frame(width: 26)
-                            VStack(alignment: .leading, spacing: 5) {
-                                Text(code.type).font(.subheadline).foregroundStyle(.secondary)
-                                Text(verbatim: code.value)
-                                    .font(.system(.body, design: .monospaced))
-                                    .multilineTextAlignment(.leading)
+                            if let crop = image.cropping(to: code.cropRect(in: image)) {
+                                Image(decorative: crop, scale: 1).resizable().scaledToFit()
+                                    .frame(width: 96, height: 72)
                             }
+                            Text(code.type).font(.headline)
                             Spacer(minLength: 0)
                             Image(systemName: "scope").foregroundStyle(.secondary)
                         }.padding(.vertical, 16).contentShape(Rectangle())
@@ -264,11 +274,15 @@ private struct Proof: View {
     let lines: [OCR.Line]
     let codes: [Barcode]
     let boxes: Bool
+    let decoded: String?
     @Binding var selection: Int?
     @Binding var selectedCode: Barcode?
 
     private var preview: (text: String, box: CGRect)? {
-        if let code = selectedCode { return ("\(code.type)  ·  \(code.value)", code.path.boundingBox) }
+        if let code = selectedCode {
+            let detail = decoded.map { $0.isEmpty ? "Couldn’t read this code" : $0 }
+            return (detail ?? code.type, code.path.boundingBox)
+        }
         guard let selection, lines.indices.contains(selection) else { return nil }
         return (lines[selection].text, lines[selection].box)
     }
@@ -314,6 +328,6 @@ private struct Proof: View {
             }
             .sensoryFeedback(.selection, trigger: selection)
             .accessibilityLabel(preview?.text ?? "Scanned page. Select Text to read the transcript.")
-            .accessibilityHint(codes.isEmpty ? "" : "Select Codes for decoded values.")
+            .accessibilityHint(codes.isEmpty ? "" : "Select Codes to explore detected symbols.")
     }
 }

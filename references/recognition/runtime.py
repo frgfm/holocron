@@ -7,7 +7,6 @@
 
 import argparse
 import json
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, replace
 from functools import cache
 from itertools import combinations, groupby
@@ -16,7 +15,7 @@ from statistics import median
 
 import holocron_print as native
 import numpy as np
-from PIL import Image, ImageChops, ImageOps
+from PIL import Image, ImageOps
 
 from references.recognition.documents import ROLES, Line, OrientedLine
 from references.recognition.orientation import order_features, rectified_strip, select
@@ -295,7 +294,7 @@ def reading_order(scores):
 def _runtime():
     import onnxruntime as ort  # noqa: PLC0415
 
-    # The three sessions run one at a time. Starting the shared arena at
+    # The sessions run one at a time. Starting the shared arena at
     # 64 MiB avoids retaining several smaller blocks as page sizes change.
     cpu = ort.OrtMemoryInfo("Cpu", ort.OrtAllocatorType.ORT_ARENA_ALLOCATOR, 0, ort.OrtMemType.DEFAULT)
     ort.create_and_register_allocator(cpu, ort.OrtArenaCfg(0, 0, 64 << 20, -1))
@@ -309,7 +308,7 @@ class CompactOCR:
         ort = _runtime()
         directory = Path(directory)
         self.metadata = json.loads((directory / "metadata.json").read_text(encoding="utf-8"))
-        if self.metadata.get("format") not in {2, 3} or tuple(self.metadata.get("roles", ())) not in {
+        if self.metadata.get("format") not in {2, 3, 4} or tuple(self.metadata.get("roles", ())) not in {
             ROLES,
             PRINT_ROLES,
         }:
@@ -325,12 +324,14 @@ class CompactOCR:
         options.intra_op_num_threads = threads
         options.inter_op_num_threads = 1
         names = ["detector", "reader", "layout"]
-        if self.metadata["format"] == 3:
+        if self.metadata["format"] >= 3:
             names.append("direction")
         for name in names:
             model = ort.InferenceSession(
                 str(directory / (name + ".onnx")), sess_options=options, providers=["CPUExecutionProvider"]
             )
+            if name == "detector" and len(model.get_outputs()) != self.metadata["format"] - 1:
+                raise ValueError("detector outputs do not match metadata.json")
             setattr(self, name, model)
 
     def _run(self, name, **inputs):
@@ -378,24 +379,35 @@ class CompactOCR:
                     texts[i] = "".join(alphabet[k - 1] for k in seq), float(np.exp(logp[steps, j, seq]).mean())
         return texts
 
-    def _detect(self, gray):
-        size = tuple(max(1, round(dim * 1536 / max(gray.shape))) for dim in gray.shape[::-1])
+    def _maps(self, gray, edge):
+        size = tuple(max(1, round(dim * edge / max(gray.shape))) for dim in gray.shape[::-1])
         a = resize(gray, size, threads=self.threads)
         h, w = a.shape
         pixels = np.full((h + (-h % 8), w + (-w % 8)), 255, np.float32)
         pixels[:h, :w] = a
         pixels /= -255
         pixels += 1
-        prediction, *other = self._run("detector", images=pixels[None, None])
+        return a, self._run("detector", images=pixels[None, None])
+
+    def _detect(self, gray, inverse):
+        a, (prediction, *other) = self._maps(gray, 1536)
+        h, w = a.shape
         # Mask the padded fringe so the three planes stay contiguous.
         out = prediction[0]
         out[0, h:] = out[0, :, w:] = -np.inf
         normal = decode_boxes(out[0], out[1:], gray.shape[::-1], valid=(h, w))
         if not other:
-            return normal, None
+            return normal, None, []
         extra = other[0][0]
         extra[0, (h + 1) // 2 :] = extra[0, :, (w + 1) // 2 :] = -np.inf
-        return normal, (extra, np.array(gray.shape[::-1]) / size)
+        scale = np.array(gray.shape[::-1]) / (w, h)
+        codes = locate_codes(other[1][0], a, gray.shape[::-1], inverse) if len(other) > 1 else []
+        # Upsampling a small photo can blur wide bars. Keep the original text
+        # maps and check the same detector at thumbnail scale only on a miss.
+        if len(other) > 1 and not codes and max(gray.shape) <= 768:
+            small, (_, _, symbols) = self._maps(gray, 320)
+            codes = locate_codes(symbols[0], small, gray.shape[::-1], inverse)
+        return normal, (extra, scale), codes
 
     def _layout(self, features):
         # Bound intermediate feature maps on dense pages. Interleave the
@@ -416,19 +428,22 @@ class CompactOCR:
             scores[i::groups, i::groups] /= groups - 1
         return roles / (groups - 1), scores
 
+    def __call__(self, image):
+        return self.read_with_codes(image)[0]
+
     def read_with_codes(self, image):
-        """Read text and codes concurrently on the same page.
+        """Locate text and code regions with the shared detector.
 
         Returns:
-            Ordered OCR lines outside decoded symbols and a separate list of codes.
+            Ordered OCR lines and a list of code regions in original image coordinates.
+            Earlier checkpoints return an empty region list.
         """
         if image.mode != "L":
             image = image.convert("L")
-        image.load()  # Finish lazy decoding before the two readers share the pixels.
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            pending = pool.submit(read_codes, image)
-            lines = self(image)
-            codes = pending.result()
+        image, inverse = deskew(image, self.threads) if self.scan else (image, None)
+        gray = np.asarray(image)
+        boxes, extra, codes = self._detect(gray, inverse)
+        lines = self._transcribe(image, gray, inverse, boxes, extra)
         for code in codes:
             quad = np.asarray(code["quad"])
             inside = centers_in_quad(lines, quad)
@@ -442,12 +457,7 @@ class CompactOCR:
             ]
         return lines, codes
 
-    def __call__(self, image):
-        if image.mode != "L":
-            image = image.convert("L")
-        image, inverse = deskew(image, self.threads) if self.scan else (image, None)
-        gray = np.asarray(image)
-        boxes, extra = self._detect(gray)
+    def _transcribe(self, image, gray, inverse, boxes, extra):
         boxes = merge_fragments(gray, boxes)
         additions = []
         if extra is not None:
@@ -510,43 +520,73 @@ class CompactOCR:
         return mapped
 
 
-def read_codes(image):
-    """Decode barcodes and QR codes without loading an OCR model.
+def _code_edges(gray, x, y, qr):
+    # Double the gradient angle so opposite edges vote together, then
+    # double it again to check the two perpendicular axes of a QR grid.
+    h, w = gray.shape
+    offset = np.mgrid[1:8:2, 1:8:2].reshape(2, 1, -1)
+    i, j = 8 * np.stack((y, x))[:, :, None] + offset
+    valid = (i + 1 < h) & (j + 1 < w)
+    i, j = i[valid], j[valid]
+    dx = gray[i, j + 1].astype(float) - gray[i, j - 1]
+    dy = gray[i + 1, j].astype(float) - gray[i - 1, j]
+    energy = dx * dx + dy * dy
+    total = energy.sum()
+    u, v = dx * dx - dy * dy, 2 * dx * dy
+    aligned = np.hypot(u.sum(), v.sum())
+    if not qr:
+        return aligned > 0.75 * total
+    if not total or aligned > 0.45 * total:
+        return False
+    # The module grid can be finer than the sampling step on small symbols.
+    return len(x) < 36 or abs(((u + 1j * v) ** 2 / (energy + 1)).sum()) > 0.3 * total
 
-    Returns:
-        Decoded text, symbology, corners and box in the input image's pixel coordinates.
 
-    Raises:
-        ImportError: if the optional code reader is missing.
-    """
-    try:
-        import zxingcpp as zx  # noqa: PLC0415
-    except ImportError as e:
-        raise ImportError("code reading requires uv sync --group ocr-symbols --inexact") from e
-
-    gray = image if image.mode == "L" else image.convert("L")
-    linear = (zx.Code128, zx.Code39, zx.Code93, zx.EAN8, zx.EAN13, zx.UPCE, zx.ITF)
-    # Downsampling can alias adjacent bars into a different, valid number.
-    found = zx.read_barcodes(gray, formats=(zx.QRCode, *linear), text_mode=zx.TextMode.Plain, try_downscale=False)
-    if all(code.format == zx.QRCode for code in found):
-        # Uneven lighting can hide thin bars. Retry only linear codes at
-        # full resolution after subtracting the local paper brightness.
-        size = tuple(max(1, round(n / 48)) for n in gray.size)
-        paper = gray.resize(size, Image.Resampling.BOX).resize(gray.size, Image.Resampling.BILINEAR)
-        normalized = ImageChops.subtract(gray, paper, offset=127)
-        found.extend(zx.read_barcodes(normalized, formats=linear, text_mode=zx.TextMode.Plain, try_downscale=False))
+def locate_codes(maps, gray, size, inverse=None):
+    # Fit the tightest rectangle over quarter-turn-equivalent axes. Using
+    # the long principal axis alone is unstable for square QR codes.
+    angles = np.deg2rad(np.arange(0, 90, 5))
+    axes = np.stack((np.cos(angles), np.sin(angles)))
+    normals = np.stack((-axes[1], axes[0]))
+    scale = 8 * np.array(size) / gray.shape[::-1]
     codes = []
-    for code in found:
-        if not code.text:
-            continue
-        p = code.position
-        quad = [(v.x, v.y) for v in (p.top_left, p.top_right, p.bottom_right, p.bottom_left)]
-        codes.append({
-            "symbology": code.format.name,
-            "payload": code.text,
-            "quad": quad,
-            "box": bounds(np.asarray(quad), gray.size),
-        })
+    for kind, plane in zip(("barcode", "qr"), maps, strict=True):
+        qr = kind == "qr"
+        active = np.flatnonzero(plane >= -1).astype(np.int32)
+        for group in native.components(active, plane.shape[::-1]):
+            if len(group) < 12:
+                continue
+            scores = plane.ravel()[group]
+            # A few letters can resemble a small symbol. Require stronger evidence.
+            minimum = 4.5 if len(group) < 64 else (2.5 if qr else 3)
+            if scores.max() < 6.5 or scores.mean() < minimum:
+                continue
+            # Weak cells bridge damage. Fit the outline to the stronger cells.
+            ids = np.asarray(group)[scores >= 0]
+            if len(ids) < 12:
+                continue
+            y, x = np.divmod(ids, plane.shape[1])
+            if not _code_edges(gray, x, y, qr):
+                continue
+            points = np.column_stack((x, y)) + 0.5
+            u, v = points @ axes, points @ normals
+            w, h = np.ptp(u, axis=0) + 1, np.ptp(v, axis=0) + 1
+            i = (w * h).argmin()
+            width, height = w[i], h[i]
+            if len(ids) < 0.5 * width * height or max(width, height) > (1.9 if qr else 10) * min(width, height):
+                continue
+            a, b = axes[:, i], normals[:, i]
+            center = a * (u[:, i].min() + u[:, i].max()) / 2 + b * (v[:, i].min() + v[:, i].max()) / 2
+            # Include a border of paper around the QR modules.
+            if qr:
+                width *= 1.18
+                height *= 1.18
+            dx, dy = a * width / 2, b * height / 2
+            quad = (center + np.array([-dx - dy, dx - dy, dx + dy, dy - dx])) * scale
+            if inverse is not None:
+                quad = project(quad, inverse)
+            quad = quad.clip(0, size)
+            codes.append({"kind": kind, "box": bounds(quad, size), "quad": quad.tolist()})
     return sorted(codes, key=lambda item: (item["box"][1], item["box"][0]))
 
 
@@ -556,7 +596,9 @@ def main():
     parser.add_argument("image", type=Path)
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--scan", action="store_true", help="correct paper shading, mild tilt and page perspective")
-    parser.add_argument("--codes", action="store_true", help="include decoded barcodes and QR codes in JSON")
+    parser.add_argument(
+        "--codes", action="store_true", help="require code localization and print JSON without --output"
+    )
     parser.add_argument("--body-only", action="store_true", help="omit running headers and footers in Markdown")
     parser.add_argument("--output", type=Path, help="write JSON with boxes, roles, text and Markdown")
     parser.add_argument("--threads", type=int, default=3)
@@ -574,10 +616,12 @@ def main():
 
         torch.set_num_threads(args.threads)
         ocr = DocumentOCR(args.checkpoint, args.device, scan=args.scan)
+    if args.codes and ocr.metadata["format"] < 4:
+        parser.error("--codes requires a format 4 checkpoint with a trained code head")
     with Image.open(args.image) as source:
         ImageOps.exif_transpose(source, in_place=True)
         image = source.convert("L")
-    lines, codes = ocr.read_with_codes(image) if args.codes else (ocr(image), [])
+    lines, codes = ocr.read_with_codes(image)
     result = {
         "width": image.width,
         "height": image.height,
@@ -590,7 +634,7 @@ def main():
         "text": "\n".join(line.text for line in lines),
         "markdown": markdown(lines, body_only=args.body_only),
     }
-    if args.codes:
+    if ocr.metadata["format"] >= 4:
         result["codes"] = codes
     if args.output:
         args.output.parent.mkdir(exist_ok=True, parents=True)

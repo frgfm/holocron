@@ -18,14 +18,14 @@ class DocumentOCR(CompactOCR):
 
     def __init__(self, path, device="cpu", *, scan=False):
         checkpoint = torch.load(path, map_location="cpu", weights_only=True)
-        if checkpoint.get("format") not in {2, 3} or tuple(checkpoint["roles"]) not in {ROLES, PRINT_ROLES}:
+        if checkpoint.get("format") not in {2, 3, 4} or tuple(checkpoint["roles"]) not in {ROLES, PRINT_ROLES}:
             raise ValueError("expected a compact document checkpoint")
         self.device = resolve_device(device)
         self.threads = torch.get_num_threads()
         self.scan = scan
         self.multiple = 4 if self.device.type == "cpu" else 128
-        mixed = checkpoint["format"] == 3
-        self.detector = MixedDetector() if mixed else line_detector()
+        mixed = checkpoint["format"] >= 3
+        self.detector = MixedDetector(codes=checkpoint["format"] == 4) if mixed else line_detector()
         if mixed:
             self.direction = direction_classifier()
             self.direction.load_state_dict(checkpoint.pop("direction"))

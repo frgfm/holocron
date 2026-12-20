@@ -8,22 +8,27 @@ import QuartzCore
 import Vision
 
 struct Barcode: Equatable {
-    let type, value: String
+    let isQR: Bool
     let path: CGPath
+    var type: String { isQR ? "QR code" : "Barcode" }
 
-    // Some Vision revisions report a single scan line for a linear barcode.
     func contains(_ point: CGPoint, padding: CGFloat) -> Bool {
         if path.contains(point) { return true }
         guard padding > 0 else { return false }
         return path.copy(strokingWithWidth: 2 * padding, lineCap: .round, lineJoin: .round, miterLimit: 1).contains(point)
     }
 
-    private static let types: [VNBarcodeSymbology: String] = [
-        .qr: "QR code", .code128: "Code 128", .code39: "Code 39", .code93: "Code 93",
-        .ean13: "EAN-13", .ean8: "EAN-8", .upce: "UPC-E", .itf14: "ITF-14",
-    ]
+    func cropRect(in image: CGImage) -> CGRect {
+        let box = path.boundingBox
+        let pad = 0.08 * max(box.width, box.height)
+        return box.insetBy(dx: -pad, dy: -pad).integral
+            .intersection(CGRect(x: 0, y: 0, width: image.width, height: image.height))
+    }
 
-    static func detect(_ image: CGImage) -> [Barcode] {
+    // Called only for a user-selected region. Keep adjacent symbols out of the result.
+    func decode(in image: CGImage) async -> String? {
+        let area = cropRect(in: image)
+        guard let crop = image.cropping(to: area) else { return nil }
         let request = VNDetectBarcodesRequest()
         #if targetEnvironment(simulator)
             // Simulator has no working GPU context for this request on iOS 18.
@@ -32,22 +37,15 @@ struct Barcode: Equatable {
                 request.setComputeDevice(cpu, for: .main)
             }
         #endif
-        request.symbologies = Array(types.keys)
-        // A failed code scan must not discard a valid transcript.
-        try? VNImageRequestHandler(cgImage: image).perform([request])
-        return (request.results ?? []).compactMap { code -> Barcode? in
-            guard let type = types[code.symbology], let value = code.payloadStringValue, !value.isEmpty else { return nil }
-            // Vision uses normalized coordinates measured from the lower left.
-            let path = CGMutablePath()
-            path.addLines(between: [code.topLeft, code.topRight, code.bottomRight, code.bottomLeft].map {
-                CGPoint(x: $0.x * CGFloat(image.width), y: (1 - $0.y) * CGFloat(image.height))
-            })
-            path.closeSubpath()
-            return Barcode(type: type, value: value, path: path)
-        }.sorted {
-            let a = $0.path.boundingBox, b = $1.path.boundingBox
-            return (a.minY, a.minX) < (b.minY, b.minX)
+        request.symbologies = isQR ? [.qr] : [.code128, .code39, .code93, .ean13, .ean8, .upce, .itf14]
+        try? VNImageRequestHandler(cgImage: crop).perform([request])
+        for code in request.results ?? [] {
+            let center = CGPoint(x: area.minX + code.boundingBox.midX * area.width,
+                                 y: area.maxY - code.boundingBox.midY * area.height)
+            guard path.contains(center), let value = code.payloadStringValue, !value.isEmpty else { continue }
+            return value
         }
+        return nil
     }
 }
 
@@ -99,21 +97,14 @@ actor Reader {
         try Task.checkCancellation()
         let start = CACurrentMediaTime()
         let upright = straighten ? try await engine.straighten(image) : image
-        async let symbols = Barcode.detect(upright)
-        var lines: [OCR.Line]
-        do {
-            lines = try await engine.recognize(upright)
-        } catch OCR.Failure.dense {
-            guard !(await symbols).isEmpty else { throw OCR.Failure.dense }
-            lines = []
-        }
-        let codes = await symbols
+        let (detected, codes) = try await engine.recognize(upright)
+        var lines = detected
         try Task.checkCancellation()
         // Bars can look like punctuation. Keep the printed caption outside the code.
         if !codes.isEmpty {
             lines.removeAll { line in
                 let center = CGPoint(x: line.box.midX, y: line.box.midY)
-                // Guard bars can extend beyond the decoded rectangle.
+                // Guard bars can extend beyond the main symbol.
                 let marks = !line.text.contains { $0.isLetter || $0.isNumber }
                 return codes.contains { code in
                     let box = code.path.boundingBox

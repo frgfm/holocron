@@ -196,7 +196,7 @@ extension OCR {
             for i in 0 ..< count {
                 candidates[start + i].thumbnail(&x, at: i * 1536)
             }
-            let raw = try await predict(direction, ["images": tensor(x, [count, 1, 16, 96])], "logits")[0]
+            let raw = try await predict(direction, ["images": tensor(x, [count, 1, 16, 96])], ["logits"])[0]
             guard raw.count == 5 * count else { throw Failure.model }
             for i in 0 ..< count {
                 logits.append(Array(raw[5 * i ..< (5 * i + 5)]))
@@ -251,9 +251,9 @@ extension OCR {
             guard ids.count > 1, let k = ids.max(by: { joined[$0].width < joined[$1].width }),
                   abs(joined[k].axis.y) < 0.07, joined[k].width < b.width * 0.85,
                   ids.allSatisfy({ i in
-                    let r = joined[i]
-                    return !used.contains(i) && r.height > b.height * 0.6 && r.height < b.height * 1.5 &&
-                        (abs(r.axis.y) < 0.12 || r.width < 1.5 * b.height)
+                      let r = joined[i]
+                      return !used.contains(i) && r.height > b.height * 0.6 && r.height < b.height * 1.5 &&
+                          (abs(r.axis.y) < 0.12 || r.width < 1.5 * b.height)
                   }) else { continue }
             joined[k] = Region(center: Vec(b.midX, b.midY), x: Vec(b.width / 2, 0), y: Vec(0, b.height / 2))
             used.formUnion(ids.filter { $0 != k })

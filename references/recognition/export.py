@@ -71,7 +71,7 @@ def export(checkpoint, output, corpus=None):
     if output.exists() or output.is_symlink():
         raise FileExistsError(output)
     net = DocumentOCR(checkpoint)
-    if net.metadata["format"] == 3 and corpus is not None:
+    if net.metadata["format"] >= 3 and corpus is not None:
         raise ValueError("export the mixed detector in full precision without --corpus")
     samples = {}
     if corpus is not None:
@@ -88,7 +88,7 @@ def export(checkpoint, output, corpus=None):
         ),
         "layout": ({"lines": torch.zeros(3, 10)}, {"lines": {0: "count"}}),
     }
-    if net.metadata["format"] == 3:
+    if net.metadata["format"] >= 3:
         inputs["direction"] = ({"images": torch.zeros(2, 1, 16, 96)}, {"images": {0: "batch"}})
     with TemporaryDirectory(dir=output.parent) as tmp:
         bundle = Path(tmp) / "bundle"
@@ -103,6 +103,9 @@ def export(checkpoint, output, corpus=None):
                 dynamo=False,
                 opset_version=20,
                 input_names=list(example),
+                output_names=["regions", "oriented", "codes"]
+                if name == "detector" and net.metadata["format"] == 4
+                else None,
                 dynamic_axes=axes,
             )
             if name in samples:

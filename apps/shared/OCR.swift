@@ -3,6 +3,7 @@ import CoreGraphics
 import CoreImage
 import CoreML
 import Foundation
+import simd
 import Vision
 
 struct OCR {
@@ -38,6 +39,7 @@ struct OCR {
     private static let edge = 1536
     private static let bandHeight = 384
     private let detectors: [MLModel]
+    private let detectorOutputs: [String]
     private let reader, layout: MLModel
     let direction: MLModel?
     let sceneOrder: [Double]
@@ -56,12 +58,13 @@ struct OCR {
             from: Data(contentsOf: directory.appendingPathComponent("ocr.json"))
         )
         let format = info.format ?? 2
-        guard (2 ... 3).contains(format), !info.alphabet.isEmpty, !info.roles.isEmpty else { throw Failure.model }
+        guard (2 ... 4).contains(format), !info.alphabet.isEmpty, !info.roles.isEmpty else { throw Failure.model }
         alphabet = Array(info.alphabet)
         roles = info.roles
         sceneOrder = info.scene_order ?? []
         guard sceneOrder.isEmpty || sceneOrder.count == 16 else { throw Failure.model }
-        direction = format == 3 ? try await load("direction") : nil
+        detectorOutputs = Array(["regions", "oriented", "codes"].prefix(format - 1))
+        direction = format >= 3 ? try await load("direction") : nil
         // Each instance reuses its band's shape across frames. All share the
         // same compiled weights on disk.
         async let lines = load("reader")
@@ -79,7 +82,7 @@ struct OCR {
     }
 
     func predict(_ model: MLModel, _ inputs: [String: MLMultiArray],
-                 _ names: String...) async throws -> [[Float]]
+                 _ names: [String]) async throws -> [[Float]]
     {
         try Task.checkCancellation()
         let result = try await model.prediction(from: MLDictionaryFeatureProvider(dictionary: inputs))
@@ -241,8 +244,10 @@ struct OCR {
 
     private static let ink: [Float] = (0 ... 255).map { 1 - Float($0) / 255 }
 
-    private func detect(_ image: CGImage) async throws -> ([CGRect], [Region]) {
-        let scale = Double(Self.edge) / Double(max(image.width, image.height))
+    private func detect(_ image: CGImage, edge: Int) async throws
+        -> (w: Int, h: Int, normal: [Float], angled: [Float], codes: [Barcode])
+    {
+        let scale = Double(edge) / Double(max(image.width, image.height))
         let w = max(1, Int((Double(image.width) * scale).rounded()))
         let h = max(1, Int((Double(image.height) * scale).rounded()))
         let width = (w + 7) / 8 * 8, height = (h + 7) / 8 * 8
@@ -268,14 +273,13 @@ struct OCR {
                 }
             }
             let model = detectors[band.lowerBound / Self.bandHeight]
-            let output = direction == nil
-                ? try await predict(model, ["images": input], "regions")
-                : try await predict(model, ["images": input], "regions", "oriented")
-            guard output[0].count == 3 * width * rows.count,
-                  output.count == 1 || output[1].count == width * rows.count else { throw Failure.model }
+            let output = try await predict(model, ["images": input], detectorOutputs)
+            let area = width * rows.count
+            guard output[0].count == 3 * area, output.count < 2 || output[1].count == area,
+                  output.count < 3 || output[2].count == area / 32 else { throw Failure.model }
             return (rows, output)
         }
-        // Both maps must span the full page before following a vertical line.
+        // Join bands before grouping lines or symbols that cross a seam.
         func assemble(_ key: Int, _ step: Int, _ channels: Int) -> [Float] {
             let area = width * height / (step * step)
             var map = [Float](repeating: 0, count: channels * area)
@@ -289,24 +293,129 @@ struct OCR {
             }
             return map
         }
-        var map = assemble(0, 1, 3)
-        var extra = direction == nil ? [] : assemble(1, 2, 4)
-        let horizontal = try components(&map, stride: width, width: w, height: h,
-                                        threshold: -1.1, peak: 2.2, minimum: 9)
-        let others: [Component]
-        do {
-            others = extra.isEmpty ? [] : try components(
-                &extra, stride: width / 2, width: (w + 1) / 2, height: (h + 1) / 2,
-                threshold: -1.05, peak: 2.1, minimum: 3
-            )
-        } catch Failure.dense where !horizontal.isEmpty {
-            // Crosshatching can overwhelm the angled branch on an otherwise readable page.
-            others = []
-        }
         let sx = Double(image.width) / Double(w), sy = Double(image.height) / Double(h)
-        let geometry = extra
-        async let candidates = angled(others, data: geometry, stride: width / 2, scale: Vec(sx, sy))
-        return try await (boxes(horizontal, map, stride: width, sx: sx, sy: sy, image: image), candidates)
+        let codes = detectorOutputs.count == 3
+            ? try locateCodes(assemble(2, 8, 2), stride: width / 8, scale: Vec(8 * sx, 8 * sy), image: image, gray: gray, width: w) : []
+        if edge < Self.edge { return (w, h, [], [], codes) }
+        return (w, h, assemble(0, 1, 3), direction == nil ? [] : assemble(1, 2, 4), codes)
+    }
+
+    func recognize(_ image: CGImage) async throws -> ([Line], [Barcode]) {
+        async let source = pixels(image, width: image.width, height: image.height)
+        var maps = try await detect(image, edge: Self.edge)
+        let w = maps.w, h = maps.h, width = (w + 7) / 8 * 8
+        let sx = Double(image.width) / Double(w), sy = Double(image.height) / Double(h)
+        // Upsampling small photos can blur wide bars. Check a thumbnail
+        // alongside transcription on a miss, keeping the original text maps.
+        let found = maps.codes
+        let retry = detectorOutputs.count == 3 && found.isEmpty && max(image.width, image.height) <= 768
+        async let codes = retry ? detect(image, edge: 320).codes : found
+        do {
+            let horizontal = try components(&maps.normal, stride: width, width: w, height: h,
+                                            threshold: -1.1, peak: 2.2, minimum: 9)
+            let others: [Component]
+            do {
+                others = maps.angled.isEmpty ? [] : try components(
+                    &maps.angled, stride: width / 2, width: (w + 1) / 2, height: (h + 1) / 2,
+                    threshold: -1.05, peak: 2.1, minimum: 3
+                )
+            } catch Failure.dense where !horizontal.isEmpty {
+                // Crosshatching can overwhelm the angled branch on an otherwise readable page.
+                others = []
+            }
+            let geometry = maps.angled
+            async let candidates = angled(others, data: geometry, stride: width / 2, scale: Vec(sx, sy))
+            let normal = try await boxes(horizontal, maps.normal, stride: width, sx: sx, sy: sy, image: image)
+            return try await (transcribe(image, source, normal, candidates), codes)
+        } catch Failure.dense {
+            // Excessive text proposals should not discard a valid code region.
+            let symbols = try await codes
+            guard !symbols.isEmpty else { throw Failure.dense }
+            return ([], symbols)
+        }
+    }
+
+    // Double the gradient angle to combine opposite edges, then double
+    // it again to check the two perpendicular axes of a QR grid.
+    private func codeEdges(_ ids: [Int], _ cols: Int, _ gray: [UInt8], _ width: Int, qr: Bool) -> Bool {
+        var axis = Vec.zero, grid = Vec.zero, total = 0.0
+        let height = gray.count / width
+        for id in ids {
+            let x = 8 * (id % cols), y = 8 * (id / cols)
+            for row in stride(from: y + 1, to: min(y + 8, height - 1), by: 2) {
+                for col in stride(from: x + 1, to: min(x + 8, width - 1), by: 2) {
+                    let i = row * width + col
+                    let a = Double(gray[i + 1]) - Double(gray[i - 1])
+                    let b = Double(gray[i + width]) - Double(gray[i - width])
+                    let energy = a * a + b * b
+                    let u = a * a - b * b, v = 2 * a * b
+                    total += energy
+                    axis += Vec(u, v)
+                    if qr { grid += Vec(u * u - v * v, 2 * u * v) / (energy + 1) }
+                }
+            }
+        }
+        if !qr { return length(axis) > 0.75 * total }
+        return total > 0 && length(axis) <= 0.45 * total && (ids.count < 36 || length(grid) > 0.3 * total)
+    }
+
+    // A square QR code has no stable principal axis. Find the smallest
+    // enclosing rectangle over the distinct orientations in a quarter turn.
+    private func locateCodes(_ maps: [Float], stride: Int, scale: Vec, image: CGImage,
+                             gray: [UInt8], width: Int) throws -> [Barcode]
+    {
+        let area = maps.count / 2
+        var results = [Barcode]()
+        for k in 0 ..< 2 {
+            let scores = Array(maps[k * area ..< (k + 1) * area])
+            var mask = scores
+            let groups = try components(&mask, stride: stride, width: stride, height: area / stride,
+                                        threshold: -1, peak: 6.5, minimum: 12)
+            for group in groups {
+                let all = group.pixels
+                // A few letters can resemble a small symbol. Require stronger evidence.
+                let minimum: Float = all.count < 64 ? 4.5 : (k == 1 ? 2.5 : 3)
+                guard all.reduce(Float.zero, { $0 + scores[$1] }) >= minimum * Float(all.count) else { continue }
+                // Weak cells bridge damage. Fit the outline to the stronger cells.
+                let ids = all.filter { scores[$0] >= 0 }
+                guard ids.count >= 12, codeEdges(ids, stride, gray, width, qr: k == 1) else { continue }
+                let points = ids.map { Vec(Double($0 % stride) + 0.5, Double($0 / stride) + 0.5) }
+                var best = Double.infinity, region = Region(center: .zero, x: .zero, y: .zero)
+                for angle in Swift.stride(from: 0.0, to: 90.0, by: 5) {
+                    let a = angle * .pi / 180
+                    let u = Vec(cos(a), sin(a)), v = Vec(-u.y, u.x)
+                    var lo = Vec(repeating: Double.infinity), hi = -lo
+                    for p in points {
+                        let projected = Vec(dot(p, u), dot(p, v))
+                        lo = simd_min(lo, projected); hi = simd_max(hi, projected)
+                    }
+                    let span = hi - lo + 1, mid = (hi + lo) / 2
+                    if span.x * span.y < best {
+                        best = span.x * span.y
+                        region = Region(center: mid.x * u + mid.y * v, x: u * (span.x / 2), y: v * (span.y / 2))
+                    }
+                }
+                guard Double(ids.count) >= 0.5 * best else { continue }
+                let w = region.width, h = region.height
+                if max(w, h) > (k == 1 ? 1.9 : 10) * min(w, h) { continue }
+                let x = region.x * (k == 1 ? 1.18 : 1)
+                let y = region.y * (k == 1 ? 1.18 : 1)
+                let c = region.center
+                let path = CGMutablePath()
+                let corners: [Vec] = [c - x - y, c + x - y, c + x + y, c - x + y]
+                for p in corners {
+                    let pt = CGPoint(x: min(Double(image.width), max(0, p.x * scale.x)),
+                                     y: min(Double(image.height), max(0, p.y * scale.y)))
+                    if path.isEmpty { path.move(to: pt) } else { path.addLine(to: pt) }
+                }
+                path.closeSubpath()
+                results.append(Barcode(isQR: k == 1, path: path))
+            }
+        }
+        return results.sorted {
+            let a = $0.path.boundingBox, b = $1.path.boundingBox
+            return (a.minY, a.minX) < (b.minY, b.minX)
+        }
     }
 
     typealias Component = (left: Int, right: Int, pixels: [Int])
@@ -581,7 +690,7 @@ struct OCR {
             let logits = try await predict(reader, [
                 "images": tensor(buffer, [batch.count, 1, 32, pitch]),
                 "lengths": tensor(lengths, [batch.count]),
-            ], "logp")[0]
+            ], ["logp"])[0]
             guard logits.count == pitch / 4 * batch.count * classes else { throw Failure.model }
             return batch.enumerated().compactMap { j, id -> (Int, Line)? in
                 var last = 0, text = "", confidence: Float = 0, spaces = [Int]()
@@ -647,7 +756,7 @@ struct OCR {
                 try Task.checkCancellation()
                 let ids = lines.indices.filter { $0 % groups == i || $0 % groups == j }
                 let x = try tensor(ids.flatMap { features[$0] }, [ids.count, 10])
-                let output = try await predict(layout, ["lines": x], "roles", "scores")
+                let output = try await predict(layout, ["lines": x], ["roles", "scores"])
                 guard output[0].count == ids.count * roles.count,
                       output[1].count == ids.count * ids.count else { throw Failure.model }
                 for (a, row) in ids.enumerated() {
@@ -691,12 +800,9 @@ struct OCR {
         return try await read(crops).compactMap { $0 }.filter { $0.confidence >= 0.7 }
     }
 
-    func recognize(_ image: CGImage) async throws -> [Line] {
-        async let source = pixels(image, width: image.width, height: image.height)
-        let (boxes, regions) = try await detect(image)
+    private func transcribe(_ image: CGImage, _ page: [UInt8], _ boxes: [CGRect], _ regions: [Region]) async throws -> [Line] {
         let size = CGSize(width: image.width, height: image.height)
         let initial = joined(boxes, image)
-        let page = try await source
         // On dense, mostly upright pages the reader can start while we check
         // directions. Rebuild its batches if any boxes were removed.
         let overlap = initial.count >= 32 && !regions.isEmpty &&

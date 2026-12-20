@@ -21,26 +21,29 @@ uv run --no-sync python -m references.recognition.runtime "$sample" "$sample/pag
 
 The command prints Markdown and saves ordered text, boxes, roles and table coordinates. Use `--body-only` to omit running headers and footers in Markdown. The JSON `text` and `lines` always retain the complete transcript. Omit `--scan` on upright digital images.
 
-In Python, call `CompactOCR(directory, scan=True)` from `references.recognition.runtime` on a Pillow image. To use a PyTorch checkpoint, pass `ocr.pth` to the same command or load `DocumentOCR` from `references.recognition.ocr`. The CPU reader loads format 2 and experimental format 3 checkpoints. For the original format 1 experiments, use the [archived training and inference instructions](https://github.com/frgfm/Holocron/blob/915b003332c382a05b67497c9c6838a96e9ca547/references/recognition/DOCUMENTS.md) with that revision.
+In Python, call `CompactOCR(directory, scan=True)` from `references.recognition.runtime` on a Pillow image. To use a PyTorch checkpoint, pass `ocr.pth` to the same command or load `DocumentOCR` from `references.recognition.ocr`. The CPU reader loads formats 2, 3 and 4. For the original format 1 experiments, use the [archived training and inference instructions](https://github.com/frgfm/Holocron/blob/915b003332c382a05b67497c9c6838a96e9ca547/references/recognition/DOCUMENTS.md) with that revision.
 
-### Read barcodes and QR codes
+### Locate barcodes and QR codes
 
-The [iPhone app](../../apps/ios/README.md#barcodes-and-qr-codes) uses Vision. On CPU, add the existing optional ZXing-C++ dependency and pass `--codes`. With the sample model from [Read a page](#read-a-page), run
+The [iPhone app](../../apps/ios/README.md#barcodes-and-qr-codes) includes the format 4 detector. It predicts one mask for linear barcodes and one for QR codes in the same pass as text. The reader groups neighboring cells, checks the directions of the printed edges and fits a rotated rectangle. It can outline a damaged code even when a decoder cannot read its value. Tap **Read code** to ask Apple Vision to decode just that crop.
+
+On images up to 768 pixels on the long side, enlarging the page for text recognition can blur wide bars. If the first pass finds no code, the same detector checks a 320-pixel thumbnail. The transcript still uses the original text detections.
+
+On CPU, use the [format 4 training and export recipe](#mixed-directions) below. The published v0.1.0 weights and format 3 checkpoints lack the code head. With the new ONNX bundle, run
 
 ```sh
-uv sync --locked --only-group ocr-runtime --only-group ocr-symbols --python 3.11
-uv run --no-sync python -m references.recognition.runtime "$sample" apps/shared/Codes.png --codes --output page.json
-jq -r '.codes[] | [.symbology, .payload] | @tsv' page.json
+uv run --no-sync python -m references.recognition.runtime checkpoints/ocr/mixed/fp32 apps/shared/Codes.png --codes --output page.json
+jq -r '.codes[].kind' page.json
 ```
 
 ```text
-QRCode  LOT-FG8VCVG4X
-EAN13   9359076466588
+qr
+barcode
 ```
 
-Each entry includes a pixel `box` and four corners in `quad` on the input after EXIF orientation. Printed captions stay in the transcript. Decoded values stay in `codes`, including repeated values at different locations. Without `--output`, `--codes` prints JSON. Omit `--codes` for the original OCR output and dependencies.
+Format 4 always includes `codes` in saved JSON. Each entry has a `kind`, an enclosing pixel `box` and four corners in `quad` after EXIF orientation. Printed captions stay in the transcript. The model never reads encoded values. Use `--codes` to require this capability and print JSON when you omit `--output`.
 
-In Python, `reader.read_with_codes(image)` returns `(lines, codes)`. Call `read_codes(image)` from `references.recognition.runtime` for codes alone without model weights. Both accept a Pillow image. Unreadable symbols have no entry. Check values before using them.
+In Python, `reader.read_with_codes(image)` returns `(lines, codes)`. Older models return an empty code list. ONNX inference needs only the `ocr-runtime` group.
 
 ## Train an invoice reader for iPhone
 
@@ -95,15 +98,17 @@ python -m synthetic.documents "${fonts[@]}" --renderers rust pillow --layouts la
 python -m references.recognition.train_mixed "$run/v2/release/ocr.pth" \
   --documents "$run/v2/rust/pages.jsonl" --scenes "$mix/train/pages.jsonl" --font-dir "$run/engine/fonts" \
   --synth-ocr "$run/v2/train/pages.jsonl" --reserve "$run/pleias-dev/pages.jsonl" \
-  "$run/pleias/pages.jsonl" "$run/v2/test/pages.jsonl" --output-dir "$mix/model"
+  "$run/pleias/pages.jsonl" "$run/v2/test/pages.jsonl" --code-steps 17200 --output-dir "$mix/model"
 python -m references.recognition.export "$mix/model/ocr.pth" "$mix/fp32"
 python -m references.recognition.evaluate_document "$mix/fp32" --scan \
   --jsonl "$mix/held/pages.jsonl" --output "$mix/results.json"
 ```
 
-Omit `--synth-ocr` and `--reserve` together to use only local pages for this stage. Try `--detector-steps 2 --direction-steps 2` to check the workflow. Use a new directory for each run. Format 3 supports full-precision ONNX export. Omit the format 2 calibration flag `--corpus`.
+Omit `--synth-ocr` and `--reserve` together to use only local pages for this stage. Try `--detector-steps 2 --direction-steps 2 --code-steps 2` to check the workflow. Use a new directory for each run. Formats 3 and 4 support full-precision ONNX export. Omit the format 2 calibration flag `--corpus`.
 
-The bundled format 3 model has 319,981 parameters, including the 16 weights for ordering mixed lines. To export your checkpoint for iPhone, run the following on Apple Silicon. The exporter checks both detector outputs and several batch sizes against PyTorch.
+Omit `--code-steps` to stop at format 3. To add code localization to an existing format 3 model, pass its `ocr.pth` in place of the format 2 input and specify `--code-steps`. The trainer skips the orientation stage and freezes all previous weights. The two masks add 17,538 parameters to the 319,981-parameter model. [Training crops](../../synthetic/README.md#mixed-directions-and-graphics) include partially erased symbols and ruled tables.
+
+To export your checkpoint for iPhone, run the following on Apple Silicon. The exporter checks every detector output and several batch sizes against PyTorch.
 
 ```sh
 uv sync --locked --group ocr --extra coreml --inexact
@@ -112,11 +117,11 @@ python -m references.recognition.export_coreml "$mix/model/ocr.pth" "$mix/coreml
 
 Replace the contents of [`apps/shared/Models`](../../apps/shared/Models/) with the four exported packages and `ocr.json`. Regenerate the Xcode project and rebuild. The app also accepts the three-package format 2 export for upright print.
 
-On a mixed page, the JSON `quad` follows the reading direction and `box` encloses it. `angle` gives the clockwise rotation in degrees after applying `mirrored`. The evaluator matches quadrilaterals at 50% intersection over union. `exact_line_recall` requires both a match and an exact transcript. `direction_accuracy` checks the reflection and a 15° tolerance among matched lines. `region/` scores compare the text inside each annotated region, including empty graphics where any predicted text is an error. They do not measure code decoding or graphic detection.
+On a mixed page, the JSON `quad` follows the reading direction and `box` encloses it. `angle` gives the clockwise rotation in degrees after applying `mirrored`. The evaluator matches quadrilaterals at 50% intersection over union. `exact_line_recall` requires both a match and an exact transcript. `direction_accuracy` checks the reflection and a 15° tolerance among matched lines. `region/` scores compare the text inside each annotated region, including empty graphics where any predicted text is an error. The separate `code/barcode` and `code/qr` scores measure precision and recall with one-to-one matches of the same type at 50% intersection over union. No payload is required.
 
 ### Mixed-direction results
 
-We compared both full-precision ONNX models on the same images with `--scan`. Page character error rate (CER) includes omissions and reading order. Lower is better.
+We compared the upright (format 2) and mixed (format 3) full-precision ONNX models on the same images with `--scan`. Page character error rate (CER) includes omissions and reading order. Lower is better.
 
 | Synthetic images | Upright CER | Mixed CER |
 |---|---:|---:|
@@ -128,10 +133,16 @@ We compared both full-precision ONNX models on the same images with `--scan`. Pa
 
 The 384 images use 96 sources, two renderers, two capture conditions and 13 held-out font families. The model found 8,167 of 8,300 lines and read 7,674 exactly. We adjusted postprocessing after reviewing errors. These are regression checks. They do not measure real camera accuracy. See the [iPhone measurements](../../apps/ios/README.md#scan-text) for the latency cost.
 
+### Code localization results
+
+The format 4 ONNX model matched all 384 codes on those images. On 64 additional dispatch sheets rendered three ways (Rust, seed 2721492, clean, photo and scan), it matched 192 of 192 barcodes and 191 of 192 QR codes. Neither set produced extra boxes. All 933 synthetic pages without codes kept the same transcript as format 3. These checks used `--scan`.
+
+Small or blurred labels can be missed. Nearby QR codes can merge on patterned backgrounds. Test on representative photos and check the outline before relying on a crop.
+
 ## Next steps
 
 1. **Camera evaluation.** Check mixed directions on real photos and live frames. Measure short labels, plates, word positions and reading order separately.
-2. **Barcodes and QR codes.** Measure exact values and missed codes on real packaging under glare, motion blur and steep angles.
+2. **Barcodes and QR codes.** Measure missed and false detections on real packaging under glare, motion blur and steep angles. Check optional decoding separately.
 3. **Graphic localization.** Detect logos, icons, charts and figures. Measure location and class separately from brand identification and chart data extraction. Keep printed titles, axes and captions in the transcript.
 4. **Handwriting, later.** Start with synthetic handwritten notes alongside print. Measure recognition errors on held-out writing styles separately from the printed-text results.
 

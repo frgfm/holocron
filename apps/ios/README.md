@@ -6,7 +6,7 @@ and bundle it with the same SwiftUI app. The app has no server, API key, Python 
 
 ## Run the app
 
-Keep `apps/ios` and [`apps/shared`](../shared/) together. XcodeGen includes the shared Swift reader and [Core ML models](../shared/Models/) in the app. The 319,981-parameter model learned from synthetic English and French print. The [metadata](../shared/Models/ocr.json) records its checkpoint hash and alphabet. No download or training is needed.
+Keep `apps/ios` and [`apps/shared`](../shared/) together. XcodeGen includes the shared Swift reader and [Core ML models](../shared/Models/) in the app. The 337,519-parameter model learned from synthetic print and codes. The [metadata](../shared/Models/ocr.json) records its checkpoint hash and alphabet. No download or training is needed.
 
 On a Mac with Xcode and XcodeGen, run these commands from the repository root.
 
@@ -33,17 +33,17 @@ On **Page**, tap or drag over a line and use **Copy line**. Tap empty space to c
 
 ### Barcodes and QR codes
 
-Tap **Holocron → Try barcodes and QR**. The sample contains a QR code with `LOT-FG8VCVG4X` and an EAN-13 barcode with `9359076466588`. Tap an outline to inspect or copy the value. In **Live**, center a code and pause to review it.
+Take a photo, choose an image from **Photos**, pause **Live**, or tap **Holocron → Try barcodes and QR**. The same Core ML detector finds text, linear barcodes and QR codes. The **Codes** tab lists each region with a thumbnail. Select one to see it on the page, or tap its outline directly.
 
-**Codes** appears when Vision decodes a value. Tap a row to locate it on the page, or copy all values, one per line. The app treats URLs as plain text and never opens them. **Text** keeps printed captions separate from encoded values. An unreadable symbol has no entry. Move closer or use **Photo** for fine bars.
+Tap **Read code** to send just the selected crop to Apple Vision on device. The example contains a QR code with `LOT-FG8VCVG4X` and an EAN-13 barcode with `9359076466588`. You can copy a value as plain text. The app never opens URLs. If decoding fails, the region remains visible. **Text** includes printed captions and omits encoded values.
 
-Vision runs alongside OCR on the same image. It checks QR, EAN-8, EAN-13, UPC-E, Code 39, Code 93, Code 128 and ITF-14. Simulator uses a CPU-compatible Vision revision and can show a scan line across a barcode.
+On a small image (up to 768 pixels on the long side), the app checks a thumbnail if it found no codes. This runs alongside text recognition and helps with blurred bars. Neighboring codes on patterned labels can still merge into one outline.
 
 ### Timing and layout
 
 Word positions are estimates. The reader locates spaces as it decodes each line, refines the gaps against the image and maps them back to page coordinates. The Text tab uses an in-memory PDF with selectable system type. It keeps the space occupied by figures and images empty. Opening Text requires no additional OCR pass.
 
-Live accepts at most five frames per second, skipping frames while the model is busy. It uses up to 1,920 pixels on the long side and skips tilt correction to keep highlights aligned with the preview. Hold the phone steady and level. The timer includes page correction, OCR and code reading. It excludes capture, image decoding, model loading and display. Check names, amounts, accents and punctuation against the original.
+Live accepts at most five frames per second, skipping frames while the model is busy. It uses up to 1,920 pixels on the long side and skips tilt correction to keep highlights aligned with the preview. Hold the phone steady and level. The timer includes page correction, OCR and code localization. It excludes capture, image decoding, model loading, display and optional code reading. Check names, amounts, accents and punctuation against the original.
 
 The app runs all four Core ML models on CPU. Before barcode support, 22 images scanned twice after warm-up on an iPhone 13 mini took a median of 116 ms on CPU. Allowing the Neural Engine for the detector took 113 ms and allowing the GPU took 139 ms. All three produced identical transcripts. These measurements use stored images and exclude camera capture.
 
@@ -61,17 +61,17 @@ uv sync --locked --group ocr --extra coreml --inexact
   checkpoints/ocr/mixed/model/ocr.pth checkpoints/ocr/mixed/coreml
 ```
 
-The [mixed training recipe](../../references/recognition/COMPACT.md#mixed-directions) produces a format 3 checkpoint. A format 2 checkpoint omits the direction classifier and reads upright print. Regenerate the project after switching formats.
+The [mixed training recipe](../../references/recognition/COMPACT.md#mixed-directions) produces format 4 with the code head. Format 3 reads mixed directions. Format 2 reads upright print. Regenerate the project after switching formats.
 
 ## Model interface
 
 The models are [flexible-shape ML Programs](https://apple.github.io/coremltools/docs-guides/source/flexible-inputs.html). Convolutions use FP16 computation with 8-bit compressed weights on eligible layers. Layout uses FP32. Inputs and outputs use Float32 except for the reader lengths.
 
-The reader's batch normalization is folded into the exported convolutions. Padding to multiples of eight lets the detector combine matching feature maps directly. Each of the four overlapping bands has a separate Core ML instance, all loaded from the same package. The app joins the bands before finding connected lines, processes independent crops and batches concurrently, and restores the original indices before predicting reading order.
+The reader's batch normalization is folded into the exported convolutions. Padding to multiples of eight lets the detector combine matching feature maps directly. Each of the four overlapping bands has a separate Core ML instance, all loaded from the same package. The app joins the bands before finding connected lines and codes, processes independent crops and batches concurrently, and restores the original indices before predicting reading order.
 
 | Package | Inputs | Outputs |
 |---|---|---|
-| detector | `images` [1,1,H,W], multiples of 8 through 1536, paper 0 and ink 1 | `regions` [1,3,H,W] for upright lines and `oriented` [1,4,H/2,W/2] for line centers, height and axis |
+| detector | `images` [1,1,H,W], multiples of 8 through 1536, paper 0 and ink 1 | `regions` [1,3,H,W] for upright lines, `oriented` [1,4,H/2,W/2] for line centers, height and axis, and `codes` [1,2,H/8,W/8] for barcodes and QR codes |
 | direction | `images` [B,1,16,96], B up to 128, normalized ink | `logits` [B,5] for four axis flips or non-text |
 | reader | `images` [B,1,32,W], B up to 16, W a multiple of 4 through 4104, paper +1 and ink −1. `lengths` [B] Int32 in frames | `logp` [W/4,B,173] with CTC blank at index 0 |
 | layout | `lines` [N,10], 1–512 lines, normalized boxes and six text statistics | `roles` [N,5] and `scores` [N,N] |

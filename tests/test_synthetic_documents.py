@@ -1,5 +1,6 @@
 import json
 import random
+from importlib.util import find_spec
 from pathlib import Path
 
 import holocron_print as native
@@ -13,7 +14,7 @@ from references.recognition.data import inspect_fonts
 from references.recognition.documents import DOCUMENT_ALPHABET
 from references.recognition.evaluate_document import external_pages
 from references.recognition.ocr import DocumentOCR
-from references.recognition.runtime import CompactOCR, read_codes, rectified_strip
+from references.recognition.runtime import CompactOCR, rectified_strip
 from references.recognition.synth_ocr import training_records
 from synthetic.documents import __main__ as exporter
 from synthetic.documents.audit import audit, check_geometry, check_text
@@ -96,7 +97,7 @@ def test_local_orientation_preserves_glyphs_and_edges(records, renderer):
 
 
 def test_dispatch_separates_graphics_and_captions(records):
-    pytest.importorskip("zxingcpp")
+    zx = pytest.importorskip("zxingcpp")
     for image, row in variants(
         records, 110, 4, layouts=("dispatch",), renderers=("rust",), captures=("clean", "photo"), detail="word"
     ):
@@ -106,32 +107,11 @@ def test_dispatch_separates_graphics_and_captions(records):
         codes = [item for item in row["regions"] if "payload" in item]
         assert len(codes) == 2
         if row["capture"] == "clean":
-            decoded = read_codes(image)
-            assert [(c["symbology"], c["payload"]) for c in decoded] == [
-                (r.get("symbology", "QRCode"), r["payload"]) for r in codes
-            ]
-            for hit, ref in zip(decoded, codes, strict=True):
-                x, y, right, bottom = ref["source_box"]
-                cx, cy = np.mean(hit["quad"], axis=0)
-                assert x < cx < right
-                assert y < cy < bottom
+            for ref in codes:
+                assert zx.read_barcode(image.crop(ref["source_box"])).text == ref["payload"]
         for line in row["lines"]:
             if line["kind"] in {"tick", "axis", "plate"}:
                 assert row["regions"][line["region"]]["kind"] == ("plate" if line["kind"] == "plate" else "chart")
-
-
-def test_codes_keep_duplicate_values_and_rotated_positions():
-    zx = pytest.importorskip("zxingcpp")
-    value = "  Quai 5 / Zürich\n"
-    pixels = zx.write_barcode_to_image(zx.create_barcode(value, zx.QRCode), scale=5)
-    symbol = Image.fromarray(np.asarray(pixels))
-    page = Image.new("L", (600, 300), 255)
-    assert read_codes(page) == []
-    for x in (50, 350):
-        page.paste(symbol, (x, 50))
-    codes = read_codes(page.transpose(Image.Transpose.ROTATE_90))
-    assert [code["payload"] for code in codes] == [value, value]
-    assert codes[0]["box"][3] < 300 < codes[1]["box"][1]
 
 
 def _export_splits(records, tmp_path):
@@ -262,6 +242,28 @@ def _check_mixed(base, train, fonts, records, root, engine):
     bundle = root / "cpu"
     with pytest.raises(ValueError, match="full precision"):
         export.export(target / "ocr.pth", bundle, corpus=train)
+    _check_export(mixed, target, bundle)
+    if find_spec("zxingcpp") is not None:
+        coded = root / "localized"
+        train_mixed.main(
+            train_mixed.get_parser().parse_args([
+                str(target / "ocr.pth"),
+                f"--documents={train}",
+                f"--scenes={scenes / 'pages.jsonl'}",
+                "--code-steps=2",
+                "--threads=1",
+                f"--output-dir={coded}",
+            ])
+        )
+        extended = DocumentOCR(coded / "ocr.pth")
+        assert extended.metadata["format"] == 4
+        assert sum(extended.metadata["parameters"].values()) < 350000
+        for key, tensor in mixed.detector.state_dict().items():
+            np.testing.assert_array_equal(tensor.numpy(), extended.detector.state_dict()[key].numpy())
+        _check_export(extended, coded, root / "cpu-codes")
+
+
+def _check_export(mixed, target, bundle):
     export.export(target / "ocr.pth", bundle)
     cpu = CompactOCR(bundle)
     for name, shape in (("detector", (1, 1, 80, 112)), ("direction", (7, 1, 16, 96))):
