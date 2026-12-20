@@ -52,6 +52,51 @@ def test_narrow_detector_crop_keeps_padding_empty():
     assert not target[:, :, 120:].any()
 
 
+def test_code_areas_survive_rotation_and_inverse_projection():
+    maps = np.full((2, 48, 48), -8, np.float32)
+    maps[0, 5:25, 4:12] = 16
+    y, x = np.indices(maps.shape[1:])
+    maps[1, abs(x - 31) + abs(y - 10) <= 8] = 16
+    maps[1, 29:41, 28:40] = 16
+    # A single confident cell among weak neighbors should not hide a short word.
+    maps[1, 21:26, 26:31] = 3
+    maps[1, 23, 28] = 8
+    inverse = np.float32([[1, 0, 3], [0, 1, 8]])
+    y, x = np.indices((384, 384))
+    gray = np.uint8(((y // 6) ^ ((x // 6) * (x >= 128))) % 2 * 255)
+    codes = ocr.locate_codes(maps, gray, (384, 384), inverse)
+    assert [c["kind"] for c in codes] == ["qr", "barcode", "qr"]
+    assert all(set(c) == {"kind", "quad", "box"} for c in codes)
+    np.testing.assert_allclose(np.mean(codes[0]["quad"], 0), [255, 92])
+    assert np.abs(np.diff(codes[0]["quad"], axis=0)).min() > 60
+    assert ocr.locate_codes(maps.clip(max=1), gray, (384, 384)) == []
+    assert ocr.locate_codes(maps[::-1], gray, (384, 384)) == []
+    caption = Line("123", (18, 60, 38, 84), "")
+    bars = [Line("-", caption.box, ""), Line("III", (44, 60, 56, 84), "")]
+    assert ocr._outside_codes([*bars, caption], codes, inverse) == [caption]
+
+
+def test_thumbnail_recovers_codes_without_replacing_text_maps():
+    calls = []
+
+    def maps(gray, edge):
+        calls.append(edge)
+        regions = np.full((1, 3, 64, 128), -8, np.float32)
+        oriented = np.full((1, 4, 32, 64), edge, np.float32)
+        codes = np.full((1, 2, 8, 16), -8, np.float32)
+        codes[0, 0, 1:7, 2:14] = 12 if edge == 320 else -8
+        return gray[:64, :128], (regions, oriented, codes)
+
+    engine = SimpleNamespace(_maps=maps)
+    image = np.tile(np.uint8(np.arange(1024) // 4 % 2 * 255), (256, 1))
+    _, (text, _), found = CompactOCR._detect(engine, image[:, :512], None)
+    assert np.all(text == 1536)
+    assert [c["kind"] for c in found] == ["barcode"]
+    assert found[0]["box"] == (64, 32, 448, 224)
+    assert not CompactOCR._detect(engine, image, None)[2]
+    assert calls == [1536, 320, 1536]
+
+
 def _upright(images):
     return np.tile(np.float32([10, 0, 0, 0, -10]), (len(images), 1))
 
@@ -105,7 +150,11 @@ def test_reflection_and_spurious_text_are_scored_independently():
     page = Document(Image.new("L", (80, 80)), [line], "fr", "labels", [q], kinds=["label"], regions=[symbol])
     groups = defaultdict(Counter)
     bad = OrientedLine(line.text, line.box, "body", quad=q[::-1])
-    measure(page, [bad, Line("I", (22, 10, 26, 19), "body")], [line.text], groups)
+    codes = [symbol, symbol, dict(symbol, kind="barcode")]
+    measure(page, [bad, Line("I", (22, 10, 26, 19), "body")], [line.text], groups, codes)
+    assert summary(groups["code/qr"])["recall"] == 1
+    assert summary(groups["code/qr"])["precision"] == 0.5
+    assert summary(groups["code/barcode"])["precision"] == 0
     direction = summary(groups["direction/mirror-90"])
     assert direction["exact_line_recall"] == 1
     assert direction["direction_accuracy"] == 0

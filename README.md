@@ -107,7 +107,9 @@ the optimized model with the [iPhone app](apps/ios/) and scan offline.
 
 The app includes an experimental [mixed-direction reader](references/recognition/COMPACT.md#mixed-directions).
 It recognizes rotated and mirrored English and French print alongside upright text.
-Its 319,981 parameters fit in a 487 KB Core ML bundle. The [published HolOCRon model](https://huggingface.co/frgfm/holocron-ocr)
+The same detector [locates barcodes and QR codes](references/recognition/COMPACT.md#locate-barcodes-and-qr-codes)
+without reading their values. The full reader has 337,519 parameters in a 520 KB Core ML bundle.
+The [published HolOCRon model](https://huggingface.co/frgfm/holocron-ocr)
 reads upright print. [Run it on CPU](references/recognition/COMPACT.md#read-a-page) to get Markdown and JSON with line positions.
 
 ## Loss functions

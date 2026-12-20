@@ -45,6 +45,8 @@ Add `--layouts labels margin dispatch plates` to the [generation command](#fast-
 
 Only `dispatch` needs the optional ZXing-C++ encoder (`uv sync --locked --only-group ocr-symbols`). Choose **Graphics and codes** in the viewer to inspect charts, icons, plates and codes. Printed captions stay in the transcript. Encoded values stay in the annotations, even after simulated damage.
 
+For [code localization training](../references/recognition/COMPACT.md#mixed-directions), the trainer streams rotated and reflected crops, including Code 39, Code 128, EAN-8, EAN-13 and QR symbols. It records the target area before it erases bars or finder patterns. Text, charts and ruled tables teach the detector what to ignore. ZXing-C++ generates the symbols. The loss uses only their location and type.
+
 ## Control the data distribution
 
 - **Layout** cycles through invoices, account statements, technical catalogs, directories, newspapers, scientific papers and contracts. Use `--layouts directory catalog` to focus on dense small print. Use `--languages fr` to generate French only.

@@ -12,6 +12,8 @@ struct Highlights: View {
     let size: CGSize
     let selection: Int?
     var boxes = true
+    var codes: [Barcode] = []
+    var selectedCode: Barcode?
 
     func transform(in bounds: CGSize) -> CGAffineTransform {
         let frame = AVMakeRect(aspectRatio: size, insideRect: CGRect(origin: .zero, size: bounds))
@@ -38,6 +40,13 @@ struct Highlights: View {
                         with: .color(Color.prune)
                     )
                 }
+            }
+            for code in codes where boxes || code == selectedCode {
+                let path = Path(code.path).applying(transform)
+                let selected = code == selectedCode
+                context.stroke(path, with: .color(.white.opacity(0.9)), lineWidth: selected ? 5 : 3)
+                context.stroke(path, with: .color(.prune), lineWidth: selected ? 3 : 1.5)
+                if selected { context.fill(path, with: .color(.prune.opacity(0.18))) }
             }
         }
     }

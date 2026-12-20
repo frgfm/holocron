@@ -47,7 +47,7 @@ def export(checkpoint: Path, output: Path) -> None:
     if output.exists() or output.is_symlink():
         raise FileExistsError(output)
     net = DocumentOCR(checkpoint)
-    mixed = net.metadata["format"] == 3
+    version = net.metadata["format"]
     align_decoder(net.detector)
 
     batch = ct.RangeDim(1, 16, default=1)
@@ -93,10 +93,10 @@ def export(checkpoint: Path, output: Path) -> None:
                     "images", shape=(1, 1, ct.RangeDim(8, 1536, default=256), ct.RangeDim(8, 1536, default=320))
                 )
             ],
-            ["regions", "oriented"] if mixed else ["regions"],
+            ["regions", "oriented", "codes"][: version - 1],
             [(torch.rand(1, 1, h, w, generator=rng),) for h, w in [(256, 320), (320, 192)]],
         )
-        if mixed:
+        if version >= 3:
             convert(
                 "direction",
                 [ct.TensorType("images", shape=(ct.RangeDim(1, 128, default=16), 1, 16, 96))],
@@ -125,8 +125,8 @@ def export(checkpoint: Path, output: Path) -> None:
             [(torch.rand(n, 10, generator=rng),) for n in (5, 1, 29)],
         )
         info = {key: net.metadata[key] for key in ("alphabet", "roles", "parameters")}
-        if mixed:
-            info.update(format=3, scene_order=net.metadata["scene_order"])
+        if version >= 3:
+            info.update(format=version, scene_order=net.metadata["scene_order"])
         info["checkpoint_sha256"] = _sha256(checkpoint)
         (folder / "ocr.json").write_text(json.dumps(info, ensure_ascii=False) + "\n", encoding="utf-8")
         folder.rename(output)

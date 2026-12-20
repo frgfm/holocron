@@ -73,13 +73,28 @@ def detector_loss(output, target):
     return bce + dice + (distance.mean(1) * label).sum() / label.sum().clamp(min=1)
 
 
-class MixedDetector(torch.nn.Module):
-    """Retain the original horizontal path and reuse its first features for oriented lines."""
+def code_head():
+    # Classify barcode and QR pixels at one eighth of the input resolution.
+    layers = []
+    channels = 24
+    for i, dilation in enumerate((1, 1, 2, 4, 8, 2, 1)):
+        layers.extend([
+            torch.nn.Conv2d(channels, 16, 3, 1 if i else 2, padding=dilation, dilation=dilation, bias=False),
+            torch.nn.BatchNorm2d(16),
+            torch.nn.ReLU(inplace=True),
+        ])
+        channels = 16
+    return torch.nn.Sequential(*layers, torch.nn.Conv2d(channels, 2, 1))
 
-    def __init__(self):
+
+class MixedDetector(torch.nn.Module):
+    """Share the upright detector's encoder with the orientation and optional code heads."""
+
+    def __init__(self, *, codes=False):
         super().__init__()
         self.base = line_detector().requires_grad_(False)
         self.oriented = UNet([8, 14], in_channels=12, num_classes=4, norm_layer=torch.nn.BatchNorm2d)
+        self.codes = code_head() if codes else None
 
     def features(self, images):
         return self.base[1].encoder[0](self.base[0](images))
@@ -90,7 +105,8 @@ class MixedDetector(torch.nn.Module):
         second = net.encoder[1](first)
         up = net.decoder[0](second, net.bridge(second))
         normal = net.classifier(net.decoder[1](first, up))
-        return self.base[2](normal), self.oriented(first)
+        maps = self.base[2](normal), self.oriented(first)
+        return maps if self.codes is None else (*maps, self.codes(second))
 
 
 def direction_classifier():

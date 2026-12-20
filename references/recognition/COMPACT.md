@@ -21,7 +21,24 @@ uv run --no-sync python -m references.recognition.runtime "$sample" "$sample/pag
 
 The command prints Markdown and saves ordered text, boxes, roles and table coordinates. Use `--body-only` to omit running headers and footers in Markdown. The JSON `text` and `lines` always retain the complete transcript. Omit `--scan` on upright digital images.
 
-In Python, call `CompactOCR(directory, scan=True)` from `references.recognition.runtime` on a Pillow image. To use a PyTorch checkpoint, pass `ocr.pth` to the same command or load `DocumentOCR` from `references.recognition.ocr`. The CPU reader loads format 2 and experimental format 3 checkpoints. For the original format 1 experiments, use the [archived training and inference instructions](https://github.com/frgfm/Holocron/blob/915b003332c382a05b67497c9c6838a96e9ca547/references/recognition/DOCUMENTS.md) with that revision.
+In Python, call `CompactOCR(directory, scan=True)` from `references.recognition.runtime` on a Pillow image. To use a PyTorch checkpoint, pass `ocr.pth` to the same command or load `DocumentOCR` from `references.recognition.ocr`. The CPU reader loads formats 2, 3 and 4. For the original format 1 experiments, use the [archived training and inference instructions](https://github.com/frgfm/Holocron/blob/915b003332c382a05b67497c9c6838a96e9ca547/references/recognition/DOCUMENTS.md) with that revision.
+
+### Locate barcodes and QR codes
+
+Use the [format 4 export](#mixed-directions). The published v0.1.0 weights read upright text only.
+
+```sh
+uv run --no-sync python -m references.recognition.runtime checkpoints/ocr/mixed/fp32 apps/shared/Codes.png --codes | jq -r '.codes[].kind'
+```
+
+```text
+qr
+barcode
+```
+
+Each JSON entry gives the `kind`, pixel `box` and four corners (`quad`) after EXIF orientation. Printed captions stay in the transcript. Only the [iPhone app](../../apps/ios/README.md#barcodes-and-qr-codes) offers optional decoding.
+
+`reader.read_with_codes(image)` returns `(lines, codes)`. Older models return an empty list of codes. The CLI flag `--codes` requires format 4. Saved JSON always includes `codes` for this format.
 
 ## Train an invoice reader for iPhone
 
@@ -56,7 +73,7 @@ Compare the bundled reader and your export on the same real photos. Check invoic
 
 ## Mixed directions
 
-Extend the [format 2 checkpoint](#train-export-and-evaluate) with [rotated and mirrored print](../../synthetic/README.md#mixed-directions-and-graphics). A new branch locates each line and estimates its axis. A classifier chooses the reading direction or rejects the crop. Only these additions and 16 reading-order coefficients are trained.
+Extend the [format 2 checkpoint](#train-export-and-evaluate) with [rotated and mirrored print](../../synthetic/README.md#mixed-directions-and-graphics). A new branch locates each line and estimates its axis. A classifier chooses the reading direction or rejects the crop. The trainer also fits 16 reading-order coefficients. The original weights stay frozen.
 
 ```sh
 uv sync --locked --python 3.11 --group ocr --group ocr-symbols --extra scripts
@@ -74,15 +91,17 @@ python -m synthetic.documents "${fonts[@]}" --renderers rust pillow --layouts la
 python -m references.recognition.train_mixed "$run/v2/release/ocr.pth" \
   --documents "$run/v2/rust/pages.jsonl" --scenes "$mix/train/pages.jsonl" --font-dir "$run/engine/fonts" \
   --synth-ocr "$run/v2/train/pages.jsonl" --reserve "$run/pleias-dev/pages.jsonl" \
-  "$run/pleias/pages.jsonl" "$run/v2/test/pages.jsonl" --output-dir "$mix/model"
+  "$run/pleias/pages.jsonl" "$run/v2/test/pages.jsonl" --code-steps 17200 --output-dir "$mix/model"
 python -m references.recognition.export "$mix/model/ocr.pth" "$mix/fp32"
 python -m references.recognition.evaluate_document "$mix/fp32" --scan \
   --jsonl "$mix/held/pages.jsonl" --output "$mix/results.json"
 ```
 
-Use fresh directories and the same held-out fonts throughout. Omit `--synth-ocr` and `--reserve` together for local data only. For a smoke test, add `--detector-steps 2 --direction-steps 2`. Export full-precision ONNX without `--corpus`, or [export to Core ML](../../apps/ios/README.md#export-another-checkpoint).
+Use fresh directories and the same held-out fonts throughout. Omit `--synth-ocr` and `--reserve` together for local data only. For a smoke test, use `--detector-steps 2 --direction-steps 2 --code-steps 2`. Export full-precision ONNX without `--corpus`, or [export to Core ML](../../apps/ios/README.md#export-another-checkpoint).
 
-In JSON, `quad` follows reading order and `box` encloses it. Apply `mirrored` before the clockwise `angle`. Mixed scenes use a learned reading order and treat every line as body text. Header filtering applies to document layouts. Evaluation pairs lines at 50% polygon intersection over union. `direction_accuracy` checks reflection and a 15° tolerance among matches. `region/` scores compare text inside graphics.
+Omit `--code-steps` for format 3. To train only the two [code masks](../../synthetic/README.md#mixed-directions-and-graphics), start from a format 3 checkpoint and set `--code-steps`. Format 4 adds 17,538 parameters to the 319,981-parameter reader.
+
+In JSON, `quad` follows reading order and `box` encloses it. Apply `mirrored` before the clockwise `angle`. Mixed scenes use a learned reading order and treat every line as body text. Header filtering applies to document layouts. Evaluation pairs lines at 50% polygon intersection over union. `direction_accuracy` checks reflection and a 15° tolerance among matches. `region/` scores compare text inside graphics. `code/barcode` and `code/qr` measure one-to-one matches of the same type at 50% overlap, independent of decoding.
 
 ### Mixed-direction results
 
@@ -98,9 +117,15 @@ Page character error rate (CER) on synthetic images with full-precision ONNX and
 
 The 384 images cover 96 sources, two renderers, two captures and 13 held-out font families. These are regression checks. See [iPhone timings](../../apps/ios/README.md#scan-text).
 
+### Code localization results
+
+The format 4 ONNX model matched all 384 codes on those images. On 64 additional dispatch sheets rendered three ways (Rust, seed 2721492, clean, photo and scan), it matched 192 of 192 barcodes and 191 of 192 QR codes. Neither set produced extra boxes. All 933 synthetic pages without codes kept the same transcript as format 3. These checks used `--scan`.
+
+Small or blurred labels can be missed. Nearby QR codes can merge on patterned backgrounds. Test on representative photos and check the outline before relying on a crop.
+
 ## Next steps
 
-Check reading order and latency on real photos. Localize barcodes and QR codes separately from their captions. Then add logos, charts and figures, with handwriting later.
+Check reading order, code localization and latency on real photos under glare, blur and steep angles. Then add logos, charts and figures, with handwriting later.
 
 ## Prepare training data
 

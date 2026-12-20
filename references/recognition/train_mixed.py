@@ -3,7 +3,7 @@
 # This program is licensed under the Apache License 2.0.
 # See LICENSE or go to <https://www.apache.org/licenses/LICENSE-2.0> for full license details.
 
-"""Train the mixed-orientation extension from a frozen compact OCR checkpoint."""
+"""Train mixed directions and code localization from a frozen compact OCR checkpoint."""
 
 import argparse
 import json
@@ -11,6 +11,7 @@ import math
 import random
 import string
 from concurrent.futures import ThreadPoolExecutor
+from importlib.util import find_spec
 from itertools import chain, islice
 from pathlib import Path
 
@@ -21,10 +22,11 @@ import torch.nn.functional as F
 
 from references.classification._fonts import _sha256
 from references.recognition.orientation import order_features, regions, strip, thumbnail
-from references.recognition.page_detection import MixedDetector, direction_classifier
+from references.recognition.page_detection import MixedDetector, code_head, direction_classifier
 from references.recognition.synth_ocr import indexed_rows
 from references.recognition.train_document import optimize
 from synthetic.documents import lines
+from synthetic.documents.codes import code_batches
 from synthetic.documents.corpus import Corpus
 from synthetic.documents.layout import SCENES
 from synthetic.imaging import inverse, project, resize, warp
@@ -230,12 +232,13 @@ def get_parser():
     parser.add_argument("checkpoint", type=Path)
     parser.add_argument("--documents", required=True, type=Path)
     parser.add_argument("--scenes", required=True, type=Path)
-    parser.add_argument("--font-dir", required=True, type=Path)
+    parser.add_argument("--font-dir", type=Path, help="training fonts for the orientation stage")
     parser.add_argument("--synth-ocr", type=Path)
     parser.add_argument("--reserve", type=Path, nargs="+")
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--detector-steps", type=int, default=18000)
     parser.add_argument("--direction-steps", type=int, default=22000)
+    parser.add_argument("--code-steps", type=int, default=0, help="also fit a barcode and QR localization head")
     parser.add_argument("--threads", type=int, default=2)
     parser.add_argument("--seed", type=int, default=783)
     return parser
@@ -280,14 +283,50 @@ def _train_orientation(args, base, pages, scenes, fonts):
     )
 
 
+def _code_loss(out, target):
+    prob = out.sigmoid()
+    # Average masks separately so small codes count as much as full-page crops.
+    dims = (2, 3)
+    area = target.sum(dims)
+    dice = (2 * (prob * target).sum(dims) + 1) / (prob.sum(dims) + area + 1)
+    overlap = (dice * (area > 0)).sum() / (area > 0).sum().clamp(min=1)
+    return 2 * F.binary_cross_entropy_with_logits(out, target) + 1 - overlap
+
+
+def _train_codes(args, base, pages, scenes):
+    # Reuse the frozen encoder. The loss sees only the two masks, never the payload.
+    detector = MixedDetector()
+    detector.load_state_dict(base["detector"])
+    torch.manual_seed(args.seed + 2)
+    detector.codes = code_head()
+    branch = torch.nn.Sequential(detector.base[0], *detector.base[1].encoder, detector.codes)
+    branch.to(memory_format=torch.channels_last)
+    sizes = dict(base["parameters"], detector=sum(p.numel() for p in detector.parameters()))
+    if sum(sizes.values()) >= 350000:
+        raise ValueError("code localization parameter budget exceeded")
+    print(f"{sum(sizes.values()):,} parameters, {args.code_steps} code steps", flush=True)
+    rng = random.Random(args.seed + 2)  # noqa: S311
+    batches = code_batches(pages, scenes, rng, args.code_steps)
+    history = _train(branch, batches, _code_loss, args.code_steps, "codes")
+    base.update(format=4, detector=detector.state_dict(), parameters=sizes)
+    base["history"].extend(history)
+
+
 def main(args):
     if min(args.detector_steps, args.direction_steps, args.threads) < 1:
         raise ValueError("steps and threads must be positive")
     if args.reserve and not args.synth_ocr:
         raise ValueError("--reserve requires --synth-ocr")
     base = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
-    if base.get("format") != 2:
-        raise ValueError("expected a format 2 compact checkpoint")
+    if args.code_steps < 0:
+        raise ValueError("--code-steps must be nonnegative")
+    if args.code_steps and find_spec("zxingcpp") is None:
+        raise ImportError("training codes requires uv sync --group ocr --group ocr-symbols")
+    if base.get("format") == 2:
+        if not args.font_dir:
+            raise ValueError("orientation training requires --font-dir")
+    elif base.get("format") != 3 or not args.code_steps:
+        raise ValueError("expected a format 2 checkpoint or format 3 with --code-steps")
     pages, scenes = Corpus(args.documents), Corpus(args.scenes)
     if not set(scenes.recipe["configuration"]["layouts"]).intersection(SCENES):
         raise ValueError("generate a mixed orientation corpus for --scenes")
@@ -296,9 +335,13 @@ def main(args):
         raise ValueError("a training font belongs to the held-out split")
     if args.synth_ocr:
         pages.include(args.synth_ocr, args.reserve or [], held_out=held)
-    fonts = lines.font_data(args.font_dir, scenes.recipe["fonts"])
+    fonts = lines.font_data(args.font_dir, scenes.recipe["fonts"]) if base["format"] == 2 else []
     args.output_dir.mkdir(parents=True, exist_ok=False)
-    _train_orientation(args, base, pages, scenes, fonts)
+    if base["format"] == 2:
+        _train_orientation(args, base, pages, scenes, fonts)
+    if args.code_steps:
+        torch.set_num_threads(args.threads)
+        _train_codes(args, base, pages, scenes)
     base.update(
         external_groups=sorted(set(base["external_groups"]) | pages.sources | scenes.sources),
         held_out=sorted(held),

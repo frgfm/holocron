@@ -188,7 +188,7 @@ extension OCR {
             for i in 0 ..< count {
                 candidates[start + i].thumbnail(&x, at: i * 1536)
             }
-            let raw = try await predict(direction, ["images": tensor(x, [count, 1, 16, 96])], "logits")[0]
+            let raw = try await predict(direction, ["images": tensor(x, [count, 1, 16, 96])], ["logits"])[0]
             guard raw.count == 5 * count else { throw Failure.model }
             for i in 0 ..< count {
                 logits.append(Array(raw[5 * i ..< (5 * i + 5)]))

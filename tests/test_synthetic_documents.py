@@ -1,5 +1,6 @@
 import json
 import random
+from importlib.util import find_spec
 from pathlib import Path
 
 import holocron_print as native
@@ -223,6 +224,21 @@ def _check_mixed(base, train, fonts, held, engine):
         torch.testing.assert_close(getattr(engine, name).state_dict(), branch.state_dict(), rtol=0, atol=0)
     with pytest.raises(ValueError, match="full precision"):
         export.export(target / "ocr.pth", bundle, corpus=train)
+    _check_export(mixed, target, bundle)
+    if find_spec("zxingcpp"):
+        coded = root / "localized"
+        args = [str(target / "ocr.pth"), *common, "--code-steps=2", f"--output-dir={coded}"]
+        train_mixed.main(train_mixed.get_parser().parse_args(args))
+        extended = DocumentOCR(coded / "ocr.pth")
+        assert extended.metadata["format"] == 4
+        assert sum(extended.metadata["parameters"].values()) < 350000
+        state = extended.detector.state_dict()
+        for key, value in mixed.detector.state_dict().items():
+            assert torch.equal(value, state[key])
+        _check_export(extended, coded, root / "cpu-codes")
+
+
+def _check_export(mixed, target, bundle):
     export.export(target / "ocr.pth", bundle)
     cpu = CompactOCR(bundle)
     for name, shape in (("detector", (1, 1, 80, 112)), ("direction", (7, 1, 16, 96))):

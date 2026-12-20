@@ -31,9 +31,19 @@ Allow camera access. In Photo or Live, tap the part of the page you want to focu
 
 On **Page**, tap or drag over a line and use **Copy line**. Tap empty space to clear the selection. **Text** places the recognized words back on a clean page. Pinch or double-tap to zoom. **Copy text** copies the plain transcript in reading order. The menu can hide highlights, filter headers and footers, or run the still-image recognizer again. **Camera** discards the result. The app keeps scans in memory and copies text locally only on request.
 
+### Barcodes and QR codes
+
+Tap **Holocron → Try barcodes and QR**, choose a photo or freeze a live frame. Select an outline or a thumbnail in **Codes**. **Text** keeps the printed captions.
+
+**Read code** asks Apple Vision to decode that crop on device. The example contains `LOT-FG8VCVG4X` and `9359076466588`. The app lets you copy a value only when all readable matches agree. It never opens links. Unreadable codes stay outlined.
+
+On images up to 768 pixels on the long side, a miss triggers a second check at 320 pixels. This can recover blurred bars. Nearby codes can share an outline.
+
+### Timing and layout
+
 Word positions are estimates. The reader locates spaces as it decodes each line, refines the gaps against the image and maps them back to page coordinates. The Text tab uses an in-memory PDF with selectable system type. It keeps the space occupied by figures and images empty. Opening Text requires no additional OCR pass.
 
-Live accepts at most five frames per second, skipping frames while the model is busy. It uses up to 1,920 pixels on the long side and skips tilt correction to keep highlights aligned with the preview. Hold the phone steady and level. The timer measures OCR and any tilt correction, excluding capture, decoding, model loading and display. Check names, amounts, accents and punctuation against the original.
+Live accepts at most five frames per second, skipping frames while the model is busy. It uses up to 1,920 pixels on the long side and skips tilt correction to keep highlights aligned with the preview. Hold the phone steady and level. The timer includes page correction, OCR and code localization. It excludes capture, image decoding, model loading, display and optional code reading. Check names, amounts, accents and punctuation against the original.
 
 The app uses CPU. In an earlier mixed-direction build, 22 stored images on an iPhone 13 mini took a median 116 ms on CPU, 113 ms with the Neural Engine allowed and 139 ms with the GPU allowed. Transcripts matched across settings.
 
@@ -49,17 +59,17 @@ uv sync --locked --group ocr --extra coreml --inexact
   checkpoints/ocr/mixed/model/ocr.pth checkpoints/ocr/mixed/coreml
 ```
 
-The [mixed training recipe](../../references/recognition/COMPACT.md#mixed-directions) produces a format 3 checkpoint. A format 2 checkpoint omits the direction classifier and reads upright print. Regenerate the project after switching formats.
+The [mixed training recipe](../../references/recognition/COMPACT.md#mixed-directions) produces format 4 with the code head. Format 3 reads mixed directions. Format 2 reads upright print. Regenerate the project after switching formats.
 
 ## Model interface
 
 The models are [flexible-shape ML Programs](https://apple.github.io/coremltools/docs-guides/source/flexible-inputs.html). Convolutions use FP16 computation with 8-bit compressed weights on eligible layers. Layout uses FP32. Inputs and outputs use Float32 except for the reader lengths.
 
-The reader's batch normalization is folded into the exported convolutions. Padding to multiples of eight lets the detector combine matching feature maps directly. Each of the four overlapping bands has a separate Core ML instance, all loaded from the same package. The app joins the bands before finding connected lines, processes independent crops and batches concurrently, and restores the original indices before predicting reading order.
+The reader's batch normalization is folded into the exported convolutions. Padding to multiples of eight lets the detector combine matching feature maps directly. Each of the four overlapping bands has a separate Core ML instance, all loaded from the same package. The app joins the bands before finding connected lines and codes, processes independent crops and batches concurrently, and restores the original indices before predicting reading order.
 
 | Package | Inputs | Outputs |
 |---|---|---|
-| detector | `images` [1,1,H,W], multiples of 8 through 1536, paper 0 and ink 1 | `regions` [1,3,H,W] for upright lines and `oriented` [1,4,H/2,W/2] for line centers, height and axis |
+| detector | `images` [1,1,H,W], multiples of 8 through 1536, paper 0 and ink 1 | `regions` [1,3,H,W] for upright lines, `oriented` [1,4,H/2,W/2] for line centers, height and axis, and `codes` [1,2,H/8,W/8] for barcodes and QR codes |
 | direction | `images` [B,1,16,96], B up to 128, normalized ink | `logits` [B,5] for four axis flips or non-text |
 | reader | `images` [B,1,32,W], B up to 16, W a multiple of 4 through 4104, paper +1 and ink −1. `lengths` [B] Int32 in frames | `logp` [W/4,B,173] with CTC blank at index 0 |
 | layout | `lines` [N,10], 1–512 lines, normalized boxes and six text statistics | `roles` [N,5] and `scores` [N,N] |

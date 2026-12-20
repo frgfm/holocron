@@ -5,10 +5,65 @@ import CoreImage
 import Foundation
 import ImageIO
 import QuartzCore
+import Vision
+
+struct Barcode: Equatable {
+    let isQR: Bool
+    let path: CGPath
+    var type: String { isQR ? "QR code" : "Barcode" }
+
+    func contains(_ point: CGPoint, padding: CGFloat) -> Bool {
+        if path.contains(point) { return true }
+        return path.copy(strokingWithWidth: 2 * padding, lineCap: .round, lineJoin: .round, miterLimit: 1).contains(point)
+    }
+
+    func covers(_ line: OCR.Line) -> Bool {
+        let p = CGPoint(x: line.box.midX, y: line.box.midY)
+        if line.text.contains(where: { $0.isLetter || $0.isNumber }) { return path.contains(p) }
+        // Check punctuation against a 25% larger outline for stray guard bars.
+        let box = path.boundingBox
+        return path.contains(CGPoint(x: 0.8 * p.x + 0.2 * box.midX, y: 0.8 * p.y + 0.2 * box.midY))
+    }
+
+    func cropRect(in image: CGImage) -> CGRect {
+        let box = path.boundingBox
+        let pad = 0.08 * max(box.width, box.height)
+        return box.insetBy(dx: -pad, dy: -pad).integral
+            .intersection(CGRect(x: 0, y: 0, width: image.width, height: image.height))
+    }
+
+    // Called only for a user-selected region. Keep adjacent symbols out of the result.
+    func decode(in image: CGImage) async -> String? {
+        let area = cropRect(in: image)
+        guard let crop = image.cropping(to: area) else { return nil }
+        let request = VNDetectBarcodesRequest()
+        #if targetEnvironment(simulator)
+            // Simulator has no working GPU context for this request on iOS 18.
+            request.revision = VNDetectBarcodesRequestRevision2
+            if let cpu = try? request.supportedComputeStageDevices[.main]?.first {
+                request.setComputeDevice(cpu, for: .main)
+            }
+        #endif
+        request.symbologies = isQR ? [.qr] : [.code128, .code39, .code93, .ean13, .ean8, .upce, .itf14]
+        try? VNImageRequestHandler(cgImage: crop).perform([request])
+        var match: String?
+        for code in request.results ?? [] {
+            let center = CGPoint(x: area.minX + code.boundingBox.midX * area.width,
+                                 y: area.maxY - code.boundingBox.midY * area.height)
+            guard path.contains(center), let value = code.payloadStringValue, !value.isEmpty else { continue }
+            // Vision can report the same value on several rows of one barcode.
+            if let match, match != value { return nil }
+            match = value
+        }
+        return match
+    }
+}
 
 struct ResultPage {
     let image: CGImage
     let lines: [OCR.Line]
+    let codes: [Barcode]
+    let dense: Bool
     let ms: Int
 }
 
@@ -53,7 +108,9 @@ actor Reader {
         try Task.checkCancellation()
         let start = CACurrentMediaTime()
         let upright = straighten ? try await engine.straighten(image) : image
-        let lines = try await engine.recognize(upright)
-        return ResultPage(image: upright, lines: lines, ms: Int((CACurrentMediaTime() - start) * 1000))
+        let (lines, codes) = try await engine.recognize(upright)
+        try Task.checkCancellation()
+        return ResultPage(image: upright, lines: lines ?? [], codes: codes, dense: lines == nil,
+                          ms: Int((CACurrentMediaTime() - start) * 1000))
     }
 }

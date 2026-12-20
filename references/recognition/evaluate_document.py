@@ -20,7 +20,7 @@ from torchvision.ops import box_iou
 from references.classification._fonts import _sha256
 from references.recognition.documents import Document, Line
 from references.recognition.ocr import DocumentOCR
-from references.recognition.runtime import CompactOCR, corners, markdown
+from references.recognition.runtime import CompactOCR, corners, inside_quad, markdown
 from references.recognition.synth_ocr import read_page, source_group
 from synthetic.documents.corpus import document
 
@@ -60,6 +60,10 @@ def match_lines(reference, predicted, quads=None):
         candidates = [
             (quad_iou(np.asarray(quads[i]), corners(predicted[j])), i, j) for i, j in (iou > 0).nonzero().tolist()
         ]
+    return _matches(candidates)
+
+
+def _matches(candidates):
     matches = []
     used_ref, used_pred = set(), set()
     for overlap, i, j in sorted(candidates, reverse=True):
@@ -73,15 +77,11 @@ def match_lines(reference, predicted, quads=None):
 
 
 def _region_text(lines, q):
-    edges = np.roll(q, -1, axis=0) - q
-    centers = np.array([corners(line).mean(0) for line in lines]).reshape(-1, 1, 2)
-    dx, dy = np.moveaxis(centers - q, 2, 0)
-    cross = edges[:, 0] * dy - edges[:, 1] * dx
-    inside = (cross >= 0).all(1) | (cross <= 0).all(1)
-    return [line.text for line, keep in zip(lines, inside, strict=True) if keep]
+    centers = np.array([corners(line).mean(0) for line in lines])
+    return [line.text for line, keep in zip(lines, inside_quad(centers, q), strict=True) if keep]
 
 
-def measure(page, predicted, oracle_texts, groups=None):
+def measure(page, predicted, oracle_texts, groups=None, codes=None):
     refs = page.lines
     matches = match_lines(refs, predicted, page.quads if page.kinds else None)
     text = "\n".join(line.text for line in refs)
@@ -108,6 +108,12 @@ def measure(page, predicted, oracle_texts, groups=None):
         "ordered": sum(i < j for (_, i), (_, j) in combinations(matches, 2)),
         "pairs": len(matches) * (len(matches) - 1) // 2,
     })
+    if groups is not None and codes is not None:
+        for kind in ("barcode", "qr"):
+            truth = [np.asarray(c["quad"]) for c in page.regions or () if c["kind"] == kind]
+            found = [np.asarray(c["quad"]) for c in codes if c["kind"] == kind]
+            hits = _matches((quad_iou(a, b), i, j) for i, a in enumerate(truth) for j, b in enumerate(found))
+            groups["code/" + kind].update(symbols=len(truth), predictions=len(found), matches=len(hits))
     if groups is not None and page.kinds:
         lookup = dict(matches)
         for i, (kind, quad) in enumerate(zip(page.kinds, page.quads, strict=True)):
@@ -142,6 +148,12 @@ def summary(counts):
     def ratio(value, total):
         return value / total if total else None
 
+    if "symbols" in counts:
+        return {
+            "counts": dict(counts),
+            "precision": ratio(counts["matches"], counts["predictions"]),
+            "recall": ratio(counts["matches"], counts["symbols"]),
+        }
     if "regions" in counts:
         return {"counts": dict(counts), "exact_region_rate": ratio(counts["correct_regions"], counts["regions"])}
     line_scores = {
@@ -190,9 +202,9 @@ def evaluate(engine, pages, examples=None):
     if examples:
         examples.mkdir(parents=True, exist_ok=True)
     for name, page, condition in pages:
-        predicted = engine(page.image)
+        predicted, codes = engine.read_with_codes(page.image)
         oracle = engine.recognize(page.image, [line.box for line in page.lines])
-        counts = measure(page, predicted, oracle, groups)
+        counts = measure(page, predicted, oracle, groups, codes if engine.metadata["format"] >= 4 else None)
         keys = ["all", condition, "layout/" + page.layout, "language/" + page.language]
         if page.quads:
             straight = engine.recognize(page.image, [line.box for line in page.lines], quads=page.quads)
@@ -216,6 +228,7 @@ def evaluate(engine, pages, examples=None):
                 "condition": condition,
                 "reference": [asdict(line) for line in page.lines],
                 "predicted": [asdict(line) for line in predicted],
+                "codes": codes,
                 "oracle": oracle,
                 "markdown": markdown(predicted),
                 "metrics": summary(counts),

@@ -11,10 +11,10 @@ from references.recognition.runtime import PRINT_ROLES
 from synthetic.documents.lines import ALPHABET
 
 
-@pytest.mark.parametrize("version", [2, 3])
+@pytest.mark.parametrize("version", [2, 3, 4])
 @torch.inference_mode()
 def test_aligned_decoder_preserves_detector_outputs(version):
-    detector = (MixedDetector() if version >= 3 else line_detector()).eval()
+    detector = (MixedDetector(codes=version == 4) if version >= 3 else line_detector()).eval()
     images = [torch.rand(1, 1, h, w) for h, w in [(8, 24), (432, 160), (480, 160)]]
     reference = [detector(image) for image in images]
     align_decoder(detector)
@@ -23,12 +23,12 @@ def test_aligned_decoder_preserves_detector_outputs(version):
 
 
 @pytest.mark.skipif(platform.system() != "Darwin" or platform.machine() != "arm64", reason="Apple Silicon runtime")
-@pytest.mark.parametrize("version", [2, 3])
+@pytest.mark.parametrize("version", [2, 3, 4])
 def test_coreml_document_export(tmp_path, version):
     ct = pytest.importorskip("coremltools")
     checkpoint, bundle = tmp_path / "ocr.pth", tmp_path / "Models"
     models = {
-        "detector": MixedDetector() if version >= 3 else line_detector(),
+        "detector": MixedDetector(codes=version == 4) if version >= 3 else line_detector(),
         "reader": ConvCTCRecognizer(len(ALPHABET)),
         "layout": PairwiseLayout(len(PRINT_ROLES)),
     }
@@ -48,7 +48,7 @@ def test_coreml_document_export(tmp_path, version):
     for name in models.keys() - {"layout"}:
         spec = ct.utils.load_spec(str(bundle / f"{name}.mlpackage"))
         if name == "detector":
-            assert [v.name for v in spec.description.output] == ["regions", "oriented"][: version - 1]
+            assert [v.name for v in spec.description.output] == ["regions", "oriented", "codes"][: version - 1]
         for block in spec.mlProgram.functions["main"].block_specializations.values():
             ops = {op.type for op in block.operations}
             assert "batch_norm" not in ops
