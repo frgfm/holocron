@@ -71,3 +71,39 @@ def detector_loss(output, target):
     dice = 1 - (2 * (prob * label).sum() + 1) / (prob.sum() + label.sum() + 1)
     distance = F.smooth_l1_loss(F.softplus(output[:, 1:]), target[:, 1:], reduction="none", beta=0.2)
     return bce + dice + (distance.mean(1) * label).sum() / label.sum().clamp(min=1)
+
+
+class MixedDetector(torch.nn.Module):
+    """Retain the original horizontal path and reuse its first features for oriented lines."""
+
+    def __init__(self):
+        super().__init__()
+        self.base = line_detector().requires_grad_(False)
+        self.oriented = UNet([8, 14], in_channels=12, num_classes=4, norm_layer=torch.nn.BatchNorm2d)
+
+    def features(self, images):
+        return self.base[1].encoder[0](self.base[0](images))
+
+    def forward(self, images):
+        net = self.base[1]
+        first = self.features(images)
+        second = net.encoder[1](first)
+        up = net.decoder[0](second, net.bridge(second))
+        normal = net.classifier(net.decoder[1](first, up))
+        return self.base[2](normal), self.oriented(first)
+
+
+def direction_classifier():
+    layers = []
+    channels = 1
+    for width, stride in ((8, 2), (12, 1), (16, 2), (16, 1), (20, 2), (24, 1)):
+        layers.extend([
+            torch.nn.Conv2d(channels, width, 3, stride, 1, bias=False),
+            torch.nn.BatchNorm2d(width),
+            torch.nn.ReLU(inplace=True),
+        ])
+        channels = width
+    # In the strip's own coordinates, each axis may be reversed. Class 4 is non-text.
+    return torch.nn.Sequential(
+        *layers, torch.nn.Conv2d(channels, 5, 1), torch.nn.AdaptiveAvgPool2d(1), torch.nn.Flatten(1)
+    )

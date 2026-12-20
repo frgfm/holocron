@@ -1,5 +1,6 @@
 import json
 import random
+from collections import Counter, defaultdict
 from types import SimpleNamespace
 
 import numpy as np
@@ -9,11 +10,13 @@ from PIL import Image, ImageDraw
 
 from references.recognition import runtime as ocr
 from references.recognition.data import collate_lines, required_frames
-from references.recognition.documents import Document, Line
-from references.recognition.evaluate_document import external_pages, measure, summary
+from references.recognition.documents import Document, Line, OrientedLine
+from references.recognition.evaluate_document import external_pages, measure, quad_iou, summary
+from references.recognition.orientation import rectified_strip, select
 from references.recognition.page_detection import detector_sample, patch
 from references.recognition.runtime import CompactOCR, decode_boxes, deskew, merge_fragments, original_box
 from references.recognition.synth_ocr import source_group, training_records
+from references.recognition.train_mixed import oriented_targets
 
 
 def test_repeated_characters_and_batch_padding():
@@ -47,6 +50,66 @@ def test_narrow_detector_crop_keeps_padding_empty():
     assert target[1, 40, 60]
     assert not target[:, 80:].any()
     assert not target[:, :, 120:].any()
+
+
+def _upright(images):
+    return np.tile(np.float32([10, 0, 0, 0, -10]), (len(images), 1))
+
+
+def test_crossing_lines_require_polygon_overlap():
+    q = np.array([[8, 0], [100, 92], [92, 100], [0, 8]])
+    assert rectified_strip(Image.new("L", (128, 128), 255), q - 8).getextrema() == (255, 255)
+    assert quad_iou(q, q[::-1]) == pytest.approx(1)
+    assert quad_iou(q, q * [-1, 1] + [100, 0]) < 0.1
+    labels = np.array([[[22, 10], [22, 104], [10, 104], [10, 10]], [[37, 12], [113, 12], [113, 30], [37, 30]]])
+    out = oriented_targets(labels, 64)
+    out[0] = 8 * out[0] - 4
+    image = Image.new("L", (128, 128), 255)
+    for q in labels:
+        ImageDraw.Draw(image).polygon(q.ravel().tolist(), fill=0)
+
+    original = [(37, 12, 113, 30), (40, 62, 114, 84)]
+    boxes, lines, scene = select(image, original, out, 1, _upright, lambda strips: [("ABC", 1)] * len(strips))
+    assert boxes == original[1:]
+    assert scene
+    assert len(lines) == 2
+    assert all(max(quad_iou(q, ref) for _, q in lines) > 0.5 for ref in labels)
+    # A number on its own can read equally well after a half turn.
+    assert select(image, original, out, 1, _upright, lambda strips: [("89", 1)] * len(strips)) == (original, [], False)
+    out[0, :, :15] = -4
+    assert select(image, original, out, 1, _upright, None) == (original, [], False)
+
+
+def test_rotated_ticks_do_not_replace_the_page_body():
+    image = Image.new("L", (256, 256), 255)
+    labels = np.array([[[x, 12], [x, 92], [x - 14, 92], [x - 14, 12]] for x in (26, 86, 146)])
+    for q in labels:
+        ImageDraw.Draw(image).polygon(q.ravel().tolist(), fill=0)
+    out = oriented_targets(labels, 128)
+    out[0] = 8 * out[0] - 4
+    body = [(16, y, 230, y + 8) for y in range(110, 250, 12)]
+
+    boxes, ticks, scene = select(image, body, out, 1, _upright, lambda strips: [("Monday", 1)] * len(strips))
+    assert not scene
+    assert boxes == body
+    assert len(ticks) == 3
+    assert select(image, body, out, 1, _upright, lambda strips: [("3 2 1 4 5", 1)] * len(strips)) == (body, [], False)
+
+
+def test_reflection_and_spurious_text_are_scored_independently():
+    q = ((10, 80), (10, 10), (0, 10), (0, 80))
+    line = OrientedLine("Quai", (0, 10, 10, 80), "body", quad=q)
+    assert line.mirrored
+    assert line.angle == 90
+    symbol = {"quad": [[20, 0], [60, 0], [60, 40], [20, 40]], "kind": "qr"}
+    page = Document(Image.new("L", (80, 80)), [line], "fr", "labels", [q], kinds=["label"], regions=[symbol])
+    groups = defaultdict(Counter)
+    bad = OrientedLine(line.text, line.box, "body", quad=q[::-1])
+    measure(page, [bad, Line("I", (22, 10, 26, 19), "body")], [line.text], groups)
+    direction = summary(groups["direction/mirror-90"])
+    assert direction["exact_line_recall"] == 1
+    assert direction["direction_accuracy"] == 0
+    assert summary(groups["region/qr"])["exact_region_rate"] == 0
 
 
 def test_rejoin_a_split_dash_but_preserve_a_column_gap():

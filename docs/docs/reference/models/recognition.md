@@ -58,10 +58,12 @@ normalization into the reader's convolutions and compresses eligible weights to 
 Bundle the exported models with the [Swift reader](https://github.com/frgfm/holocron/tree/main/apps/shared)
 to run inference offline on your iPhone.
 
-The [iPhone app](https://github.com/frgfm/holocron/tree/main/apps/ios) includes
-[HolOCRon v0.1.0](https://huggingface.co/frgfm/holocron-ocr) for printed English and French.
+The [iPhone app](https://github.com/frgfm/holocron/tree/main/apps/ios) includes the experimental
+[mixed-direction model](https://github.com/frgfm/holocron/blob/main/references/recognition/COMPACT.md#mixed-directions).
+It finds rotated and mirrored lines on the same page as upright print.
 The [CPU example](https://github.com/frgfm/holocron/blob/main/references/recognition/COMPACT.md#read-a-page)
-uses ONNX Runtime to produce Markdown and JSON with text, line boxes and table coordinates.
+uses [HolOCRon v0.1.0](https://huggingface.co/frgfm/holocron-ocr) and ONNX Runtime
+to produce Markdown and JSON with text, line boxes and table coordinates.
 
 On 58 held-out synthetic pages, the published 8-bit ONNX model had a character error rate
 of 1.72% on known line crops and 12.16% on full pages. The [page evaluation](https://github.com/frgfm/holocron/blob/main/references/recognition/COMPACT.md#accuracy)

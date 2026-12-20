@@ -17,7 +17,8 @@ import holocron_print as native
 import numpy as np
 from PIL import Image, ImageOps
 
-from references.recognition.documents import ROLES, Line
+from references.recognition.documents import ROLES, Line, OrientedLine
+from references.recognition.orientation import order_features, rectified_strip, select
 from synthetic.imaging import inverse as invert
 from synthetic.imaging import perspective, project, resize, rotation, warp
 
@@ -145,10 +146,20 @@ def deskew(image, threads=4):
     return Image.fromarray(warp(pixels, inverse, image.size, border=255, cubic=True, threads=threads)), inverse
 
 
+def corners(line):
+    if isinstance(line, OrientedLine):
+        return np.asarray(line.quad)
+    x, y, r, b = line.box
+    return np.array([[x, y], [r, y], [r, b], [x, b]], np.float32)
+
+
 def original_box(box, inverse, size):
     left, top, right, bottom = box
     corners = np.array([[left, top], [right, top], [right, bottom], [left, bottom]], np.float32)
-    points = project(corners, inverse)
+    return bounds(project(corners, inverse), size)
+
+
+def bounds(points, size):
     start = np.clip(np.floor(points.min(0)), 0, np.array(size) - 1).astype(int)
     end = np.clip(np.ceil(points.max(0)), start + 1, size).astype(int)
     return (*start.tolist(), *end.tolist())
@@ -207,20 +218,6 @@ def merge_fragments(gray, boxes):
             _, t, r, b = merged.pop(j)
             merged[i] = (x0, min(y0, t), r, max(y1, b))
     return list(merged.values())
-
-
-def rectified_strip(image, quad):
-    points = np.array(quad, np.float32)
-    sides = np.linalg.norm(points - np.roll(points, 1, axis=0), axis=1)
-    w = max(1, round(float((sides[1] + sides[3]) / 2)))
-    h = max(1, round(float((sides[0] + sides[2]) / 2)))
-    x, y = np.floor(points.min(0)).astype(int)
-    end, base = np.ceil(points.max(0)).astype(int)
-    # Crop first so a batch of short strings never copies a full page per string.
-    crop = np.asarray(image.crop((x - 2, y - 2, end + 2, base + 2)).convert("L"))
-    points -= [x - 2, y - 2]
-    target = np.array([[0, 0], [w, 0], [w, h], [0, h]], np.float32)
-    return Image.fromarray(warp(crop, invert(perspective(points, target)), (w, h), border=255, cubic=True))
 
 
 def ink(image, *, scan=False):
@@ -291,13 +288,16 @@ def _runtime():
 
 
 class CompactOCR:
-    """Read printed pages with three ONNX sessions and no training dependencies."""
+    """Read printed pages with ONNX Runtime and no training dependencies."""
 
     def __init__(self, directory, *, scan=False, threads=1):
         ort = _runtime()
         directory = Path(directory)
         self.metadata = json.loads((directory / "metadata.json").read_text(encoding="utf-8"))
-        if self.metadata.get("format") != 2 or tuple(self.metadata.get("roles", ())) not in {ROLES, PRINT_ROLES}:
+        if self.metadata.get("format") not in {2, 3} or tuple(self.metadata.get("roles", ())) not in {
+            ROLES,
+            PRINT_ROLES,
+        }:
             raise ValueError("expected a compact document bundle")
         if threads < 1:
             raise ValueError("threads must be positive")
@@ -309,7 +309,10 @@ class CompactOCR:
         options.enable_mem_pattern = False
         options.intra_op_num_threads = threads
         options.inter_op_num_threads = 1
-        for name in ("detector", "reader", "layout"):
+        names = ["detector", "reader", "layout"]
+        if self.metadata["format"] == 3:
+            names.append("direction")
+        for name in names:
             model = ort.InferenceSession(
                 str(directory / (name + ".onnx")), sess_options=options, providers=["CPUExecutionProvider"]
             )
@@ -321,7 +324,6 @@ class CompactOCR:
     def recognize(self, image, boxes, batch_size=16, *, quads=None, min_confidence=0):
         if batch_size <= 0:
             raise ValueError("batch size must be positive")
-        alphabet = self.metadata["alphabet"]
         crops = []
         if quads is None:
             gray = np.asarray(image.convert("L") if isinstance(image, Image.Image) and image.mode != "L" else image)
@@ -335,8 +337,12 @@ class CompactOCR:
                 if not crop.size:
                     raise ValueError("line box must overlap the image")
             crops.append(fit(ink(crop, scan=self.scan))[0])
+        return [text if score >= (min_confidence or 0) else "" for text, score in self._read(crops, batch_size)]
+
+    def _read(self, crops, batch_size):
+        alphabet = self.metadata["alphabet"]
         order = sorted(range(len(crops)), key=lambda i: crops[i].shape[1])
-        texts = [""] * len(crops)
+        texts = [("", 0.0)] * len(crops)
         for start in range(0, len(order), batch_size):
             ids = order[start : start + batch_size]
             lengths = np.array([crops[i].shape[1] // 4 for i in ids], np.int64)
@@ -353,8 +359,8 @@ class CompactOCR:
             for j, (i, n) in enumerate(zip(ids, lengths, strict=True)):
                 steps = np.flatnonzero(emitted[:n, j])
                 seq = indices[steps, j]
-                if len(seq) and (not min_confidence or np.exp(logp[steps, j, seq]).mean() >= min_confidence):
-                    texts[i] = "".join(alphabet[k - 1] for k in seq)
+                if len(seq):
+                    texts[i] = "".join(alphabet[k - 1] for k in seq), float(np.exp(logp[steps, j, seq]).mean())
         return texts
 
     def _detect(self, gray):
@@ -365,11 +371,16 @@ class CompactOCR:
         pixels[:h, :w] = a
         pixels /= -255
         pixels += 1
-        (prediction,) = self._run("detector", images=pixels[None, None])
+        prediction, *other = self._run("detector", images=pixels[None, None])
         # Mask the padded fringe so the three planes stay contiguous.
         out = prediction[0]
         out[0, h:] = out[0, :, w:] = -np.inf
-        return decode_boxes(out[0], out[1:], gray.shape[::-1], valid=(h, w))
+        normal = decode_boxes(out[0], out[1:], gray.shape[::-1], valid=(h, w))
+        if not other:
+            return normal, None
+        extra = other[0][0]
+        extra[0, (h + 1) // 2 :] = extra[0, :, (w + 1) // 2 :] = -np.inf
+        return normal, (extra, np.array(gray.shape[::-1]) / size)
 
     def _layout(self, features):
         # Bound intermediate feature maps on dense pages. Interleave the
@@ -395,19 +406,73 @@ class CompactOCR:
             image = image.convert("L")
         image, inverse = deskew(image, self.threads) if self.scan else (image, None)
         gray = np.asarray(image)
-        boxes = merge_fragments(gray, self._detect(gray))
-        texts = self.recognize(gray, boxes, min_confidence=0.7)
-        boxes = [box for box, text in zip(boxes, texts, strict=True) if text]
-        if not boxes:
-            return []
-        texts = list(filter(None, texts))
-        roles, scores = self._layout(layout_inputs(boxes, texts, image.size))
+        boxes, extra = self._detect(gray)
+        boxes = merge_fragments(gray, boxes)
+        additions, scene = [], False
+        if extra is not None:
+            boxes, additions, scene = select(
+                image,
+                boxes,
+                *extra,
+                lambda x: self._run("direction", images=x)[0],
+                lambda pixels: self._read([fit(a)[0] for a in pixels], 16),
+            )
+        texts = self.recognize(gray, boxes, min_confidence=0.92 if scene else 0.7)
+        lines = [Line(t, b, "") for b, t in zip(boxes, texts, strict=True) if t]
+        rotated = [OrientedLine(t, bounds(q, image.size), "body", quad=tuple(map(tuple, q))) for t, q in additions]
+        if scene:
+            # Uncovered upright boxes also pick up isolated bars and punctuation.
+            rotated.extend(line for line in lines if sum(map(str.isalnum, line.text)) >= 2)
+            lines = []
+        ordered = self._order(lines, rotated, image.size)
+        if not rotated:
+            if inverse is None:
+                return ordered
+            return [replace(line, box=original_box(line.box, inverse, image.size)) for line in ordered]
+        mapped = []
+        for line in ordered:
+            quad = corners(line)
+            if inverse is not None:
+                quad = project(quad, inverse)
+            mapped.append(
+                OrientedLine(
+                    line.text,
+                    bounds(quad, image.size),
+                    line.role or "body",
+                    line.row,
+                    line.column,
+                    quad=tuple(map(tuple, quad.tolist())),
+                )
+            )
+        return mapped
+
+    def _order(self, lines, rotated, size):
+        if not lines:
+            weights = self.metadata.get("scene_order")
+            if weights and 1 < len(rotated) <= 512:
+                scores = order_features([corners(line) for line in rotated], size) @ np.asarray(weights, np.float32)
+                return [rotated[i] for i in reading_order(scores)]
+            return rotated
+        # Outer margin labels stay out of paragraph and table layout.
+        margin = []
+        if rotated:
+            left = min(line.box[0] for line in lines)
+            right = max(line.box[2] for line in lines)
+            for line in rotated:
+                q = corners(line)
+                dx, dy = abs(q[1] - q[0])
+                (lines if dx > dy or left < q[:, 0].mean() < right else margin).append(line)
+        # Anchor vertical headings at the bottom of their row.
+        boxes = []
+        for line in lines:
+            x, y, r, b = line.box
+            if isinstance(line, OrientedLine):
+                y = max(y, b - (r - x))
+            boxes.append((x, y, r, b))
+        roles, scores = self._layout(layout_inputs(boxes, [line.text for line in lines], size))
         names = self.metadata["roles"]
-        lines = [Line(t, b, names[r]) for t, b, r in zip(texts, boxes, roles.argmax(1), strict=True)]
-        ordered = order_lines(lines, scores)
-        if inverse is not None:
-            ordered = [replace(line, box=original_box(line.box, inverse, image.size)) for line in ordered]
-        return ordered
+        labeled = [replace(line, role=names[r]) for line, r in zip(lines, roles.argmax(1), strict=True)]
+        return order_lines(labeled, scores) + margin
 
 
 def main():
@@ -440,7 +505,12 @@ def main():
     result = {
         "width": image.width,
         "height": image.height,
-        "lines": [asdict(line) for line in lines],
+        "lines": [
+            dict(asdict(line), angle=line.angle, mirrored=line.mirrored)
+            if isinstance(line, OrientedLine)
+            else asdict(line)
+            for line in lines
+        ],
         "text": "\n".join(line.text for line in lines),
         "markdown": markdown(lines, body_only=args.body_only),
     }

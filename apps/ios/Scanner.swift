@@ -83,7 +83,7 @@ private struct Review: View {
                     ContentUnavailableView("Unable to read image", systemImage: "exclamationmark.triangle",
                                            description: Text(error))
                 } else if let page {
-                    if textMode && lines.isEmpty {
+                    if textMode, lines.isEmpty {
                         Text("No text found").foregroundStyle(.secondary)
                     } else if textMode {
                         Reconstruction(image: page.image, lines: lines).id(bodyOnly)
@@ -133,15 +133,14 @@ private struct Review: View {
         }
         .task(id: revision) {
             do {
-                let result: ResultPage
-                switch source {
+                let result: ResultPage = switch source {
                 case let .frozen(frame):
-                    result = revision == 0 ? frame : try await reader.read(frame.image)
-                case let .snap(data): result = try await reader.run(data)
+                    revision == 0 ? frame : try await reader.read(frame.image)
+                case let .snap(data): try await reader.run(data)
                 case let .photo(photo):
-                    result = try await reader.run(photo.loadTransferable(type: Data.self))
+                    try await reader.run(photo.loadTransferable(type: Data.self))
                 case let .scan(scan):
-                    result = try await reader.run(scan.imageOfPage(at: index).jpegData(compressionQuality: 0.97))
+                    try await reader.run(scan.imageOfPage(at: index).jpegData(compressionQuality: 0.97))
                 }
                 if !Task.isCancelled { page = result }
             } catch let cause {
@@ -176,10 +175,17 @@ private struct Reconstruction: UIViewRepresentable {
                 // Fit words horizontally but share a baseline and vertical scale across the line.
                 let glyphs = runs.reduce(CGRect.null) { $0.union($1.1) }
                 guard glyphs.height > 0 else { continue }
+                cg.saveGState()
+                cg.concatenate(line.transform)
+                // Keep the line's angle, but make reflected print readable.
+                if line.mirrored {
+                    cg.translateBy(x: 2 * line.local.midX, y: 0)
+                    cg.scaleBy(x: -1, y: 1)
+                }
                 for (run, ink, word) in runs where ink.width > 0 && word.width > 0 {
                     let margin = min(word.height * 0.035, word.width * 0.04)
                     let box = word.insetBy(dx: margin, dy: 0)
-                    let sy = min(box.height / glyphs.height, line.box.height / font.lineHeight)
+                    let sy = min(box.height / glyphs.height, line.local.height / font.lineHeight)
                     cg.saveGState()
                     cg.translateBy(x: box.minX, y: box.midY + glyphs.midY * sy)
                     cg.scaleBy(x: box.width / ink.width, y: -sy)
@@ -188,6 +194,7 @@ private struct Reconstruction: UIViewRepresentable {
                     CTLineDraw(run, cg)
                     cg.restoreGState()
                 }
+                cg.restoreGState()
             }
         }
         let view = PDFView()
@@ -201,36 +208,6 @@ private struct Reconstruction: UIViewRepresentable {
     }
 
     func updateUIView(_: PDFView, context _: Context) {}
-}
-
-struct Highlights: View {
-    let lines: [OCR.Line]
-    let size: CGSize
-    let selection: Int?
-    var boxes = true
-
-    func transform(in bounds: CGSize) -> CGAffineTransform {
-        let frame = AVMakeRect(aspectRatio: size, insideRect: CGRect(origin: .zero, size: bounds))
-        let scale = frame.width / size.width
-        return CGAffineTransform(a: scale, b: 0, c: 0, d: scale, tx: frame.minX, ty: frame.minY)
-    }
-
-    var body: some View {
-        Canvas { context, bounds in
-            let transform = transform(in: bounds)
-            context.clip(to: Path(CGRect(origin: .zero, size: size).applying(transform)))
-            for i in lines.indices where boxes || i == selection {
-                let rect = lines[i].box.applying(transform).insetBy(dx: -1, dy: -1)
-                context.fill(Path(rect), with: .color(Color.prune.opacity(i == selection ? 0.36 : 0.13)))
-                if selection == i {
-                    context.fill(
-                        Path(CGRect(x: max(0, rect.minX - 5), y: rect.minY, width: 4, height: rect.height)),
-                        with: .color(Color.prune)
-                    )
-                }
-            }
-        }
-    }
 }
 
 private struct Proof: View {
@@ -251,9 +228,12 @@ private struct Proof: View {
                         .contentShape(Rectangle())
                         .gesture(DragGesture(minimumDistance: 0).onChanged { value in
                             let p = value.location.applying(transform.inverted())
-                            let line = lines.indices
-                                .filter { lines[$0].box.insetBy(dx: -8 / s, dy: -6 / s).contains(p) }
-                                .min { abs(lines[$0].box.midY - p.y) < abs(lines[$1].box.midY - p.y) }
+                            let line = lines.indices.compactMap { i -> (Int, CGFloat)? in
+                                let q = p.applying(lines[i].transform.inverted())
+                                let bounds = lines[i].local
+                                guard bounds.insetBy(dx: -8 / s, dy: -6 / s).contains(q) else { return nil }
+                                return (i, abs(bounds.midY - q.y))
+                            }.min { $0.1 < $1.1 }?.0
                             if line != nil || value.translation == .zero { selection = line }
                         })
                     if let selection, lines.indices.contains(selection) {
@@ -271,6 +251,7 @@ private struct Proof: View {
                 }
             }
             .sensoryFeedback(.selection, trigger: selection)
-            .accessibilityLabel("Scanned page. Select Text to read the transcript.")
+            .accessibilityLabel(selection.flatMap { lines.indices.contains($0) ? lines[$0].text : nil }
+                ?? "Scanned page. Select Text to read the transcript.")
     }
 }

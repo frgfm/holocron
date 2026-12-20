@@ -6,9 +6,10 @@ import holocron_print as native
 import matplotlib as mpl
 import numpy as np
 import pytest
+import torch
 from PIL import Image, ImageDraw
 
-from references.recognition import export, train_document
+from references.recognition import export, train_document, train_mixed
 from references.recognition.data import inspect_fonts
 from references.recognition.documents import DOCUMENT_ALPHABET
 from references.recognition.evaluate_document import external_pages
@@ -17,9 +18,11 @@ from references.recognition.runtime import CompactOCR, rectified_strip
 from references.recognition.synth_ocr import training_records
 from synthetic.documents import __main__ as exporter
 from synthetic.documents.audit import audit, check_geometry, check_text
-from synthetic.documents.capture import capture
+from synthetic.documents.capture import annotations, capture
 from synthetic.documents.corpus import Corpus, document
 from synthetic.documents.engine import CAPTURES, LAYOUTS, variants
+from synthetic.documents.layout import Face, Plan, Slot
+from synthetic.documents.raster import paint
 from synthetic.documents.review import build_review
 
 
@@ -67,6 +70,43 @@ def test_determinism_independent_of_batches_and_modes(records):
     assert first[0][1]["page_id"] != first[1][1]["page_id"]
     with pytest.raises(ValueError, match="unique choices"):
         next(variants(records, 0, 1, captures=("scan", "scan")))
+
+
+@pytest.mark.parametrize("renderer", ["rust", "pillow"])
+def test_local_orientation_preserves_glyphs_and_edges(records, renderer):
+    plan = Plan(1024, 512, "fr", "labels")
+    face = Face(records[0], 27, 400)
+    for i in range(8):
+        x, y = 256 * (i % 4) + 18, 256 * (i // 4) + 114
+        plan.slots.append(Slot("Quai 89", x, y, 220, face, "label", i, "center", angle=90 * (i % 4), mirrored=i >= 4))
+    image, positions = paint(plan, renderer)
+    lines = annotations(plan, positions, np.eye(3), "character")
+    upright = image.crop(lines[0]["source_box"])
+    for line in lines:
+        np.testing.assert_array_equal(rectified_strip(image, line["quad"]), upright)
+    check_text({"lines": lines, "text": "\n".join(item["text"] for item in lines)}, "character")
+    _, row = next(variants(records, 73, 1, layouts=("labels",), renderers=(renderer,), captures=("photo",)))
+    check_geometry(row)
+    next(line for line in row["lines"] if line.get("mirrored"))["mirrored"] = False
+    with pytest.raises(ValueError, match="orientation"):
+        check_geometry(row)
+
+
+def test_dispatch_separates_graphics_and_captions(records):
+    zx = pytest.importorskip("zxingcpp")
+    for image, row in variants(
+        records, 110, 4, layouts=("dispatch",), renderers=("rust",), captures=("clean", "photo"), detail="word"
+    ):
+        check_geometry(row)
+        check_text(row, "word")
+        assert {item["kind"] for item in row["regions"]} == {"qr", "barcode", "plate", "icon", "chart"}
+        if row["capture"] == "clean":
+            for region in row["regions"]:
+                if region["kind"] in {"barcode", "qr"}:
+                    assert zx.read_barcode(image.crop(region["source_box"])).text == region["payload"]
+        for line in row["lines"]:
+            if line["kind"] in {"tick", "axis", "plate"}:
+                assert row["regions"][line["region"]]["kind"] == ("plate" if line["kind"] == "plate" else "chart")
 
 
 def _export_splits(records, tmp_path):
@@ -152,9 +192,12 @@ def test_pipeline_and_holdout_guards(records, tmp_path, monkeypatch):
     assert engine.metadata["history"][-1]["stage"] == "refine"
     with pytest.raises(ValueError, match="held-out"):
         corpus.include(held, [])
+    with pytest.raises(ValueError, match="no eligible"):
+        corpus.include(train, [], held_out=[records[0].family])
     runtime = _export_with_retry(args.output_dir / "ocr.pth", tmp_path / "bundle", monkeypatch)
     boxes = [line.box for line in page.lines[:5]]
     assert runtime.recognize(page.image, boxes, batch_size=3) == engine.recognize(page.image, boxes, batch_size=3)
+    _check_mixed(args.output_dir / "ocr.pth", train, fonts, records[1].family, engine)
     image_path = train.parent / json.loads(train.read_text().splitlines()[0])["image"]
     image_path.write_bytes(b"damage")
     with pytest.raises(ValueError, match="checksum"):
@@ -162,6 +205,30 @@ def test_pipeline_and_holdout_guards(records, tmp_path, monkeypatch):
     train.write_bytes(b"changed")
     with pytest.raises(ValueError, match="checksum"):
         Corpus(train)
+
+
+def _check_mixed(base, train, fonts, held, engine):
+    root = base.parents[1]
+    scenes, target, bundle = root / "scenes", root / "mixed", root / "cpu"
+    args = [f"--font-dir={fonts}", f"--held-out={held}", "--pages=3", "--renderers=rust", f"--output={scenes}"]
+    exporter.main(exporter.get_parser().parse_args([*args, "--layouts", "labels", "margin", "plates"]))
+    assert audit(scenes / "pages.jsonl")["sources"] == 3
+    common = [f"--documents={train}", f"--scenes={scenes / 'pages.jsonl'}", "--threads=1"]
+    steps = [f"--font-dir={fonts}", "--detector-steps=2", "--direction-steps=2"]
+    train_mixed.main(train_mixed.get_parser().parse_args([str(base), *common, *steps, f"--output-dir={target}"]))
+    mixed = DocumentOCR(target / "ocr.pth")
+    assert sum(mixed.metadata["parameters"].values()) < 320000
+    for name in ("reader", "layout", "detector"):
+        branch = mixed.detector.base if name == "detector" else getattr(mixed, name)
+        torch.testing.assert_close(getattr(engine, name).state_dict(), branch.state_dict(), rtol=0, atol=0)
+    with pytest.raises(ValueError, match="full precision"):
+        export.export(target / "ocr.pth", bundle, corpus=train)
+    export.export(target / "ocr.pth", bundle)
+    cpu = CompactOCR(bundle)
+    for name, shape in (("detector", (1, 1, 80, 112)), ("direction", (7, 1, 16, 96))):
+        x = np.random.default_rng(42).random(shape, dtype=np.float32)
+        for a, b in zip(mixed._run(name, images=x), cpu._run(name, images=x), strict=True):
+            np.testing.assert_allclose(a, b, rtol=1e-4, atol=1e-4)
 
 
 def _export_with_retry(checkpoint, bundle, monkeypatch):

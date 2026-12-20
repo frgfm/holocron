@@ -11,7 +11,7 @@ import io
 import json
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from importlib.metadata import version
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
 import numpy as np
@@ -22,7 +22,7 @@ from references.recognition.documents import DOCUMENT_ALPHABET
 
 from .capture import CAPTURES
 from .engine import variants
-from .layout import LAYOUTS
+from .layout import LAYOUTS, SCENES
 from .raster import BROWSER_RENDERERS, RENDERERS
 
 
@@ -32,7 +32,7 @@ def get_parser():
     parser.add_argument("--manifest", type=Path)
     parser.add_argument("--held-out", nargs="+", default=["Noto Serif", "Ubuntu"])
     parser.add_argument("--split", choices=("train", "held"), default="train")
-    parser.add_argument("--layouts", nargs="+", choices=LAYOUTS, default=LAYOUTS)
+    parser.add_argument("--layouts", nargs="+", choices=LAYOUTS + SCENES, default=LAYOUTS)
     parser.add_argument("--languages", nargs="+", choices=("en", "fr"), default=("en", "fr"))
     parser.add_argument("--renderers", nargs="+", choices=RENDERERS, default=("pillow",))
     parser.add_argument(
@@ -61,6 +61,11 @@ def main(args):
     training, held = split_fonts(inspect_fonts(records, DOCUMENT_ALPHABET), args.held_out)
     selected = training if args.split == "train" else held
     versions = {"pillow": pillow_version, "holocron-print": version("holocron-print"), "numpy": np.__version__}
+    if "dispatch" in args.layouts:
+        try:
+            versions["zxing-cpp"] = version("zxing-cpp")
+        except PackageNotFoundError as e:
+            raise ImportError("the dispatch layout requires uv sync --group ocr-symbols") from e
     if set(args.renderers).intersection(BROWSER_RENDERERS):
         versions["playwright"] = version("playwright")
     if "pdf" in args.renderers:

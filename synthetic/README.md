@@ -39,6 +39,12 @@ Python chooses the seeded document, wrapping and capture parameters. Rust applie
 
 Export keeps one PNG write in flight. The capture stage applies blur and noise in row bands. The manifest is finalized only after the last write succeeds. Rust changes the rendered pixels, so retain the renderer identifier when comparing runs.
 
+## Mixed directions and graphics
+
+Add `--layouts labels margin dispatch plates` to the [generation command](#fast-browser-free-generation) for rotated and mirrored label pairs, sideways margin text, illustrated shipping sheets and mock plates. The default layouts stay horizontal.
+
+Only `dispatch` needs the optional ZXing-C++ encoder (`uv sync --locked --only-group ocr-symbols`). Choose **Graphics and codes** in the viewer to inspect charts, icons, plates and codes. Printed captions stay in the transcript. Encoded values stay in the annotations, even after simulated damage.
+
 ## Control the data distribution
 
 - **Layout** cycles through invoices, account statements, technical catalogs, directories, newspapers, scientific papers and contracts. Use `--layouts directory catalog` to focus on dense small print. Use `--languages fr` to generate French only.
@@ -86,7 +92,9 @@ uv run --no-sync python -m references.recognition.evaluate_document "$run/print/
 `recipe.json` contains the configuration, dependency versions, font hashes, counts and SHA-256 of `pages.jsonl`. Each JSONL row names a relative PNG file and its hash. The manifest is finalized only after every image has been written.
 
 - `source_id` groups paired renderings. `page_id` identifies a renderer and capture. `transform` maps homogeneous coordinates on the clean page to the captured image. Image coordinates start at the upper left and increase rightward and downward.
-- `lines` is in reading order. Each entry contains text, a zero-based order, block, role, finer-grained kind, font information, the original ink rectangle and the projected quadrilateral. Corners are top left, top right, bottom right and bottom left. `bbox` encloses those corners. Geometry represents the ink before blur, spread and sensor noise.
+- `lines` is in reading order. Each entry contains text, a zero-based order, block, role, finer-grained kind, font information, the original ink rectangle and the projected quadrilateral. Corners follow the original text's top left, top right, bottom right and bottom left, even after rotation or reflection. `bbox` encloses those corners. Geometry represents the ink before blur, spread and sensor noise.
+- Transformed lines include `source_quad`, `mirrored` and clockwise `angle` in degrees. Reflection reverses the local horizontal axis before rotation. The page `transform` maps the resulting `source_quad` to `quad`. The same transform applies to words and character edges.
+- A line's optional `region` indexes the page's `regions` list. The chart rectangle covers the plot. A title, tick or axis label can belong to the chart while sitting outside the plot.
 - Cell entries include zero-based row and column, column span and the full projected cell outline. Grouped table headers cover multiple columns. The current OCR model only scores the anchor cell and text. It does not predict spans.
 - `--detail word` includes word quads and half-open character offsets. `--detail character` adds a pair of top and bottom points for every advance boundary. Code point i lies between boundaries i and i+1, including spaces. These are typographic positions. Several characters can share ink in a ligature. `--detail line` minimizes storage.
 - The audit checks page and manifest hashes, reading order, projected corners, clean box intersections, character coverage, word offsets, character edges and table occupancy. It flags crops with less than 24 grayscale levels of local contrast including a two-pixel margin. This is a diagnostic for erased text. It cannot certify legibility.

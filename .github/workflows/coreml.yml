@@ -63,9 +63,12 @@ jobs:
           xcrun --sdk iphonesimulator swiftc -typecheck -parse-as-library \
             -target arm64-apple-ios17.0-simulator -sdk "$(xcrun --sdk iphonesimulator --show-sdk-path)" \
             apps/ios/*.swift apps/shared/*.swift
-          for model in detector reader layout; do
+          for model in detector direction reader layout; do
             xcrun coremlcompiler compile "apps/shared/Models/$model.mlpackage" "$RUNNER_TEMP"
           done
+          cp apps/shared/Models/ocr.json "$RUNNER_TEMP/"
+          xcrun swiftc -parse-as-library -O apps/shared/{OCR,Orientation,Reader}.swift tests/ocr_coreml.swift -o "$RUNNER_TEMP/ocr-check"
+          "$RUNNER_TEMP/ocr-check"
       - uses: ./.github/actions/setup-python-uv
         with:
           architecture: arm64

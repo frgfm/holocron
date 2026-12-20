@@ -8,9 +8,10 @@
 import hashlib
 from contextlib import nullcontext
 
-from .capture import CAPTURES, annotations, capture
-from .layout import LAYOUTS, compose
+from .capture import CAPTURES, _corners, _project, annotations, capture
+from .layout import LAYOUTS, SCENES, compose
 from .raster import BROWSER_RENDERERS, RENDERERS, browser, paint
+from .scenes import scene
 
 
 def variants(
@@ -44,7 +45,7 @@ def variants(
     for chosen, available in [
         (renderers, RENDERERS),
         (captures if captures is not None else CAPTURES, CAPTURES),
-        (layouts, LAYOUTS),
+        (layouts, LAYOUTS + SCENES),
         (languages, ("en", "fr")),
     ]:
         if not chosen or len(set(chosen)) != len(chosen) or set(chosen) - set(available):
@@ -53,7 +54,7 @@ def variants(
         for index in range(seed, seed + count):
             layout = layouts[index % len(layouts)]
             lang = languages[index // len(layouts) % len(languages)]
-            plan = compose(records, index, layout, lang)
+            plan = (scene if layout in SCENES else compose)(records, index, layout, lang)
             source = f"print-v1-{index}-{lang}-{layout}"
             # Vary acquisition across layouts in a batch and across repeats
             # of the same (layout, language) pair, even for one-layout runs.
@@ -65,6 +66,10 @@ def variants(
                     capture_seed = int.from_bytes(hashlib.sha256(f"{source}-{mode}".encode()).digest()[:8], "big")
                     image, matrix, settings = capture(clean, mode, capture_seed, threads=threads)
                     lines = annotations(plan, positions, matrix, detail)
+                    regions = [
+                        {**item, "quad": _project(matrix, _corners(item["source_box"])).tolist()}
+                        for _, item in plan.graphics
+                    ]
                     yield (
                         image,
                         {
@@ -82,6 +87,7 @@ def variants(
                             "capture_seed": capture_seed,
                             "acquisition": settings,
                             "lines": lines,
+                            **({"regions": regions} if regions else {}),
                             "text": "\n".join(line["text"] for line in lines),
                         },
                     )

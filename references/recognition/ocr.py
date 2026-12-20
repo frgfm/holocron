@@ -9,7 +9,7 @@ import torch
 
 from holocron.models.recognition import ConvCTCRecognizer, PairwiseLayout
 from holocron.trainer import resolve_device
-from references.recognition.page_detection import line_detector
+from references.recognition.page_detection import MixedDetector, direction_classifier, line_detector
 from references.recognition.runtime import PRINT_ROLES, ROLES, CompactOCR, main
 
 
@@ -18,13 +18,18 @@ class DocumentOCR(CompactOCR):
 
     def __init__(self, path, device="cpu", *, scan=False):
         checkpoint = torch.load(path, map_location="cpu", weights_only=True)
-        if checkpoint.get("format") != 2 or tuple(checkpoint["roles"]) not in {ROLES, PRINT_ROLES}:
-            raise ValueError("expected a format 2 document checkpoint")
+        if checkpoint.get("format") not in {2, 3} or tuple(checkpoint["roles"]) not in {ROLES, PRINT_ROLES}:
+            raise ValueError("expected a compact document checkpoint")
         self.device = resolve_device(device)
         self.threads = torch.get_num_threads()
         self.scan = scan
         self.multiple = 4 if self.device.type == "cpu" else 128
-        self.detector = line_detector()
+        mixed = checkpoint["format"] == 3
+        self.detector = MixedDetector() if mixed else line_detector()
+        if mixed:
+            self.direction = direction_classifier()
+            self.direction.load_state_dict(checkpoint.pop("direction"))
+            self.direction.eval().to(self.device)
         self.reader = ConvCTCRecognizer(len(checkpoint["alphabet"]))
         self.layout = PairwiseLayout(len(checkpoint["roles"]))
         for name, model in (("detector", self.detector), ("reader", self.reader), ("layout", self.layout)):

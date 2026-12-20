@@ -10,9 +10,9 @@ mod holocron_print {
     #[pymodule_export]
     use super::capture::{blur, shade, spread};
     #[pymodule_export]
-    use super::pixels::{ink, resize, warp};
+    use super::pixels::{ink, ink_bounds, resize, warp};
     #[pymodule_export]
-    use super::regions::regions;
+    use super::regions::{components, regions};
     #[pymodule_export]
     use super::sheet::sheet;
 

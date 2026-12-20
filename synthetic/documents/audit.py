@@ -29,12 +29,31 @@ def check_geometry(row):
     overlap = np.minimum(source[:, None, 2:], source[None, :, 2:]) - np.maximum(
         source[:, None, :2], source[None, :, :2]
     )
-    if np.triu((overlap > 0).all(2), 1).any():
-        raise ValueError("overlapping source lines")
+    wanted = source[:, [0, 1, 2, 1, 2, 3, 0, 3]].reshape(-1, 4, 2).astype(float)
+    for i, line in enumerate(lines):
+        if "source_quad" in line:
+            wanted[i] = line["source_quad"]
+            u, v = wanted[i, [1, 3]] - wanted[i, 0]
+            angle = np.deg2rad(line["angle"])
+            direction = np.array([np.cos(angle), np.sin(angle)]) * (-1 if line["mirrored"] else 1)
+            if not np.allclose(u, direction * np.linalg.norm(u)) or not np.allclose(
+                v, np.array([-np.sin(angle), np.cos(angle)]) * np.linalg.norm(v)
+            ):
+                raise ValueError("orientation disagrees with source corners")
+        if "region" in line and not 0 <= line["region"] < len(row.get("regions", ())):
+            raise ValueError("unknown parent region")
+    if not np.allclose(source, np.hstack([wanted.min(1), wanted.max(1)]), atol=0.01, rtol=0):
+        raise ValueError("source boxes disagree with line corners")
+    # Oblique parallel labels can have overlapping enclosing boxes.
+    for i, j in zip(*np.triu((overlap > 1e-5).all(2), 1).nonzero(), strict=True):
+        p, q = wanted[i], wanted[j]
+        axes = np.vstack((p[[1, 3]] - p[0], q[[1, 3]] - q[0])).T
+        a, b = p @ axes, q @ axes
+        if np.all(np.minimum(a.max(0), b.max(0)) > np.maximum(a.min(0), b.min(0)) + 1e-5):
+            raise ValueError("overlapping source lines")
     quads = np.asarray([item["quad"] for item in lines])
     inverse = np.linalg.inv(row["transform"])
     original = project(quads, inverse)
-    wanted = source[:, [0, 1, 2, 1, 2, 3, 0, 3]].reshape(-1, 4, 2)
     if not np.allclose(original, wanted, atol=0.01, rtol=0):
         raise ValueError("line corners disagree with page transform")
     if np.any(quads < 0) or np.any(quads > [row["width"], row["height"]]):
@@ -42,6 +61,10 @@ def check_geometry(row):
     boxes = np.array([item["bbox"] for item in lines])
     if not np.allclose(boxes, np.hstack([quads.min(1), quads.max(1)]), rtol=0, atol=0.01):
         raise ValueError("line boxes disagree with projected corners")
+    for region in row.get("regions", ()):
+        x, y, r, b = region["source_box"]
+        if not np.allclose(project(np.asarray(region["quad"]), inverse), [[x, y], [r, y], [r, b], [x, b]], atol=0.01):
+            raise ValueError("region corners disagree with page transform")
 
 
 def check_text(row, detail):
@@ -67,7 +90,8 @@ def check_text(row, detail):
             raise ValueError("word spans disagree with line text")
         if detail == "character":
             edges = np.asarray(line["char_edges"])
-            if edges.shape != (len(text) + 1, 2, 2) or not np.all(np.diff(edges[:, :, 0], axis=0) > 0):
+            axis = np.asarray(line["quad"])[[1, 2]] - np.asarray(line["quad"])[[0, 3]]
+            if edges.shape != (len(text) + 1, 2, 2) or not np.all((np.diff(edges, axis=0) * axis).sum(2) > 0):
                 raise ValueError("invalid character advances")
             starts = [word["start"] for word in words]
             ends = [word["end"] for word in words]

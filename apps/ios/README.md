@@ -6,7 +6,7 @@ and bundle it with the same SwiftUI app. The app has no server, API key, Python 
 
 ## Run the app
 
-Keep `apps/ios` and [`apps/shared`](../shared/) together. XcodeGen includes the shared Swift reader and [Core ML models](../shared/Models/) in the app. The detector, line reader and layout model come from the 292,083-parameter checkpoint trained on synthetic English and French print. The [model metadata](../shared/Models/ocr.json) records its SHA-256 and alphabet. No download or training is needed.
+Keep `apps/ios` and [`apps/shared`](../shared/) together. The project includes the [Core ML models](../shared/Models/) and [checkpoint metadata](../shared/Models/ocr.json). No download or training is needed.
 
 On a Mac with Xcode and XcodeGen, run these commands from the repository root.
 
@@ -19,6 +19,8 @@ open Holocron.xcodeproj
 For a simulator, choose an iPhone destination and press **⌘R**. For a physical phone, choose your team in **Signing & Capabilities**. Change the bundle identifier if Xcode asks for a unique one. Select the paired iPhone and press **⌘R**. See [Apple’s device setup](https://developer.apple.com/documentation/xcode/running-your-app-on-simulated-or-physical-devices).
 
 ## Scan text
+
+Choose **Holocron → Try mixed directions** to inspect upright, vertical, upside-down and mirrored print. **Text** keeps the line angles and makes mirrored words readable.
 
 Allow camera access. In Photo or Live, tap the part of the page you want to focus on. A prune square marks the target. The camera also adjusts exposure there when supported. Switch modes above the shutter.
 
@@ -33,7 +35,7 @@ Word positions are estimates. The reader locates spaces as it decodes each line,
 
 Live accepts at most five frames per second, skipping frames while the model is busy. It uses up to 1,920 pixels on the long side and skips tilt correction to keep highlights aligned with the preview. Hold the phone steady and level. The timer measures OCR and any tilt correction, excluding capture, decoding, model loading and display. Check names, amounts, accents and punctuation against the original.
 
-The app runs all three models on the CPU. On an iPhone 13 mini running iOS 18.4.1, Photo OCR took a median of 104 ms across 12 images scanned twice after warm-up. Allowing the Neural Engine for the detector and reader gave a similar 103 ms. Allowing the GPU for both took 125 ms. All nine configurations produced the same transcripts on these images. These times exclude camera capture and can vary with page density.
+The app uses CPU. In an earlier mixed-direction build, 22 stored images on an iPhone 13 mini took a median 116 ms on CPU, 113 ms with the Neural Engine allowed and 139 ms with the GPU allowed. Transcripts matched across settings.
 
 In the iOS simulator, **Photos** loads a picture into the viewfinder. **Photo** waits for the shutter. **Live** automatically reads the loaded frame once. **Clear** removes it. Continuous capture, focus, the flashlight and the document scanner require a physical device.
 
@@ -44,8 +46,10 @@ On Apple Silicon, start at the repository root with a [compact PyTorch checkpoin
 ```sh
 uv sync --locked --group ocr --extra coreml --inexact
 .venv/bin/python -m references.recognition.export_coreml \
-  checkpoints/ocr/v2/release/ocr.pth checkpoints/ocr/v2/coreml
+  checkpoints/ocr/mixed/model/ocr.pth checkpoints/ocr/mixed/coreml
 ```
+
+The [mixed training recipe](../../references/recognition/COMPACT.md#mixed-directions) produces a format 3 checkpoint. A format 2 checkpoint omits the direction classifier and reads upright print. Regenerate the project after switching formats.
 
 ## Model interface
 
@@ -55,10 +59,11 @@ The reader's batch normalization is folded into the exported convolutions. Paddi
 
 | Package | Inputs | Outputs |
 |---|---|---|
-| detector | `images` [1,1,H,W], multiples of 8 through 1536, paper 0 and ink 1 | `regions` [1,3,H,W] with center logits and two offset channels |
+| detector | `images` [1,1,H,W], multiples of 8 through 1536, paper 0 and ink 1 | `regions` [1,3,H,W] for upright lines and `oriented` [1,4,H/2,W/2] for line centers, height and axis |
+| direction | `images` [B,1,16,96], B up to 128, normalized ink | `logits` [B,5] for four axis flips or non-text |
 | reader | `images` [B,1,32,W], B up to 16, W a multiple of 4 through 4104, paper +1 and ink −1. `lengths` [B] Int32 in frames | `logp` [W/4,B,173] with CTC blank at index 0 |
 | layout | `lines` [N,10], 1–512 lines, normalized boxes and six text statistics | `roles` [N,5] and `scores` [N,N] |
 
 The app decodes still images at up to 2,560 pixels on the long side. It returns plain text and does not reconstruct table cells or math markup. For pages with more than 1,500 initial detections, scan a smaller section.
 
-Swift uses its own tilt correction and fragment joining. To limit memory use, the app compares up to 256 lines per layout pass, while Python compares up to 512. Each line pair still gets a score, but the surrounding context differs on dense pages. Check reading order when comparing the two outputs.
+Vision can correct page perspective. HolOCRon reads the text. Sampling and batch sizes differ between Swift and Python, so check dense pages and short labels on the target device.

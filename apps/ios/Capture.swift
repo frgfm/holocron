@@ -5,11 +5,6 @@ import PhotosUI
 import SwiftUI
 import VisionKit
 
-extension Color {
-    static let prune = Color(red: 120 / 255, green: 48 / 255, blue: 94 / 255)
-    static let pruneLight = Color(red: 174 / 255, green: 121 / 255, blue: 165 / 255)
-}
-
 // A frame is accepted only when the reader is waiting for one. The preview
 // runs independently, even when OCR takes longer than the sampling interval.
 private final class Frames: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
@@ -229,9 +224,21 @@ struct Capture: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 9) {
-                Image("Holocron").resizable().frame(width: 31, height: 31)
-                    .foregroundStyle(Color.pruneLight).accessibilityHidden(true)
-                Text("Holocron").font(.title3.weight(.semibold)).tracking(-0.6)
+                Menu {
+                    Button("Try mixed directions", systemImage: "text.viewfinder") {
+                        if let url = Bundle.main.url(forResource: "Sample", withExtension: "png"),
+                           let data = try? Data(contentsOf: url) { accept(.snap(data)) }
+                    }
+                    let info = Bundle.main.infoDictionary
+                    Text("\(info?["CFBundleShortVersionString"] as? String ?? "") · Build \(info?["CFBundleVersion"] as? String ?? "")")
+                } label: {
+                    HStack(spacing: 9) {
+                        Image("Holocron").resizable().frame(width: 31, height: 31)
+                            .foregroundStyle(Color.pruneLight).accessibilityHidden(true)
+                        Text("Holocron").font(.title3.weight(.semibold)).tracking(-0.6)
+                        Image(systemName: "chevron.down").font(.caption2.weight(.bold)).foregroundStyle(.secondary)
+                    }
+                }.accessibilityLabel("Holocron")
                 Spacer()
                 #if targetEnvironment(simulator)
                     Text("Simulator").font(.caption.monospaced()).foregroundStyle(.secondary)
@@ -436,11 +443,12 @@ private struct LiveOverlay: View {
     var body: some View {
         let size = CGSize(width: page?.image.width ?? 1, height: page?.image.height ?? 1)
         let lines = page?.lines ?? []
-        func distance(_ box: CGRect) -> CGFloat {
-            let dx = max(0, abs(box.midX - size.width / 2) - box.width / 2)
-            return hypot(dx, box.midY - size.height / 2)
+        func distance(_ line: OCR.Line) -> CGFloat {
+            let center = CGPoint(x: size.width / 2, y: size.height / 2).applying(line.transform.inverted())
+            let dx = max(0, abs(line.local.midX - center.x) - line.local.width / 2)
+            return hypot(dx, line.local.midY - center.y)
         }
-        let index = lines.indices.min { distance(lines[$0].box) < distance(lines[$1].box) }
+        let index = lines.indices.min { distance(lines[$0]) < distance(lines[$1]) }
         return Highlights(lines: lines, size: size, selection: index).overlay(alignment: .bottom) {
             Text(error ?? index.map { lines[$0].text } ?? (page == nil ? "Reading…" : "No text found"))
                 .font(.body.weight(.medium)).lineLimit(2).minimumScaleFactor(0.8)
