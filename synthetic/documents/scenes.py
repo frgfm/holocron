@@ -72,21 +72,11 @@ def scene(records, seed, layout, language):
 
     def label(text, x, y, width, size, kind="label", angle=0, mirror=False, parent=None, face=None):
         font = Face(face or body, size, rng.choice((400, 450, 600)))
-        plan.slots.append(
-            Slot(
-                text,
-                x - width // 2,
-                y - size // 2,
-                width,
-                font,
-                kind,
-                len(plan.slots),
-                "center",
-                angle=angle,
-                mirrored=mirror,
-                region=parent,
-            )
+        left, top = x - width // 2, y - size // 2
+        slot = Slot(
+            text, left, top, width, font, kind, len(plan.slots), "center", angle=angle, mirrored=mirror, region=parent
         )
+        plan.slots.append(slot)
 
     def graphic(kind, x, y, bitmap, **info):
         box = [x, y, x + bitmap.width, y + bitmap.height]
@@ -113,9 +103,9 @@ def scene(records, seed, layout, language):
             rows = [(0, value, 402, rng.randint(48, 74))]
         else:
             rows = [(-32, letters, 361, 51), (36, number, 361, 51)]
+        a = math.radians(angle)
+        dx = -18 if mirror else 18
         for dy, text, width, size in rows:
-            a = math.radians(angle)
-            dx = -18 if mirror else 18
             cx = x + round(scale * (dx * math.cos(a) - dy * math.sin(a)))
             cy = y + round(scale * (dx * math.sin(a) + dy * math.cos(a)))
             label(text, cx, cy, round(scale * width), round(scale * size), "plate", angle, mirror, idx, face)
@@ -146,10 +136,11 @@ def scene(records, seed, layout, language):
         poses.append((rng.choice((25, 45, 130, 205, 325)), False))
         rng.shuffle(poses)
         names = (
-            ("Sortie", "Arrivée", "Fragile", "Dépôt", "Quai", "Contrôle", "Réserve", "Entrée", "Retours")
+            "Sortie Arrivée Fragile Dépôt Quai Contrôle Réserve Entrée Retours"
             if fr
-            else ("Dispatch", "Transfer", "Fragile", "Station", "Gate", "Inspection", "Storage", "Entrance", "Returns")
-        )
+            else "Dispatch Transfer Fragile Station Gate Inspection Storage Entrance Returns"
+        ).split()
+        cities = ["Nantes", "Québec", "Tours", "Bordeaux", "Lille", "Manchester", "York", "Leeds", "Dublin", "Oxford"]
         for i, (base, mirror) in enumerate(poses):
             row, col = divmod(i, 3)
             x, y = 234 + col * 406 + rng.randint(-16, 16), 391 + row * 426 + rng.randint(-16, 16)
@@ -157,33 +148,11 @@ def scene(records, seed, layout, language):
             a = math.radians(angle)
             size = rng.randint(21, 43)
             face = rng.choice(records)
-            name = (
-                names[i]
-                if rng.random() < 0.65
-                else rng.choice((
-                    "Nantes",
-                    "Québec",
-                    "Tours",
-                    "Bordeaux",
-                    "Lille",
-                    "Manchester",
-                    "York",
-                    "Leeds",
-                    "Dublin",
-                    "Oxford",
-                ))
-            )
-            for offset, text, height in [(-23, name, size), (24, _token(rng, rng.randint(5, 11)), rng.randint(16, 31))]:
-                label(
-                    text,
-                    round(x - offset * math.sin(a)),
-                    round(y + offset * math.cos(a)),
-                    304,
-                    height,
-                    angle=angle,
-                    mirror=mirror,
-                    face=face,
-                )
+            name = names[i] if rng.random() < 0.65 else rng.choice(cities)
+            token = _token(rng, rng.randint(5, 11))
+            for offset, text, height in ((-23, name, size), (24, token, rng.randint(16, 31))):
+                cx, cy = round(x - offset * math.sin(a)), round(y + offset * math.cos(a))
+                label(text, cx, cy, 304, height, angle=angle, mirror=mirror, face=face)
         return plan
 
     label("Expédition" if fr else "Dispatch", 262, 225, 390, 48, face=heavy)
@@ -204,34 +173,18 @@ def scene(records, seed, layout, language):
     idx = graphic("chart", 220, 780, chart, style=style)
     label("Volume hebdomadaire" if fr else "Weekly volume", 329, 701, 530, 39, "caption", parent=idx, face=heavy)
     label("Colis par jour" if fr else "Boxes per day", 106, 964, 340, 31, "axis", 270, parent=idx)
-    label(
-        rng.choice(("Janvier", "Février", "Décembre") if fr else ("January", "February", "December")),
-        1153,
-        964,
-        329,
-        28,
-        "axis",
-        90,
-        parent=idx,
-    )
+    month = rng.choice(("Janvier", "Février", "Décembre") if fr else ("January", "February", "December"))
+    label(month, 1153, 964, 329, 28, "axis", 90, parent=idx)
     unit = rng.choice((5, 10, 15, 20, 25, 50))
     for i in range(4):
         label(str((4 - i) * unit), 174, 786 + i * 90, 62, 27, "tick", parent=idx)
-    days = (
-        ("Lun", "Mar", "Mer", "Jeu", "Ven", "Sam", "Dim") if fr else ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
-    )
+    days = ("Lun Mar Mer Jeu Ven Sam Dim" if fr else "Mon Tue Wed Thu Fri Sat Sun").split()
     for i, day in enumerate(days):
         label(day, 290 + i * 120, 1189, 107, 25, "tick", parent=idx)
     plan.marks.append((65, 1252, 1215, 1254, 136))
     plate(322, 1390, heavy)
-    label(
-        rng.choice(("Contrôle", "Réception", "Approuvé") if fr else ("Checked", "Received", "Approved")),
-        764,
-        1390,
-        300,
-        36,
-        mirror=True,
-    )
+    stamp = rng.choice(("Contrôle", "Réception", "Approuvé") if fr else ("Checked", "Received", "Approved"))
+    label(stamp, 764, 1390, 300, 36, mirror=True)
     for x, symbol in zip((974, 1106), rng.sample(("up", "dry", "fragile"), 2), strict=True):
         graphic("icon", x, 1341, _icon(symbol), symbol=symbol)
     return plan

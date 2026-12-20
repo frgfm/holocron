@@ -40,10 +40,12 @@ def check_geometry(row):
                 v, np.array([-np.sin(angle), np.cos(angle)]) * np.linalg.norm(v)
             ):
                 raise ValueError("orientation disagrees with source corners")
-        if "region" in line and not 0 <= line["region"] < len(row["regions"]):
+        if "region" in line and not 0 <= line["region"] < len(row.get("regions", ())):
             raise ValueError("unknown parent region")
+    if not np.allclose(source, np.hstack([wanted.min(1), wanted.max(1)]), atol=0.01, rtol=0):
+        raise ValueError("source boxes disagree with line corners")
     # Oblique parallel labels can have overlapping enclosing boxes.
-    for i, j in zip(*np.triu((overlap > 0.01).all(2), 1).nonzero(), strict=True):
+    for i, j in zip(*np.triu((overlap > 1e-5).all(2), 1).nonzero(), strict=True):
         p, q = wanted[i], wanted[j]
         axes = np.vstack((p[[1, 3]] - p[0], q[[1, 3]] - q[0])).T
         a, b = p @ axes, q @ axes
@@ -60,8 +62,8 @@ def check_geometry(row):
     if not np.allclose(boxes, np.hstack([quads.min(1), quads.max(1)]), rtol=0, atol=0.01):
         raise ValueError("line boxes disagree with projected corners")
     for region in row.get("regions", ()):
-        x, y, w, h = region["source_box"]
-        if not np.allclose(project(np.asarray(region["quad"]), inverse), [[x, y], [w, y], [w, h], [x, h]], atol=0.01):
+        x, y, r, b = region["source_box"]
+        if not np.allclose(project(np.asarray(region["quad"]), inverse), [[x, y], [r, y], [r, b], [x, b]], atol=0.01):
             raise ValueError("region corners disagree with page transform")
 
 

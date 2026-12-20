@@ -20,7 +20,7 @@ from torchvision.ops import box_iou
 from references.classification._fonts import _sha256
 from references.recognition.documents import Document, Line
 from references.recognition.ocr import DocumentOCR
-from references.recognition.runtime import CompactOCR, centers_in_quad, corners, markdown
+from references.recognition.runtime import CompactOCR, corners, inside_quad, markdown
 from references.recognition.synth_ocr import read_page, source_group
 from synthetic.documents.corpus import document
 
@@ -77,7 +77,8 @@ def _matches(candidates):
 
 
 def _region_text(lines, q):
-    return [line.text for line, keep in zip(lines, centers_in_quad(lines, q), strict=True) if keep]
+    centers = np.array([corners(line).mean(0) for line in lines])
+    return [line.text for line, keep in zip(lines, inside_quad(centers, q), strict=True) if keep]
 
 
 def measure(page, predicted, oracle_texts, groups=None, codes=None):

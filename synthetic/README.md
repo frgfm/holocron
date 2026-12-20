@@ -41,28 +41,9 @@ Export keeps one PNG write in flight. The capture stage applies blur and noise i
 
 ## Mixed directions and graphics
 
-The default layouts stay horizontal. Four optional layouts add independent line orientations. Each label is printed and positioned before the page goes through the usual capture simulation.
+Add `--layouts labels margin dispatch plates` to the [generation command](#fast-browser-free-generation) for rotated and mirrored label pairs, sideways margin text, illustrated shipping sheets and mock plates. The default layouts stay horizontal.
 
-| Layout | Contents |
-| --- | --- |
-| `labels` | Paired captions and identifiers with quarter turns, oblique angles and reflections |
-| `margin` | A horizontal invoice, paper or contract with a single sideways reference |
-| `dispatch` | An illustrated shipping sheet with a QR code, Code 128 or EAN-13, chart labels, handling icons and plate text |
-| `plates` | Six mock plates with varied sizes, fasteners, one or two rows, rotations and reflections |
-
-Only `dispatch` needs the optional ZXing-C++ encoder. To review all four after preparing the fonts, run these commands from the repository root.
-
-```sh
-uv sync --locked --only-group ocr-symbols
-run=checkpoints/ocr/engine
-uv run --no-sync python -m synthetic.documents --font-dir "$run/fonts" --manifest synthetic/fonts/ocr-print.json \
-  --renderers rust --layouts labels margin dispatch plates --captures clean photo --detail character \
-  --pages 8 --seed 682000 --output "$run/scenes"
-uv run --no-sync python -m synthetic.documents.audit "$run/scenes/pages.jsonl"
-uv run --no-sync python -m synthetic.documents.review "$run/scenes/pages.jsonl"
-```
-
-In the viewer, choose **Graphics and codes** to inspect a region, its payload or its associated text. Printed captions stay in the transcript. Encoded values appear only in the region labels. A simulated capture may damage a code enough to prevent decoding.
+Only `dispatch` needs the optional ZXing-C++ encoder (`uv sync --locked --only-group ocr-symbols`). Choose **Graphics and codes** in the viewer to inspect charts, icons, plates and codes. Printed captions stay in the transcript. Encoded values stay in the annotations, even after simulated damage.
 
 For [code localization training](../references/recognition/COMPACT.md#mixed-directions), the trainer streams rotated and reflected crops, including Code 39, Code 128, EAN-8, EAN-13 and QR symbols. It records the target area before it erases bars or finder patterns. Text, charts and ruled tables teach the detector what to ignore. ZXing-C++ generates the symbols. The loss uses only their location and type.
 

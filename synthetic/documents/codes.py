@@ -33,7 +33,7 @@ def _place(center, scale, rng):
     axes = np.float32([[c, -s], [s, c]]) * scale
     if rng.random() < 0.25:
         axes[:, 0] *= -1
-    dest = _SIDE * np.array([rng.uniform(0.18, 0.82), rng.uniform(0.18, 0.82)])
+    dest = _SIDE * np.array([rng.uniform(0.18, 0.82) for _ in range(2)])
     return np.column_stack((axes, dest - axes @ center))
 
 
@@ -69,11 +69,11 @@ def _crop(sample, rng, focus=False):
     if not focus and rng.random() < 0.45:
         matrix = np.column_stack((np.eye(2), np.rint(_SIDE / 2 - center)))
         scale = 1
-    window = inverse(matrix)
     x, y = np.maximum(0, (center - 1.3 * _SIDE / scale).astype(int))
-    window[:, 2] -= [x, y]
     span = math.ceil(2.6 * _SIDE / scale)
     patch = image[y : y + span, x : x + span]
+    window = inverse(matrix)
+    window[:, 2] -= [x, y]
     if not codes and rng.random() < 0.2:
         # Thin, regularly spaced table rules are hard negatives for linear codes.
         patch = patch.copy()
@@ -91,14 +91,18 @@ def _crop(sample, rng, focus=False):
 def _symbol(qr, rng):
     kind = "QRCode" if qr else rng.choice(("Code128", "Code128", "EAN13", "EAN8", "Code39"))
     if kind.startswith("EAN"):
-        text = "".join(rng.choices(string.digits, k=12 if kind == "EAN13" else 7))
+        chars, n = string.digits, 12 if kind == "EAN13" else 7
     else:
+        chars = string.ascii_uppercase + string.digits
         n = rng.choice((9, 13, 16, 24, 40, 65, 112)) if qr else rng.randint(4, 14)
-        text = "".join(rng.choices(string.ascii_uppercase + string.digits, k=n))
-    raw = np.asarray(_code(text, 0, kind)[0])
-    y, x = np.where(raw < 128)
+    raw = np.asarray(_code("".join(rng.choices(chars, k=n)), 0, kind)[0])
+    y, x = np.nonzero(raw < 128)
     left, top, right, bottom = x.min(), y.min(), x.max() + 1, y.max() + 1
     return raw, np.float32([[left, top], [right, top], [right, bottom], [left, bottom]])
+
+
+def _blur(a, sigma):
+    return np.frombuffer(native.blur(a.tobytes(), a.shape[::-1], sigma, 2, 1), np.uint8).reshape(a.shape)
 
 
 def _stamp(sample, symbol, qr, rng):
@@ -122,9 +126,7 @@ def _stamp(sample, symbol, qr, rng):
             card[:, x : x + round(w * rng.uniform(0.04, 0.2))] = 255
     card = card.repeat(3, 0).repeat(3, 1)
     if width < 2 * w:
-        card = np.frombuffer(native.blur(card.tobytes(), card.shape[::-1], w / width, 2, 1), np.uint8).reshape(
-            card.shape
-        )
+        card = _blur(card, w / width)
     window = inverse(matrix)
     window[:, 2] += 1
     window *= 3
@@ -135,9 +137,7 @@ def _stamp(sample, symbol, qr, rng):
         low, high = high, low
     image = np.where(mask > 127, np.linspace(low, high, 256, dtype=np.uint8)[label], pixels)
     if rng.random() < 0.8:
-        image = np.frombuffer(
-            native.blur(image.tobytes(), image.shape, rng.uniform(0.15, min(1.1, 0.004 * width + 0.24)), 2, 1), np.uint8
-        ).reshape(image.shape)
+        image = _blur(image, rng.uniform(0.15, min(1.1, 0.004 * width + 0.24)))
     if rng.random() < 0.2:
         image = np.asarray(jpeg(image, rng.randint(35, 90)))
     return image, target
@@ -155,8 +155,8 @@ def code_batches(pages, scenes, rng, steps):
             _crop(rng.choice(backgrounds), rng),
             _crop(rng.choice(others), rng),
             _crop(rng.choice(positives), rng, True),
+            *(_stamp(rng.choice(backgrounds), rng.choice(bank[k]), k, rng) for k in (0, 0, 1, 1)),
         ]
-        batch.extend(_stamp(rng.choice(backgrounds), rng.choice(bank[k]), k, rng) for k in (0, 1) for _ in range(2))
         images, labels = zip(*batch, strict=True)
         yield (
             torch.from_numpy(np.stack(images)[:, None]).float().div_(-255).add_(1),

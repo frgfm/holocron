@@ -99,7 +99,8 @@ private struct Review: View {
                     if tab == .codes {
                         codeList(codes, in: page.image)
                     } else if tab == .text, lines.isEmpty {
-                        Text("No text found").foregroundStyle(.secondary)
+                        Text(page.dense ? OCR.Failure.dense.localizedDescription : "No text found")
+                            .foregroundStyle(.secondary)
                     } else if tab == .text {
                         Reconstruction(image: page.image, lines: lines).id(bodyOnly)
                     } else {
@@ -143,7 +144,7 @@ private struct Review: View {
                     .font(.headline).frame(maxWidth: .infinity, minHeight: 54)
                     .foregroundStyle(.white).background(Color.prune, in: RoundedRectangle(cornerRadius: 14))
                 }
-                .disabled(reading != nil || (copy.value.isEmpty && !readCode && !showCodes))
+                .disabled(reading != nil || decoded == "" || (copy.value.isEmpty && !readCode && !showCodes))
                 .sensoryFeedback(.success, trigger: copied) { _, value in value }
             }
         }
@@ -181,28 +182,19 @@ private struct Review: View {
     }
 
     private func codeList(_ codes: [Barcode], in image: CGImage) -> some View {
-        ScrollView {
-            LazyVStack(spacing: 0) {
-                ForEach(codes.indices, id: \.self) { index in
-                    let code = codes[index]
-                    Button {
-                        tab = .page
-                        selectedCode = code
-                    } label: {
-                        HStack(spacing: 14) {
-                            if let crop = image.cropping(to: code.cropRect(in: image)) {
-                                Image(decorative: crop, scale: 1).resizable().scaledToFit()
-                                    .frame(width: 96, height: 72)
-                            }
-                            Text(code.type).font(.headline)
-                            Spacer(minLength: 0)
-                            Image(systemName: "scope").foregroundStyle(.secondary)
-                        }.padding(.vertical, 16).contentShape(Rectangle())
-                    }.accessibilityHint("Show on page")
-                    Divider()
-                }
-            }
-        }
+        List(codes.indices, id: \.self) { index in
+            let code = codes[index]
+            Button { tab = .page; selectedCode = code } label: {
+                HStack(spacing: 14) {
+                    if let crop = image.cropping(to: code.cropRect(in: image)) {
+                        Image(decorative: crop, scale: 1).resizable().scaledToFit().frame(width: 96, height: 72)
+                    }
+                    Text(code.type).font(.headline)
+                    Spacer(minLength: 0)
+                    Image(systemName: "scope").foregroundStyle(.secondary)
+                }.padding(.vertical, 8).contentShape(Rectangle())
+            }.accessibilityHint("Show on page")
+        }.listStyle(.plain)
     }
 
     private func restart() {
@@ -300,7 +292,7 @@ private struct Proof: View {
                         .contentShape(Rectangle())
                         .gesture(DragGesture(minimumDistance: 0).onChanged { value in
                             let p = value.location.applying(transform.inverted())
-                            if let code = codes.first(where: { $0.contains(p, padding: 10 / s) }) {
+                            if let code = codes.first(where: { $0.path.contains(p) }) {
                                 selection = nil
                                 selectedCode = code
                                 return
@@ -311,7 +303,8 @@ private struct Proof: View {
                                 guard bounds.insetBy(dx: -8 / s, dy: -6 / s).contains(q) else { return nil }
                                 return (i, abs(bounds.midY - q.y))
                             }.min { $0.1 < $1.1 }?.0
-                            if line != nil || value.translation == .zero { selection = line; selectedCode = nil }
+                            let code = line == nil ? codes.first { $0.contains(p, padding: 10 / s) } : nil
+                            if line != nil || code != nil || value.translation == .zero { selection = line; selectedCode = code }
                         })
                     if let preview {
                         Text(verbatim: preview.text)

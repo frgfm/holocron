@@ -447,13 +447,13 @@ private struct LiveOverlay: View {
     var body: some View {
         let size = CGSize(width: page?.image.width ?? 1, height: page?.image.height ?? 1)
         let lines = page?.lines ?? []
+        let center = CGPoint(x: size.width / 2, y: size.height / 2)
         func distance(_ line: OCR.Line) -> CGFloat {
-            let center = CGPoint(x: size.width / 2, y: size.height / 2).applying(line.transform.inverted())
-            let dx = max(0, abs(line.local.midX - center.x) - line.local.width / 2)
-            return hypot(dx, line.local.midY - center.y)
+            let p = center.applying(line.transform.inverted())
+            let dx = max(0, abs(line.local.midX - p.x) - line.local.width / 2)
+            return hypot(dx, line.local.midY - p.y)
         }
         let codes = page?.codes ?? []
-        let center = CGPoint(x: size.width / 2, y: size.height / 2)
         let code = codes.first { $0.contains(center, padding: size.width * 0.02) } ?? (lines.isEmpty ? codes.first : nil)
         let index = code == nil ? lines.indices.min { distance(lines[$0]) < distance(lines[$1]) } : nil
         let caption = code?.type ?? index.map { lines[$0].text }

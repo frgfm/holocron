@@ -22,11 +22,11 @@ def rectified_strip(image, quad):
     sides = np.linalg.norm(points - np.roll(points, 1, axis=0), axis=1)
     w = max(1, round(float((sides[1] + sides[3]) / 2)))
     h = max(1, round(float((sides[0] + sides[2]) / 2)))
-    x, y = np.floor(points.min(0)).astype(int)
-    end, base = np.ceil(points.max(0)).astype(int)
-    # Crop first so a batch of short strings never copies a full page per string.
-    crop = np.asarray(image.crop((x - 2, y - 2, end + 2, base + 2)).convert("L"))
-    points -= [x - 2, y - 2]
+    # Clip before cropping. Pillow fills out-of-page pixels with black.
+    lo = np.clip(np.floor(points.min(0)).astype(int) - 2, 0, np.subtract(image.size, 1))
+    hi = np.clip(np.ceil(points.max(0)).astype(int) + 2, lo + 1, image.size)
+    crop = np.asarray(image.crop((*lo, *hi)).convert("L"))
+    points -= lo
     target = np.array([[0, 0], [w, 0], [w, h], [0, h]], np.float32)
     # Quads describe pixel edges. The sampler maps integer pixel centers.
     # Without the half-pixel translation a reflection loses the last column.
@@ -174,7 +174,7 @@ def join(image, quads):
         ok = (gap > -0.62 * height[i]) & (gap < 4.2 * height[i]) & (abs(delta @ normal[i]) < 0.26 * height[i])
         single = (width < 1.4 * height) & (width[i] > 2.5 * height[i])
         ok &= (abs(height - height[i]) < 0.46 * height[i]) & ((u @ u[i] > 0.955) | single)
-        for j in np.flatnonzero(ok):
+        for j in np.flatnonzero(ok & (groups != groups[i])):
             if gap[j] <= 1.1 * height[i] or _connected(image, center, u[i], normal[i], width[i], height[i], gap[j]):
                 groups[groups == groups[j]] = groups[i]
     out = []
@@ -192,8 +192,41 @@ def join(image, quads):
     return out
 
 
+def _reconcile(quads, boxes):
+    if len(quads) < 2:
+        return quads
+    q = np.array(quads)
+    cx, cy = q.mean(1).T
+    w, h = np.linalg.norm(q[:, [1, 3]] - q[:, :1], axis=2).T
+    tilt = abs(q[:, 1, 1] - q[:, 0, 1]) / w
+    keep = np.ones(len(q), bool)
+    # A wider upright box can reconnect fragments of a single baseline.
+    for x, y, r, b in boxes:
+        height = b - y
+        if r - x <= 3 * height:
+            continue
+        ids = np.flatnonzero((x < cx) & (cx < r) & (abs(cy - (y + b) / 2) < height * 0.24))
+        if ids.size < 2:
+            continue
+        k = ids[w[ids].argmax()]
+        aligned = (tilt[ids] < 0.12) | (w[ids] < 1.5 * height)
+        good = keep[ids] & aligned & (h[ids] > 0.6 * height) & (h[ids] < 1.5 * height)
+        if tilt[k] < 0.07 and w[k] < (r - x) * 0.85 and good.all():
+            q[k] = [[x, y], [r, y], [r, b], [x, b]]
+            keep[ids] = False
+            keep[k] = True
+    # Short digits inherit the axis of the other labels in their column.
+    for i in np.flatnonzero(keep & (tilt > 0.97) & (w < 1.45 * h)):
+        dy = abs(cy - cy[i])
+        column = keep & (tilt < 0.12) & (abs(cx - cx[i]) < 0.52 * h[i])
+        same = column & (dy > h[i]) & (dy < 9 * h[i]) & (abs(h - w[i]) < 0.5 * h[i])
+        if same.sum() >= 2:
+            q[i] = q[i, [3, 0, 1, 2]]
+    return q[keep]
+
+
 def select(image, boxes, out, scale, model, read):
-    quads = join(image, list(regions(out, scale)))
+    quads = _reconcile(join(image, list(regions(out, scale))), boxes)
     lines = orient([strip(image, q, extend=True) for q in quads], model)
     # Vertical rules and paper folds can look like text. Ask the reader to
     # corroborate an isolated change of direction before replacing any lines.
@@ -210,18 +243,18 @@ def select(image, boxes, out, scale, model, read):
         if small or long_side or (a.shape[1] > 1.8 * a.shape[0] and best - second > 1):
             possible.append(i)
     if not possible:
-        return boxes, []
+        return boxes, [], False
     # In a mostly upright document only the likely exceptions need reading.
     quorum = max(2, count / 15)
     multiple = len(possible) >= quorum or small
-    ids = list(range(len(lines))) if multiple else list(possible)
+    ids = range(len(lines)) if multiple else possible
     readings = dict(zip(ids, read([lines[i][0] for i in ids]), strict=True))
     support = []
     side, uncertain = [], []
     for i in possible:
         a, q, scores = lines[i]
         text, confidence = readings[i]
-        n = sum(c.isalnum() for c in text)
+        n = sum(map(str.isalnum, text))
         # A page number alone cannot settle orientation (e.g. 68 vs 89).
         if confidence < 0.7 or n < 3:
             continue
@@ -234,20 +267,27 @@ def select(image, boxes, out, scale, model, read):
     # One row of slanted tick labels should not change how the document's
     # paragraphs and tables are ordered. Check for a common horizontal band.
     if not support:
-        return boxes, []
+        return boxes, [], False
     spans = np.asarray(support)[:, :, 1]
     distributed = spans.min(1).max() > spans.max(1).min()
-    if small or (len(support) >= quorum and (len(support) * 3 >= count or (len(side) >= 2 and distributed))):
-        return [], [(t, lines[i][1]) for i, (t, prob) in readings.items() if prob >= 0.7]
-    # A column of separate amounts can resemble a line of sideways glyphs.
-    alternate = [
-        (text, q)
-        for text, q in side
-        if sum(c.isalnum() for c in text) >= 5 and any(len(word) >= 3 for word in text.split())
-    ]
-    # A lone upside-down or mirrored line has no supporting angle. Require
-    # independent agreement from the direction classifier and the reader.
-    if uncertain:
+    scene = small or (len(support) >= quorum and (len(support) * 3 >= count or (len(side) >= 2 and distributed)))
+    if scene:
+        # Check weak flips against the upright reading before discarding it.
+        unsure = {
+            i: int(s[:4].argmax())
+            for i, (_, _, s) in enumerate(lines)
+            if readings[i][1] < 0.92 and 0 < s[:4].max() - s[0] < 1
+        }
+        direct = read([_flip(lines[i][0], f) for i, f in unsure.items()]) if unsure else []
+        for (i, f), (text, score) in zip(unsure.items(), direct, strict=True):
+            if len(text) > 1 and score > readings[i][1] + 0.08:
+                readings[i] = text, score
+                lines[i] = lines[i][0], lines[i][1][_CORNERS[f]], lines[i][2]
+        alternate = [(t, lines[i][1]) for i, (t, p) in readings.items() if p >= 0.7]
+    else:
+        # A column of separate amounts can resemble sideways glyphs.
+        alternate = [(t, q) for t, q in side if sum(map(str.isalnum, t)) >= 5 and any(len(w) >= 3 for w in t.split())]
+    if not scene and uncertain:
         # Reject faint mirrored ink showing through from the back of a page.
         contrast = np.ptp(np.percentile(np.asarray(image)[::8, ::8], [1, 99]))
         original = [_flip(lines[i][0], int(lines[i][2][:4].argmax())) for i in uncertain]
@@ -264,7 +304,7 @@ def select(image, boxes, out, scale, model, read):
         axes = q[[1, 3]] - q[0]
         uv = (centers - q.mean(0)) @ axes.T / (axes * axes).sum(1)
         keep &= (abs(uv) > 0.62).any(1)
-    return [b for b, k in zip(boxes, keep, strict=True) if k], alternate
+    return [b for b, k in zip(boxes, keep, strict=True) if k], alternate, scene
 
 
 def order_features(quads, size):

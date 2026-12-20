@@ -58,7 +58,7 @@ jobs:
           test "$(uname -m)" = arm64
           sw_vers
           sysctl -n machdep.cpu.brand_string
-      - name: Check iPhone sources and read mixed directions and codes
+      - name: Check iPhone sources and bundled models
         run: |
           xcrun --sdk iphonesimulator swiftc -typecheck -parse-as-library \
             -target arm64-apple-ios17.0-simulator -sdk "$(xcrun --sdk iphonesimulator --show-sdk-path)" \

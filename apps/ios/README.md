@@ -6,7 +6,7 @@ and bundle it with the same SwiftUI app. The app has no server, API key, Python 
 
 ## Run the app
 
-Keep `apps/ios` and [`apps/shared`](../shared/) together. XcodeGen includes the shared Swift reader and [Core ML models](../shared/Models/) in the app. The 337,519-parameter model learned from synthetic print and codes. The [metadata](../shared/Models/ocr.json) records its checkpoint hash and alphabet. No download or training is needed.
+Keep `apps/ios` and [`apps/shared`](../shared/) together. The project includes the [Core ML models](../shared/Models/) and [checkpoint metadata](../shared/Models/ocr.json). No download or training is needed.
 
 On a Mac with Xcode and XcodeGen, run these commands from the repository root.
 
@@ -20,7 +20,7 @@ For a simulator, choose an iPhone destination and press **⌘R**. For a physical
 
 ## Scan text
 
-Tap **Holocron → Try mixed directions** to read the sample without taking a photo. It includes upright text, both vertical directions, upside-down print and a mirrored label. Tap any highlighted line to see the decoded text. **Text** keeps the line angles and makes mirrored words readable.
+Choose **Holocron → Try mixed directions** to inspect upright, vertical, upside-down and mirrored print. **Text** keeps the line angles and makes mirrored words readable.
 
 Allow camera access. In Photo or Live, tap the part of the page you want to focus on. A prune square marks the target. The camera also adjusts exposure there when supported. Switch modes above the shutter.
 
@@ -33,11 +33,11 @@ On **Page**, tap or drag over a line and use **Copy line**. Tap empty space to c
 
 ### Barcodes and QR codes
 
-Take a photo, choose an image from **Photos**, pause **Live**, or tap **Holocron → Try barcodes and QR**. The same Core ML detector finds text, linear barcodes and QR codes. The **Codes** tab lists each region with a thumbnail. Select one to see it on the page, or tap its outline directly.
+Tap **Holocron → Try barcodes and QR**, choose a photo or freeze a live frame. Select an outline or a thumbnail in **Codes**. **Text** keeps the printed captions.
 
-Tap **Read code** to send just the selected crop to Apple Vision on device. The example contains a QR code with `LOT-FG8VCVG4X` and an EAN-13 barcode with `9359076466588`. You can copy a value as plain text. The app never opens URLs. If decoding fails, the region remains visible. **Text** includes printed captions and omits encoded values.
+**Read code** asks Apple Vision to decode that crop on device. The example contains `LOT-FG8VCVG4X` and `9359076466588`. The app lets you copy a value only when all readable matches agree. It never opens links. Unreadable codes stay outlined.
 
-On a small image (up to 768 pixels on the long side), the app checks a thumbnail if it found no codes. This runs alongside text recognition and helps with blurred bars. Neighboring codes on patterned labels can still merge into one outline.
+On images up to 768 pixels on the long side, a miss triggers a second check at 320 pixels. This can recover blurred bars. Nearby codes can share an outline.
 
 ### Timing and layout
 
@@ -45,9 +45,7 @@ Word positions are estimates. The reader locates spaces as it decodes each line,
 
 Live accepts at most five frames per second, skipping frames while the model is busy. It uses up to 1,920 pixels on the long side and skips tilt correction to keep highlights aligned with the preview. Hold the phone steady and level. The timer includes page correction, OCR and code localization. It excludes capture, image decoding, model loading, display and optional code reading. Check names, amounts, accents and punctuation against the original.
 
-The app runs all four Core ML models on CPU. Before barcode support, 22 images scanned twice after warm-up on an iPhone 13 mini took a median of 116 ms on CPU. Allowing the Neural Engine for the detector took 113 ms and allowing the GPU took 139 ms. All three produced identical transcripts. These measurements use stored images and exclude camera capture.
-
-On the original 12-image set, median CPU time rose from 104 ms to 147 ms. Character error fell from 5.26% to 4.33% on the 11 labeled images. The ten additional mixed-direction images took a median of 100 ms.
+The app uses CPU. In an earlier mixed-direction build, 22 stored images on an iPhone 13 mini took a median 116 ms on CPU, 113 ms with the Neural Engine allowed and 139 ms with the GPU allowed. Transcripts matched across settings.
 
 In the iOS simulator, **Photos** loads a picture into the viewfinder. **Photo** waits for the shutter. **Live** automatically reads the loaded frame once. **Clear** removes it. Continuous capture, focus, the flashlight and the document scanner require a physical device.
 
@@ -78,4 +76,4 @@ The reader's batch normalization is folded into the exported convolutions. Paddi
 
 The app decodes still images at up to 2,560 pixels on the long side. It returns plain text and does not reconstruct table cells or math markup. For pages with more than 1,500 initial detections, scan a smaller section.
 
-On still images, Vision can locate the four edges of a tilted sheet for perspective correction. HolOCRon handles all text recognition. The Swift app and Python use different image processing and fragment joining. Swift compares up to 256 lines per layout pass, while Python compares up to 512. Check reading order on dense pages and verify short labels and plates.
+Vision can correct page perspective. HolOCRon reads the text. Sampling and batch sizes differ between Swift and Python, so check dense pages and short labels on the target device.

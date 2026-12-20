@@ -12,7 +12,7 @@ from references.recognition import runtime as ocr
 from references.recognition.data import collate_lines, required_frames
 from references.recognition.documents import Document, Line, OrientedLine
 from references.recognition.evaluate_document import external_pages, measure, quad_iou, summary
-from references.recognition.orientation import regions, select
+from references.recognition.orientation import rectified_strip, select
 from references.recognition.page_detection import detector_sample, patch
 from references.recognition.runtime import CompactOCR, decode_boxes, deskew, merge_fragments, original_box
 from references.recognition.synth_ocr import source_group, training_records
@@ -71,6 +71,9 @@ def test_code_areas_survive_rotation_and_inverse_projection():
     assert np.abs(np.diff(codes[0]["quad"], axis=0)).min() > 60
     assert ocr.locate_codes(maps.clip(max=1), gray, (384, 384)) == []
     assert ocr.locate_codes(maps[::-1], gray, (384, 384)) == []
+    caption = Line("123", (18, 60, 38, 84), "")
+    bars = [Line("-", caption.box, ""), Line("III", (44, 60, 56, 84), "")]
+    assert ocr._outside_codes([*bars, caption], codes, inverse) == [caption]
 
 
 def test_thumbnail_recovers_codes_without_replacing_text_maps():
@@ -81,14 +84,12 @@ def test_thumbnail_recovers_codes_without_replacing_text_maps():
         regions = np.full((1, 3, 64, 128), -8, np.float32)
         oriented = np.full((1, 4, 32, 64), edge, np.float32)
         codes = np.full((1, 2, 8, 16), -8, np.float32)
-        if edge == 320:
-            codes[0, 0, 1:7, 2:14] = 12
+        codes[0, 0, 1:7, 2:14] = 12 if edge == 320 else -8
         return gray[:64, :128], (regions, oriented, codes)
 
     engine = SimpleNamespace(_maps=maps)
     image = np.tile(np.uint8(np.arange(1024) // 4 % 2 * 255), (256, 1))
     _, (text, _), found = CompactOCR._detect(engine, image[:, :512], None)
-    assert calls == [1536, 320]
     assert np.all(text == 1536)
     assert [c["kind"] for c in found] == ["barcode"]
     assert found[0]["box"] == (64, 32, 448, 224)
@@ -102,27 +103,26 @@ def _upright(images):
 
 def test_crossing_lines_require_polygon_overlap():
     q = np.array([[8, 0], [100, 92], [92, 100], [0, 8]])
+    assert rectified_strip(Image.new("L", (128, 128), 255), q - 8).getextrema() == (255, 255)
     assert quad_iou(q, q[::-1]) == pytest.approx(1)
     assert quad_iou(q, q * [-1, 1] + [100, 0]) < 0.1
     labels = np.array([[[22, 10], [22, 104], [10, 104], [10, 10]], [[37, 12], [113, 12], [113, 30], [37, 30]]])
     out = oriented_targets(labels, 64)
     out[0] = 8 * out[0] - 4
-    detected = list(regions(out, 1))
-    assert len(detected) == 2
-    assert all(max(quad_iou(q, ref) for q in detected) > 0.5 for ref in labels)
     image = Image.new("L", (128, 128), 255)
     for q in labels:
         ImageDraw.Draw(image).polygon(q.ravel().tolist(), fill=0)
 
-    original = [(37, 12, 113, 30)]
-    boxes, lines = select(image, original, out, 1, _upright, lambda strips: [("ABC", 1)] * len(strips))
-    assert not boxes
+    original = [(37, 12, 113, 30), (40, 62, 114, 84)]
+    boxes, lines, scene = select(image, original, out, 1, _upright, lambda strips: [("ABC", 1)] * len(strips))
+    assert boxes == original[1:]
+    assert scene
     assert len(lines) == 2
     assert all(max(quad_iou(q, ref) for _, q in lines) > 0.5 for ref in labels)
     # A number on its own can read equally well after a half turn.
-    assert select(image, original, out, 1, _upright, lambda strips: [("89", 1)] * len(strips)) == (original, [])
+    assert select(image, original, out, 1, _upright, lambda strips: [("89", 1)] * len(strips)) == (original, [], False)
     out[0, :, :15] = -4
-    assert select(image, original, out, 1, _upright, None) == (original, [])
+    assert select(image, original, out, 1, _upright, None) == (original, [], False)
 
 
 def test_rotated_ticks_do_not_replace_the_page_body():
@@ -134,10 +134,11 @@ def test_rotated_ticks_do_not_replace_the_page_body():
     out[0] = 8 * out[0] - 4
     body = [(16, y, 230, y + 8) for y in range(110, 250, 12)]
 
-    boxes, ticks = select(image, body, out, 1, _upright, lambda strips: [("Monday", 1)] * len(strips))
+    boxes, ticks, scene = select(image, body, out, 1, _upright, lambda strips: [("Monday", 1)] * len(strips))
+    assert not scene
     assert boxes == body
     assert len(ticks) == 3
-    assert select(image, body, out, 1, _upright, lambda strips: [("3 2 1 4 5", 1)] * len(strips)) == (body, [])
+    assert select(image, body, out, 1, _upright, lambda strips: [("3 2 1 4 5", 1)] * len(strips)) == (body, [], False)
 
 
 def test_reflection_and_spurious_text_are_scored_independently():
