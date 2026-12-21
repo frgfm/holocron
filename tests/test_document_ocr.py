@@ -28,6 +28,16 @@ def test_faint_or_reversed_print(ink, paper):
     assert plane.min() < 32
 
 
+def test_paper_on_a_dark_table():
+    slip = Image.open("apps/shared/Receipt.png").convert("L")
+    frame = Image.new("L", (900, 1200))
+    frame.paste(slip, (258, 299))
+    np.testing.assert_array_equal(ocr._contrast(frame), frame)
+    transparent = Image.new("RGBA", slip.size)
+    transparent.putalpha(Image.fromarray(255 - np.asarray(slip)))
+    np.testing.assert_array_equal(ocr._contrast(transparent), ocr._contrast(slip))
+
+
 def test_repeated_characters_and_batch_padding():
     image = torch.ones(1, 32, 8)
     wide, _ = ocr.fit(np.ones((32, 8), np.uint8), minimum=4 * required_frames("AAA"), margin=0)

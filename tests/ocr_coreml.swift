@@ -22,13 +22,15 @@ struct MixedPageTest {
         precondition(expense.row.uppercased() == "ÉPICERIE DES LILAS\t26/07/19\t128,06")
         let context = CIContext(options: [.workingColorSpace: NSNull()])
         let blue = CIColor(red: 173 / 255, green: 216 / 255, blue: 230 / 255)
-        for (ink, paper) in [(blue, CIColor.white), (.white, .black)] {
+        for (ink, paper) in [(blue, CIColor.white), (.white, .black), (.black, .white)] {
             let slip = CIImage(cgImage: scan.image).applyingFilter("CIFalseColor", parameters: [
                 "inputColor0": ink, "inputColor1": paper,
             ])
-            let image = context.createCGImage(slip, from: slip.extent)!
-            let result = try await reader.read(image, receipt: true)
-            precondition(Receipt(result.lines).row.uppercased() == expense.row.uppercased())
+            let framed = slip.composited(over: CIImage(color: paper == .white ? .black : .white))
+            for rect in [slip.extent, slip.extent.insetBy(dx: -258, dy: -299)] {
+                let result = try await reader.read(context.createCGImage(framed, from: rect)!, receipt: true)
+                precondition(Receipt(result.lines).row.uppercased() == expense.row.uppercased())
+            }
         }
         func slip(_ lines: String...) -> Receipt {
             Receipt(lines.enumerated().map { i, text in
@@ -40,9 +42,15 @@ struct MixedPageTest {
         precondition(us.date.value == "12/25/2026" && us.date.inferred && us.amount.inferred && us.row.isEmpty)
         precondition(slip("02/29/23", "2026-13-01").date.value.isEmpty)
         precondition(slip("09/20/24", "26/07/19").date.value == "26/07/19")
-        let ambiguous = slip("TEL 12 05 21", "SUBTOTAL 8.00", "TOTAL 9.00", "TOTAL 10.00")
+        let hotel = slip("GRAND HOTEL", "TEL 12.05.21", "31 APR 2026", "29 FÉV 2024", "TOTAL EURO 100.00")
+        precondition(hotel.merchant.value == "GRAND HOTEL" && hotel.date.value == "29 FÉV 2024")
+        precondition(hotel.amount.value == "100.00" && slip("TOTAL 12.50 21.12.2026").amount.value == "12.50")
+        precondition(slip("GRAND TOTAL", "TOTAL 3.40").amount.value.isEmpty)
+        let ambiguous = slip("TEL 12.05.21", "5SOUS- TOTAL 8.00", "TOTAL 9.00", "TOTAL 10.00")
         precondition(ambiguous.date.value.isEmpty && ambiguous.amount.value.isEmpty && ambiguous.row.isEmpty)
         precondition(ambiguous.totals.map(\.value) == ["9.00", "10.00"])
+        let taxed = slip("GRAND TOTAL 54.20 TAX 4.20")
+        precondition(taxed.amount.line == 0 && taxed.amount.value.isEmpty && taxed.totals.map(\.value) == ["54.20", "4.20"])
 
         let sheet = try await sample("Codes")
         precondition(sheet.lines.contains { $0.text == "9359076466588" })

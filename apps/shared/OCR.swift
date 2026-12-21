@@ -142,10 +142,13 @@ struct OCR {
             }
         }
         let low = Int(sample.min()!), high = Int(sample.max()!), span = high - low
-        let flat = sample.filter { abs(Int($0) - paper) < 6 }.count * 5 > sample.count * 4
+        func solid(_ plane: [UInt8], _ level: Int) -> Bool {
+            plane.filter { abs(Int($0) - level) < 6 }.count * 5 > plane.count * 4
+        }
+        let flat = solid(sample, paper)
         // Even a faint stroke can span a wide range on shaded paper.
         let shaded = paper >= 180 && hi - paper > 20
-        let limit = flat && paper < 250 ? 224 : shaded ? 176 : 120
+        var limit = flat && paper < 250 ? 224 : shaded ? 176 : 120
         let faint = span < limit
         var light = 0, dark = 0
         if paper < 130 || faint {
@@ -163,7 +166,7 @@ struct OCR {
                 }
             }
         }
-        let inverse = light > 2 * dark + 5 || (flat && high - paper > 2 * (paper - low))
+        let inverse = light > 2 * dark + 5 || (flat && light >= dark && high - paper > 2 * (paper - low))
         var bytes = [UInt8]()
         func stretch(_ rows: Range<Int>, _ columns: Range<Int>, _ low: Int, _ high: Int) {
             let span = high - low
@@ -172,16 +175,36 @@ struct OCR {
                 for i in y * w + columns.lowerBound ..< y * w + columns.upperBound { bytes[i] = lut[Int(bytes[i])] }
             }
         }
-        if inverse || faint || channel != nil {
+        // A contrasting border can dominate the histogram on a narrow slip.
+        let edge = Int(sample[0])
+        let uniform = span >= 120 && [48, 48 * 96, 49 * 96 - 1, 95 * 96 + 48].allSatisfy {
+            abs(Int(sample[$0]) - edge) < 12
+        }
+        let center: [UInt8] = uniform ? (32 ..< 64).flatMap { y -> ArraySlice<UInt8> in
+            sample[(y * 96 + 32) ..< (y * 96 + 64)]
+        } : []
+        if solid(center, edge < 128 ? 255 : 0) {
+            let (ink, bg, _) = Ink.levels(center, 1)
+            if bg > edge && (ink < 136 || bg - ink < 10) { return nil }
+            bytes = try pixels(image, width: w, height: h)
+            if bg < edge { for i in bytes.indices { bytes[i] = 255 - bytes[i] } }
+            else { stretch(0 ..< h, 0 ..< w, ink, bg) }
+        } else if inverse || faint || channel != nil {
             guard inverse || channel != nil || dark > 2 * light + 5 || paper > 155 else { return nil }
             bytes = try pixels(image, width: w, height: h, rgb: channel != nil)
             if let channel { bytes = stride(from: channel, to: bytes.count, by: 4).map { bytes[$0] } }
-            if inverse { for i in bytes.indices { bytes[i] = 255 - bytes[i] } }
-            let probe = stride(from: 0, to: bytes.count, by: max(1, bytes.count / 16384)).map { bytes[$0] }
+            if inverse {
+                if !flat && paper <= 75 && paper - lo > 20 { limit = 176 }
+                for i in bytes.indices { bytes[i] = 255 - bytes[i] }
+            }
+            // Avoid sampling the same columns on every row.
+            var step = max(1, bytes.count / 16384)
+            while step > 1 && w.isMultiple(of: step) { step += 1 }
+            let probe = stride(from: 0, to: bytes.count, by: step).map { bytes[$0] }
             let a = Int(probe.min()!), b = Int(probe.max()!)
             if (10 ..< limit).contains(b - a) {
                 // A shadow can cover more of the range than the text.
-                if !flat && b - a > 86 && paper > 155 {
+                if !flat && b - a > 86 && (inverse ? 255 - paper : paper) > 155 {
                     for y in stride(from: 0, to: h, by: 64) {
                         let bottom = min(h, y + 64)
                         for x in stride(from: 0, to: w, by: 144) {
@@ -202,7 +225,7 @@ struct OCR {
                 let patch = sample[y * 96 ..< (y + 6) * 96]
                 let (a, bg, _) = Ink.levels(Array(patch), 1)
                 let pale = bg >= 250 && a > 136 && bg - a >= 12 && a - Int(patch.min()!) < 12
-                guard pale || bg < 6 else { continue }
+                guard pale || (bg < 6 && dark <= 2 * light + 5) else { continue }
                 if bytes.isEmpty { bytes = try pixels(image, width: w, height: h) }
                 let rows = y * h / 96 ..< (y + 6) * h / 96
                 let area = rows.lowerBound * w ..< rows.upperBound * w
@@ -275,8 +298,9 @@ struct OCR {
         let a = try pixels(guide, width: w, height: h)
         let corners = [a[0], a[w - 1], a[a.count - w], a[a.count - 1]]
         // Keep the original tilt-only preprocessing for format 2 checkpoints.
-        if direction != nil, corners.filter({ $0 < 235 }).count >= 3, let warp = perspective(guide) {
-            return try aligned(warp)
+        if direction != nil, corners.filter({ $0 < 235 }).count >= 3, let warp = perspective(guide),
+           let corrected = try? aligned(warp) {
+            return corrected
         }
         let ratio = Double(image.width) * Double(h) / Double(image.height * w)
         @Sendable func score(_ k: Int) -> Double {

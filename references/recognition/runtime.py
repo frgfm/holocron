@@ -139,6 +139,10 @@ def _contrast(image):
     Returns:
         Grayscale image with dark strokes on light paper when the polarity is clear.
     """
+    if image.has_transparency_data:
+        rgba = image.convert("RGBA")
+        image = Image.new("RGB", image.size, "white")
+        image.paste(rgba, mask=rgba)
     gray = image if image.mode == "L" else image.convert("L")
     sample = np.asarray(gray.resize((96, 96), Image.Resampling.NEAREST), dtype=np.int16)
     low, paper, high = np.percentile(sample, [1, 50, 99], method="inverted_cdf")
@@ -154,6 +158,7 @@ def _contrast(image):
 
     flat = np.mean(abs(sample - paper) < 6) > 0.8
     shaded = paper >= 180 and high - paper > 20
+    dark_shade = paper <= 75 and paper - low > 20
     limit = 224 if flat and paper < 250 else 176 if shaded else 120
     low, high = int(sample.min()), int(sample.max())
     span = high - low
@@ -165,20 +170,42 @@ def _contrast(image):
             c > np.maximum(a[17:77, 18:78], a[19:79, 18:78])
         ).sum()
 
+    def stretch(source, ink, bg):
+        scale = 255 / int(bg - ink)
+        offset = int(ink) * scale
+        return source.point(lambda p: int(p * scale - offset))
+
+    # A narrow slip can have more table than paper in the frame.
+    edge = sample[0, 0]
+    if span >= 120 and np.all(abs(sample[[0, 48, 48, 95], [48, 0, 95, 48]] - edge) < 12):
+        center = sample[32:64, 32:64]
+        if np.mean(abs(center - (255 if edge < 128 else 0)) < 6) > 0.8:
+            ink, bg = np.percentile(center, [1, 50], method="inverted_cdf")
+            if bg < edge:
+                return ImageOps.invert(gray)
+            return stretch(gray, ink, bg) if ink >= 136 and bg - ink >= 10 else gray
+
     faint = span < limit
     light, dark = (peaks(sample), peaks(-sample)) if faint or paper < 130 else (0, 0)
-    inverse = light > 2 * dark + 5 or (flat and high - paper > 2 * (paper - low))
+    inverse = light > 2 * dark + 5 or (flat and light >= dark and high - paper > 2 * (paper - low))
     if inverse or faint or channel is not None:
         if inverse:
             gray = ImageOps.invert(gray)
+            paper = 255 - paper
+            if not flat and dark_shade:
+                limit = 176
         elif channel is None and dark <= 2 * light + 5 and paper <= 155:
             return gray
-        low, high = gray.getextrema()
+        plane = np.array(gray)
+        step = max(1, plane.size // 16384)
+        while step > 1 and gray.width % step == 0:
+            step += 1
+        probe = plane.ravel()[::step]
+        low, high = int(probe.min()), int(probe.max())
         if 10 <= high - low < limit:
             if flat or high - low <= 86 or paper <= 155:
-                return ImageOps.autocontrast(gray)
+                return stretch(gray, low, high)
             # Local paper levels under uneven light.
-            plane = np.array(gray)
             for y, x in product(range(0, gray.height, 64), range(0, gray.width, 144)):
                 tile = plane[y : y + 64, x : x + 144]
                 ink, bg = np.percentile(tile[::4, ::4], [1, 50], method="inverted_cdf").astype(int)
@@ -189,14 +216,14 @@ def _contrast(image):
         for i in range(0, 96, 6):
             tile = sample[i : i + 6]
             low, bg = np.percentile(tile, [1, 50], method="inverted_cdf")
-            reverse = bg < 6
+            reverse = bg < 6 and dark <= 2 * light + 5
             if reverse or (bg >= 250 and low > 136 and bg - low >= 12 and low - tile.min() < 12):
                 box = (0, i * gray.height // 96, gray.width, (i + 6) * gray.height // 96)
                 patch = gray.crop(box)
                 if patch.height and (reverse or patch.getextrema()[0] >= low - 14):
                     if gray is image:
                         gray = gray.copy()
-                    gray.paste(ImageOps.invert(patch) if reverse else ImageOps.autocontrast(patch), box)
+                    gray.paste(ImageOps.invert(patch) if reverse else stretch(patch, low, bg), box)
     return gray
 
 

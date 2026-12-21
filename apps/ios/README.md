@@ -36,7 +36,7 @@ All modes check for faint or reversed print before detecting lines. If grayscale
 
 ### Check a receipt
 
-Tap a value to edit it or its image to see the source line on **Page**. Choose between competing totals and confirm flagged digits. Always check the amount. **Copy expense** copies the merchant, printed date and total as a tab-separated row. To retry any scan, use **Page options → Read as receipt**.
+Tap a value to edit it or its image to see the source line on **Page**. Choose between competing totals and confirm flagged digits. **Copy expense** requires all three fields and copies one tab-separated row. Always check the amount. To retry any scan, use **Page options → Read as receipt**.
 
 ### Barcodes and QR codes
 
@@ -66,7 +66,7 @@ uv sync --locked --group ocr --extra coreml --inexact
   checkpoints/ocr/mixed/model/ocr.pth checkpoints/ocr/mixed/coreml
 ```
 
-The app accepts formats 2 through 5. [Format 5](../../references/recognition/COMPACT.md#thermal-receipts) adds a receipt profile to the reader. Regenerate the project after switching formats.
+Receipt mode uses a smaller detection image and extracts fields with formats 2 through 5. [Format 5](../../references/recognition/COMPACT.md#thermal-receipts) also adapts the reader to thermal print. Regenerate the project after switching formats.
 
 ## Model interface
 
