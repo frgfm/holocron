@@ -38,8 +38,10 @@ struct OCR {
 
     private static let edge = 1536
     private static let bandHeight = 384
+    var receipt = false
     private let detectors: [MLModel]
     private let detectorOutputs: [String]
+    private let hasProfile: Bool
     private let reader, layout: MLModel
     let direction: MLModel?
     let sceneOrder: [Double]
@@ -58,7 +60,7 @@ struct OCR {
             from: Data(contentsOf: directory.appendingPathComponent("ocr.json"))
         )
         let format = info.format ?? 2
-        guard (2 ... 4).contains(format), !info.alphabet.isEmpty, !info.roles.isEmpty else { throw Failure.model }
+        guard (2 ... 5).contains(format), !info.alphabet.isEmpty, !info.roles.isEmpty else { throw Failure.model }
         alphabet = Array(info.alphabet)
         roles = info.roles
         sceneOrder = info.scene_order ?? []
@@ -71,6 +73,8 @@ struct OCR {
         async let order = load("layout")
         detectors = try await Self.concurrent(Self.bands(height: Self.edge)) { _ in try await load("detector") }
         (reader, layout) = try await (lines, order)
+        hasProfile = reader.modelDescription.inputDescriptionsByName["profile"] != nil
+        guard hasProfile == (format == 5) else { throw Failure.model }
     }
 
     func tensor<T: MLShapedArrayScalar>(_ data: [T], _ shape: [Int]) throws -> MLMultiArray {
@@ -103,23 +107,119 @@ struct OCR {
         }
     }
 
-    private func pixels(_ image: CGImage, width: Int, height: Int) throws -> [UInt8] {
-        var plane = [UInt8](repeating: 255, count: width * height)
+    private func pixels(_ image: CGImage, width: Int, height: Int, rgb: Bool = false, sample: Bool = false) throws -> [UInt8] {
+        let pitch = width * (rgb ? 4 : 1)
+        var plane = [UInt8](repeating: 255, count: pitch * height)
         try plane.withUnsafeMutableBytes { bytes in
             guard let context = CGContext(data: bytes.baseAddress, width: width, height: height,
-                                          bitsPerComponent: 8, bytesPerRow: width,
-                                          space: CGColorSpaceCreateDeviceGray(),
-                                          bitmapInfo: CGImageAlphaInfo.none.rawValue)
+                                          bitsPerComponent: 8, bytesPerRow: pitch,
+                                          space: rgb ? CGColorSpaceCreateDeviceRGB() : CGColorSpaceCreateDeviceGray(),
+                                          bitmapInfo: (rgb ? CGImageAlphaInfo.noneSkipLast : .none).rawValue)
             else { throw Failure.image }
-            context.interpolationQuality = .high
+            context.interpolationQuality = sample ? .none : .high
             context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
         }
         return plane
     }
 
+    // Give page correction and line detection the same ink. Keep the original for review.
+    func enhance(_ image: CGImage) throws -> CGImage? {
+        let w = image.width, h = image.height
+        var sample = try pixels(image, width: 96, height: 96, sample: true)
+        var channel: Int?
+        var (lo, paper, hi) = Ink.levels(sample, 1)
+        if hi - lo < 64, image.colorSpace?.model == .rgb {
+            // Different colors can have the same luminance.
+            let rgb = try pixels(image, width: 96, height: 96, rgb: true, sample: true)
+            for k in 0 ..< 3 {
+                let plane = stride(from: k, to: rgb.count, by: 4).map { rgb[$0] }
+                let (a, mid, b) = Ink.levels(plane, 1)
+                if b - a > hi - lo + (channel == nil ? 10 : 0) {
+                    (lo, paper, hi) = (a, mid, b)
+                    channel = k
+                    sample = plane
+                }
+            }
+        }
+        let low = Int(sample.min()!), high = Int(sample.max()!), span = high - low
+        let flat = sample.filter { abs(Int($0) - paper) < 6 }.count * 5 > sample.count * 4
+        // Even a faint stroke can span a wide range on shaded paper.
+        let shaded = paper >= 180 && hi - paper > 20
+        let limit = flat && paper < 250 ? 224 : shaded ? 176 : 120
+        let faint = span < limit
+        var light = 0, dark = 0
+        if paper < 130 || faint {
+            // Thin strokes have two edges of opposite sign. A dark table around
+            // white paper or a barcode should not invert the whole image.
+            let threshold = max(5, span / 6)
+            for y in 18 ..< 78 {
+                for i in (y * 96 + 18) ..< (y * 96 + 78) {
+                    let v = Int(sample[i])
+                    for j in [1, 96] {
+                        let a = Int(sample[i - j]), b = Int(sample[i + j])
+                        if v > max(a, b) + threshold { light += 1 }
+                        if v < min(a, b) - threshold { dark += 1 }
+                    }
+                }
+            }
+        }
+        let inverse = light > 2 * dark + 5 || (flat && high - paper > 2 * (paper - low))
+        var bytes = [UInt8]()
+        func stretch(_ rows: Range<Int>, _ columns: Range<Int>, _ low: Int, _ high: Int) {
+            let span = high - low
+            let lut = (0 ... 255).map { UInt8(clamping: (($0 - low) * 255 + span / 2) / span) }
+            for y in rows {
+                for i in y * w + columns.lowerBound ..< y * w + columns.upperBound { bytes[i] = lut[Int(bytes[i])] }
+            }
+        }
+        if inverse || faint || channel != nil {
+            guard inverse || channel != nil || dark > 2 * light + 5 || paper > 155 else { return nil }
+            bytes = try pixels(image, width: w, height: h, rgb: channel != nil)
+            if let channel { bytes = stride(from: channel, to: bytes.count, by: 4).map { bytes[$0] } }
+            if inverse { for i in bytes.indices { bytes[i] = 255 - bytes[i] } }
+            let probe = stride(from: 0, to: bytes.count, by: max(1, bytes.count / 16384)).map { bytes[$0] }
+            let a = Int(probe.min()!), b = Int(probe.max()!)
+            if (10 ..< limit).contains(b - a) {
+                // A shadow can cover more of the range than the text.
+                if !flat && b - a > 86 && paper > 155 {
+                    for y in stride(from: 0, to: h, by: 64) {
+                        let bottom = min(h, y + 64)
+                        for x in stride(from: 0, to: w, by: 144) {
+                            let end = min(x + 144, w)
+                            let tile = stride(from: y, to: bottom, by: 4).flatMap { row in
+                                stride(from: x, to: end, by: 4).map { bytes[row * w + $0] }
+                            }
+                            let (low, bg, _) = Ink.levels(tile, 1)
+                            if bg - low >= 12 { stretch(y ..< bottom, x ..< end, low, bg - 2) }
+                        }
+                    }
+                } else { stretch(0 ..< h, 0 ..< w, a, b) }
+            } else if !inverse && channel == nil { return nil }
+        } else {
+            // On flat artwork, treat reversed headings and faint lines separately.
+            guard sample.filter({ $0 <= 4 || $0 >= 251 }).count * 5 > sample.count * 4 else { return nil }
+            for y in stride(from: 0, to: 96, by: 6) {
+                let patch = sample[y * 96 ..< (y + 6) * 96]
+                let (a, bg, _) = Ink.levels(Array(patch), 1)
+                let pale = bg >= 250 && a > 136 && bg - a >= 12 && a - Int(patch.min()!) < 12
+                guard pale || bg < 6 else { continue }
+                if bytes.isEmpty { bytes = try pixels(image, width: w, height: h) }
+                let rows = y * h / 96 ..< (y + 6) * h / 96
+                let area = rows.lowerBound * w ..< rows.upperBound * w
+                if pale {
+                    if let m = bytes[area].min(), Int(m) >= a - 14 { stretch(rows, 0 ..< w, a, bg) }
+                } else { for i in area { bytes[i] = 255 - bytes[i] } }
+            }
+        }
+        guard !bytes.isEmpty, let provider = CGDataProvider(data: Data(bytes) as CFData) else { return nil }
+        return CGImage(width: w, height: h, bitsPerComponent: 8, bitsPerPixel: 8, bytesPerRow: w,
+                       space: CGColorSpaceCreateDeviceGray(), bitmapInfo: [], provider: provider,
+                       decode: nil, shouldInterpolate: false, intent: .defaultIntent)
+    }
+
     // Vision supplies the four paper edges only. All text is read by HolOCRon.
     private static let ci = CIContext(options: [.cacheIntermediates: false])
-    private func correct(_ image: CGImage) -> CGImage? {
+    private func perspective(_ image: CGImage) -> ((CGImage) -> CGImage?)? {
         let w = CGFloat(image.width), h = CGFloat(image.height)
         let request = VNDetectRectanglesRequest()
         request.minimumConfidence = 0.5
@@ -141,34 +241,43 @@ struct OCR {
         let dy = r.topLeft.y + r.bottomRight.y - r.topRight.y - r.bottomLeft.y
         guard max(abs(dx), abs(dy)) > 0.012 else { return nil }
         func vector(_ p: CGPoint) -> CIVector { CIVector(x: p.x * w, y: p.y * h) }
-        let rectified = CIImage(cgImage: image).applyingFilter("CIPerspectiveCorrection", parameters: [
-            "inputTopLeft": vector(r.topLeft), "inputTopRight": vector(r.topRight),
-            "inputBottomLeft": vector(r.bottomLeft), "inputBottomRight": vector(r.bottomRight),
-        ])
-        let extent = rectified.extent
-        guard extent.width > 0, extent.height > 0, extent.width.isFinite, extent.height.isFinite else { return nil }
-        let output = rectified.transformed(by: CGAffineTransform(
-            scaleX: 0.96 * w / extent.width,
-            y: 0.96 * h / extent.height
-        ))
-        .transformed(by: CGAffineTransform(translationX: 0.02 * w, y: 0.02 * h))
-        .composited(over: CIImage(color: .white))
-        return Self.ci.createCGImage(
-            output,
-            from: CGRect(x: 0, y: 0, width: w, height: h),
-            format: .RGBA8,
-            colorSpace: CGColorSpaceCreateDeviceRGB(),
-            deferred: false
-        )
+        return { image in
+            let rectified = CIImage(cgImage: image).applyingFilter("CIPerspectiveCorrection", parameters: [
+                "inputTopLeft": vector(r.topLeft), "inputTopRight": vector(r.topRight),
+                "inputBottomLeft": vector(r.bottomLeft), "inputBottomRight": vector(r.bottomRight),
+            ])
+            let extent = rectified.extent
+            guard extent.width > 0, extent.height > 0, extent.width.isFinite, extent.height.isFinite else { return nil }
+            let output = rectified.transformed(by: CGAffineTransform(
+                scaleX: 0.96 * w / extent.width,
+                y: 0.96 * h / extent.height
+            ))
+            .transformed(by: CGAffineTransform(translationX: 0.02 * w, y: 0.02 * h))
+            .composited(over: CIImage(color: .white))
+            return Self.ci.createCGImage(
+                output,
+                from: CGRect(x: 0, y: 0, width: w, height: h),
+                format: .RGBA8,
+                colorSpace: CGColorSpaceCreateDeviceRGB(),
+                deferred: false
+            )
+        }
     }
 
     // Find the angle that concentrates horizontal edges on the fewest rows.
-    func straighten(_ image: CGImage) async throws -> CGImage {
+    func straighten(_ image: CGImage, _ guide: CGImage) async throws -> (CGImage, CGImage) {
+        // Apply one transform to the original and its high-contrast copy.
+        func aligned(_ warp: (CGImage) -> CGImage?) throws -> (CGImage, CGImage) {
+            guard let page = warp(image), let input = image === guide ? page : warp(guide) else { throw Failure.image }
+            return (page, input)
+        }
         let w = 48, h = 768
-        let a = try pixels(image, width: w, height: h)
+        let a = try pixels(guide, width: w, height: h)
         let corners = [a[0], a[w - 1], a[a.count - w], a[a.count - 1]]
         // Keep the original tilt-only preprocessing for format 2 checkpoints.
-        if direction != nil, corners.filter({ $0 < 235 }).count >= 3, let corrected = correct(image) { return corrected }
+        if direction != nil, corners.filter({ $0 < 235 }).count >= 3, let warp = perspective(guide) {
+            return try aligned(warp)
+        }
         let ratio = Double(image.width) * Double(h) / Double(image.height * w)
         @Sendable func score(_ k: Int) -> Double {
             let slope = Double(k) * Double.pi / 1440 * ratio
@@ -189,25 +298,28 @@ struct OCR {
         let angles = Array(-24 ... 24)
         let scores = try await Self.concurrent(angles, transform: score)
         guard let best = scores.indices.max(by: { scores[$0] < scores[$1] }),
-              scores[best] > scores[angles.count / 2] * 1.015 else { return image }
+              scores[best] > scores[angles.count / 2] * 1.015 else { return (image, guide) }
         let angle = angles[best]
         let width = image.width, height = image.height
-        guard let ctx = CGContext(
-            data: nil,
-            width: width,
-            height: height,
-            bitsPerComponent: 8,
-            bytesPerRow: 0,
-            space: CGColorSpaceCreateDeviceGray(),
-            bitmapInfo: 0
-        ) else { throw Failure.image }
-        let rect = CGRect(x: 0, y: 0, width: width, height: height)
-        ctx.setFillColor(gray: 1, alpha: 1); ctx.fill(rect)
-        ctx.translateBy(x: rect.midX, y: rect.midY)
-        ctx.rotate(by: CGFloat(angle) * .pi / 1440)
-        ctx.interpolationQuality = .high
-        ctx.draw(image, in: rect.offsetBy(dx: -rect.midX, dy: -rect.midY))
-        return ctx.makeImage() ?? image
+        return try aligned { source in
+            let color = source !== guide
+            guard let ctx = CGContext(
+                data: nil,
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bytesPerRow: 0,
+                space: color ? CGColorSpaceCreateDeviceRGB() : CGColorSpaceCreateDeviceGray(),
+                bitmapInfo: color ? CGImageAlphaInfo.noneSkipLast.rawValue : 0
+            ) else { return nil }
+            let rect = CGRect(x: 0, y: 0, width: width, height: height)
+            ctx.setFillColor(gray: 1, alpha: 1); ctx.fill(rect)
+            ctx.translateBy(x: rect.midX, y: rect.midY)
+            ctx.rotate(by: CGFloat(angle) * .pi / 1440)
+            ctx.interpolationQuality = .high
+            ctx.draw(source, in: rect.offsetBy(dx: -rect.midX, dy: -rect.midY))
+            return ctx.makeImage()
+        }
     }
 
     // Partition small items into a bounded number of tasks. Reassemble
@@ -273,14 +385,19 @@ struct OCR {
                 }
             }
             let model = detectors[band.lowerBound / Self.bandHeight]
-            let output = try await predict(model, ["images": input], detectorOutputs)
+            let output = try await predict(model, ["images": input], edge == 320 ? ["codes"] : detectorOutputs)
             let area = width * rows.count
+            if edge == 320 {
+                guard output[0].count == area / 32 else { throw Failure.model }
+                return (rows, output)
+            }
             guard output[0].count == 3 * area, output.count < 2 || output[1].count == area,
                   output.count < 3 || output[2].count == area / 32 else { throw Failure.model }
             return (rows, output)
         }
         // Join bands before grouping lines or symbols that cross a seam.
         func assemble(_ key: Int, _ step: Int, _ channels: Int) -> [Float] {
+            if outputs.count == 1 { return outputs[0].1[key] }
             let area = width * height / (step * step)
             var map = [Float](repeating: 0, count: channels * area)
             for (band, (rows, output)) in zip(bands, outputs) {
@@ -295,14 +412,17 @@ struct OCR {
         }
         let ratio = Vec(Double(image.width) / Double(w), Double(image.height) / Double(h))
         let codes = detectorOutputs.count == 3
-            ? locateCodes(assemble(2, 8, 2), stride: width / 8, scale: 8 * ratio, image: image, gray: gray, width: w) : []
-        if edge < Self.edge { return (w, h, width, ratio, [], [], codes) }
+            ? locateCodes(assemble(edge == 320 ? 0 : 2, 8, 2), stride: width / 8, scale: 8 * ratio, image: image, gray: gray, width: w) : []
+        if edge == 320 { return (w, h, width, ratio, [], [], codes) }
         return (w, h, width, ratio, assemble(0, 1, 3), direction == nil ? [] : assemble(1, 2, 4), codes)
     }
 
     func recognize(_ image: CGImage) async throws -> ([Line]?, [Barcode]) {
         async let source = pixels(image, width: image.width, height: image.height)
-        var maps = try await detect(image, edge: Self.edge)
+        // Upscaling a short slip fragments dots and ruled lines. Give longer
+        // receipts more rows while keeping a similar number of pixels per glyph.
+        let edge = receipt ? min(1152, max(704, 448 * max(image.width, image.height) / min(image.width, image.height))) : Self.edge
+        var maps = try await detect(image, edge: edge)
         let w = maps.w, h = maps.h, width = maps.stride, scale = maps.scale
         // Upsampling small photos can blur wide bars. Check a thumbnail
         // alongside transcription on a miss, keeping the original text maps.
@@ -325,8 +445,9 @@ struct OCR {
             let geometry = maps.angled
             async let candidates = angled(others, data: geometry, stride: width / 2, scale: scale)
             let normal = try await boxes(horizontal, maps.normal, stride: width, sx: scale.x, sy: scale.y, image: image)
+            let text = try await transcribe(image, source, normal, candidates)
             let symbols = try await codes
-            return try await (transcribe(image, source, normal, candidates, symbols), symbols)
+            return try await (arrange(text, image, symbols), symbols)
         } catch Failure.dense {
             // Excessive text proposals should not discard a valid code region.
             let symbols = try await codes
@@ -683,9 +804,21 @@ struct OCR {
     func read(_ crops: [Strip]) async throws -> [Line?] {
         let ids = crops.indices.sorted { crops[$0].pixels.count < crops[$1].pixels.count }
         let classes = alphabet.count + 1
-        let batches = stride(from: 0, to: ids.count, by: 16).map { ids[$0 ..< min($0 + 16, ids.count)] }
-        let results = try await Self.concurrent(batches, limit: 4) { [self] batch in
-            let pitch = crops[batch.last!].pixels.count / 32
+        func width(_ i: Int) -> Int { crops[ids[i]].pixels.count / 32 }
+        var batches = [(ArraySlice<Int>, Int)]()
+        for start in stride(from: 0, to: ids.count, by: 16) {
+            let end = min(start + 16, ids.count), pitch = width(end - 1)
+            // Split only when the padding saved pays for another call. Keep three frames
+            // of right context for the reader's seven-column temporal convolutions.
+            var saved = 512, cut = start
+            for i in start + 1 ..< end {
+                let gain = (pitch - width(i - 1) - 12) * (i - start)
+                if gain > saved { saved = gain; cut = i }
+            }
+            if cut > start { batches.append((ids[start ..< cut], width(cut - 1) + 12)) }
+            batches.append((ids[cut ..< end], pitch))
+        }
+        let results = try await Self.concurrent(batches, limit: 4) { [self] batch, pitch in
             let lengths = batch.map { Int32(crops[$0].pixels.count / 128) }
             var buffer = [Float](repeating: 1, count: batch.count * 32 * pitch)
             for (j, id) in batch.enumerated() {
@@ -695,10 +828,14 @@ struct OCR {
                     buffer.replaceSubrange(start ..< start + w, with: crop[y * w ..< (y + 1) * w])
                 }
             }
-            let logits = try await predict(reader, [
+            var input = try [
                 "images": tensor(buffer, [batch.count, 1, 32, pitch]),
                 "lengths": tensor(lengths, [batch.count]),
-            ], ["logp"])[0]
+            ]
+            if hasProfile {
+                input["profile"] = try tensor([Float(receipt ? 1 : 0)], [1])
+            }
+            let logits = try await predict(reader, input, ["logp"])[0]
             guard logits.count == pitch / 4 * batch.count * classes else { throw Failure.model }
             return batch.enumerated().compactMap { j, id -> (Int, Line)? in
                 var last = 0, text = "", confidence: Float = 0, spaces = [Int]()
@@ -808,20 +945,25 @@ struct OCR {
         return try await read(crops).compactMap { $0 }.filter { $0.confidence >= 0.7 }
     }
 
-    private func transcribe(_ image: CGImage, _ page: [UInt8], _ boxes: [CGRect], _ regions: [Region],
-                            _ codes: [Barcode]) async throws -> [Line]
+    private func transcribe(_ image: CGImage, _ page: [UInt8], _ boxes: [CGRect], _ regions: [Region]) async throws
+        -> ([Line], [Line], Bool)
     {
-        let size = CGSize(width: image.width, height: image.height)
         let initial = joined(boxes, image)
-        // Start large upright batches early only when no long sideways line suggests a mixed page.
-        let overlap = initial.count >= 48 && regions.allSatisfy { abs($0.x.y) <= 2 * $0.height }
+        let overlap = (receipt || initial.count >= 48) && regions.allSatisfy { abs($0.x.y) <= 2 * $0.height }
         async let direct = overlap ? upright(initial, page, image.width) : []
         var normal = initial
         let mixed: Bool
         var extras: [Line]
         (extras, mixed) = try await select(&normal, regions, page, image.width)
         guard normal.count + extras.count <= 1500 else { throw Failure.dense }
-        var lines = try await (overlap && initial.count == normal.count ? direct : upright(normal, page, image.width))
+        let lines = try await (overlap && initial.count == normal.count ? direct : upright(normal, page, image.width))
+        return (lines, extras, mixed)
+    }
+
+    // Code regions matter only when filtering the finished lines. Keep their retry off the reading path.
+    private func arrange(_ text: ([Line], [Line], Bool), _ image: CGImage, _ codes: [Barcode]) async throws -> [Line] {
+        var (lines, extras, mixed) = text
+        let size = CGSize(width: image.width, height: image.height)
         for code in codes {
             lines.removeAll(where: code.covers)
             extras.removeAll(where: code.covers)

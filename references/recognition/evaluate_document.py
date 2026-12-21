@@ -247,6 +247,7 @@ def main():
     parser.add_argument("--jsonl", required=True, type=Path, help="held-out generated or SYNTH-OCR pages")
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--scan", action="store_true", help="normalize and deskew before page detection")
+    parser.add_argument("--receipt", action="store_true", help="use the receipt profile")
     parser.add_argument("--threads", type=int, default=3)
     parser.add_argument("--examples", type=Path)
     parser.add_argument("--output", type=Path, required=True)
@@ -255,10 +256,10 @@ def main():
     if args.checkpoint.is_dir():
         if args.device != "cpu":
             parser.error("evaluate ONNX bundles on CPU with --jsonl")
-        engine = CompactOCR(args.checkpoint, threads=args.threads, scan=args.scan)
+        engine = CompactOCR(args.checkpoint, threads=args.threads, scan=args.scan, receipt=args.receipt)
         hashes = {p.name: _sha256(p) for p in args.checkpoint.glob("*.onnx")}
     else:
-        engine = DocumentOCR(args.checkpoint, args.device, scan=args.scan)
+        engine = DocumentOCR(args.checkpoint, args.device, scan=args.scan, receipt=args.receipt)
         hashes = None
     pages = external_pages(args.jsonl, engine.metadata.get("external_groups", ()))
     results = evaluate(engine, pages, args.examples)
@@ -268,6 +269,7 @@ def main():
         "parameters": engine.metadata["parameters"],
         "source": {"jsonl_sha256": _sha256(args.jsonl)},
         "scan": args.scan,
+        "receipt": args.receipt,
         "results": results,
     }
     args.output.parent.mkdir(exist_ok=True, parents=True)

@@ -196,6 +196,10 @@ private struct Preview: UIViewRepresentable {
     func updateUIView(_: Surface, context _: Context) {}
 }
 
+enum ScanMode: String, CaseIterable {
+    case photo = "Photo", receipt = "Receipt", live = "Live"
+}
+
 struct Capture: View {
     @StateObject private var camera = Camera()
     @Environment(\.scenePhase) private var phase
@@ -210,9 +214,10 @@ struct Capture: View {
         @State private var frame: Data?
     #endif
     let reader: Reader
-    @Binding var live: Bool
+    @Binding var mode: ScanMode
     let accept: (Source) -> Void
 
+    private var live: Bool { mode == .live }
     private var active: Bool { phase == .active && !document && !picking }
     private var ready: Bool { camera.status == .ready || camera.status == .shooting }
     #if targetEnvironment(simulator)
@@ -227,6 +232,7 @@ struct Capture: View {
                 Menu {
                     Button("Try mixed directions", systemImage: "text.viewfinder") { sample("Sample") }
                     Button("Try barcodes and QR", systemImage: "qrcode") { sample("Codes") }
+                    Button("Try a receipt", systemImage: "receipt") { sample("Receipt") }
                     let info = Bundle.main.infoDictionary
                     Text("\(info?["CFBundleShortVersionString"] as? String ?? "") · Build \(info?["CFBundleVersion"] as? String ?? "")")
                 } label: {
@@ -307,15 +313,15 @@ struct Capture: View {
             .contentShape(Rectangle())
             .onTapGesture { tap in camera.focus(at: tap) }
             HStack(spacing: 0) {
-                ForEach([false, true], id: \.self) { mode in
-                    Button { live = mode } label: {
-                        Text(mode ? "Live" : "Photo")
-                            .font(.subheadline.weight(live == mode ? .bold : .medium))
-                            .foregroundStyle(live == mode ? Color.pruneLight : Color.white.opacity(0.65))
+                ForEach(ScanMode.allCases, id: \.self) { choice in
+                    Button { mode = choice } label: {
+                        Text(choice.rawValue)
+                            .font(.subheadline.weight(mode == choice ? .bold : .medium))
+                            .foregroundStyle(mode == choice ? Color.pruneLight : Color.white.opacity(0.65))
                             .frame(minWidth: 76, minHeight: 44).contentShape(Rectangle())
-                    }.accessibilityAddTraits(live == mode ? .isSelected : [])
+                    }.accessibilityAddTraits(mode == choice ? .isSelected : [])
                 }
-            }.disabled(camera.status == .shooting).sensoryFeedback(.selection, trigger: live)
+            }.disabled(camera.status == .shooting).sensoryFeedback(.selection, trigger: mode)
             HStack {
                 Button { picking = true } label: { tool("photo", "Photos") }
                 Spacer()
@@ -415,6 +421,7 @@ struct Capture: View {
     private func sample(_ name: String) {
         guard let url = Bundle.main.url(forResource: name, withExtension: "png"),
               let data = try? Data(contentsOf: url) else { failed = true; return }
+        mode = name == "Receipt" ? .receipt : .photo
         accept(.snap(data))
     }
 

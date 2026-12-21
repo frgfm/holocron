@@ -22,7 +22,7 @@ from references.recognition.documents import DOCUMENT_ALPHABET
 
 from .capture import CAPTURES
 from .engine import variants
-from .layout import LAYOUTS, SCENES
+from .layout import ALL_LAYOUTS, LAYOUTS
 from .raster import BROWSER_RENDERERS, RENDERERS
 
 
@@ -32,7 +32,7 @@ def get_parser():
     parser.add_argument("--manifest", type=Path)
     parser.add_argument("--held-out", nargs="+", default=["Noto Serif", "Ubuntu"])
     parser.add_argument("--split", choices=("train", "held"), default="train")
-    parser.add_argument("--layouts", nargs="+", choices=LAYOUTS + SCENES, default=LAYOUTS)
+    parser.add_argument("--layouts", nargs="+", choices=ALL_LAYOUTS, default=LAYOUTS)
     parser.add_argument("--languages", nargs="+", choices=("en", "fr"), default=("en", "fr"))
     parser.add_argument("--renderers", nargs="+", choices=RENDERERS, default=("pillow",))
     parser.add_argument(

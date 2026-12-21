@@ -17,10 +17,11 @@ import torch
 from references.recognition.data import collate_lines, required_frames
 from references.recognition.documents import DOCUMENT_ALPHABET
 from references.recognition.runtime import fit, ink, rectified_strip
-from synthetic.imaging import jpeg
+from synthetic.imaging import jpeg, resize
 
 from .layout import _amount, _paragraph
 from .raster import native_strips
+from .receipts import receipt_text, thermal
 
 # The extra historical and scientific characters also occur in SYNTH-OCR.
 PRINT = DOCUMENT_ALPHABET + r"\^{}~`•±×©áíóúÁÍÓÚñÑß‘§†¥"  # noqa: RUF001
@@ -135,7 +136,30 @@ def _crops(pages):
     return list(groups.values()), prose
 
 
-def batches(corpus, fonts, rng, codec, steps, *, worn=False):
+def _till(fonts, mono, rng):
+    kind = rng.randrange(10)
+    for _ in range(4):
+        texts = [receipt_text(rng, kind) for _ in range(8)]
+        size = rng.randint(12, 36)
+        face = rng.choice(mono if mono and rng.random() < 0.58 else fonts)
+        weight = rng.choice((350, 400, 400, 400, 450, 500, 600, 700))
+        tracking = rng.choice((0.0, 0.0, rng.uniform(0.02, 0.17) * size))
+        space = rng.uniform(0, 0.27) * size if rng.random() < 0.35 else 0.0
+        batch = native_strips(face, size, weight, tracking, texts, False, space)
+        for ((w, h), data, stops), text in zip(batch, texts, strict=True):
+            ink = np.frombuffer(data, np.uint8).reshape(h, w)
+            edges = stops
+            if rng.random() < 0.82:
+                # Sample the printer grid before blurring the printed dots.
+                height = rng.randint(9, 24)
+                width = max(len(text) * 4, round(w * height / h * rng.uniform(0.64, 1.08)))
+                edges = np.asarray(stops) * (width / w)
+                ink = thermal(resize(ink, (width, height), threads=1), rng)
+            pixels, centers = strip_tensor(ink, rng, text=text, edges=edges, worn=rng.random() < 0.32)
+            yield (pixels, text), centers
+
+
+def batches(corpus, fonts, rng, codec, steps, *, worn=False, receipts=False):
     """Mix realigned page crops with live, width-bucketed Rust renders.
 
     Yields:
@@ -148,6 +172,12 @@ def batches(corpus, fonts, rng, codec, steps, *, worn=False):
             native_strips(face, 20, 400, 0, [LONG_S])
             historic.append(face)
     windows = corpus.windows(rng)
+    if receipts:
+        mono = [
+            f
+            for f, r in zip(fonts, corpus.recipe["fonts"], strict=True)
+            if "Mono" in r["family"] or r["family"] == "Inconsolata"
+        ]
     for step in range(steps):
         if step % 128 == 0:
             groups, prose = _crops(next(windows))
@@ -156,7 +186,9 @@ def batches(corpus, fonts, rng, codec, steps, *, worn=False):
         strength = min(1.0, 0.12 + fraction * 5)
         samples = []
         hints = []
-        if groups and fraction > 0.12 and rng.random() < (0.2 if fraction < 0.45 else 0.36):
+        if receipts and step % 7 != 0:
+            samples, hints = zip(*_till(fonts, mono, rng), strict=True)
+        elif groups and fraction > 0.12 and rng.random() < (0.2 if fraction < 0.45 else 0.36):
             group = rng.choices(groups, weights=list(map(len, groups)))[0]
             for a, text in rng.choices(group, k=32):
                 samples.append((strip_tensor(a, rng, strength, text, worn=worn)[0], text))

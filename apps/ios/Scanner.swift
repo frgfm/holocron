@@ -22,14 +22,14 @@ enum Source {
 
 private struct Scanner: View {
     @State private var reader = Reader()
-    @State private var live = false
+    @State private var mode = ScanMode.photo
     @State private var source: Source?
     var body: some View {
         Group {
             if let source {
-                Review(reader: reader, source: source) { self.source = nil }
+                Review(reader: reader, source: source, receiptMode: mode == .receipt) { self.source = nil }
             } else {
-                Capture(reader: reader, live: $live) { source = $0 }
+                Capture(reader: reader, mode: $mode) { source = $0 }
             }
         }
         .background(Color(white: 0.045).ignoresSafeArea())
@@ -38,11 +38,13 @@ private struct Scanner: View {
 }
 
 private struct Review: View {
-    private enum Tab: String { case page = "Page", text = "Text", codes = "Codes" }
+    private enum Tab: String { case page = "Page", text = "Text", codes = "Codes", receipt = "Receipt" }
 
     let reader: Reader
     let source: Source
+    @State var receiptMode: Bool
     let close: () -> Void
+    @State private var receipt = Receipt([])
     @State private var index = 0
     @State private var page: ResultPage?
     @State private var tab = Tab.page
@@ -59,9 +61,12 @@ private struct Review: View {
     var body: some View {
         let lines = page?.lines.filter { !bodyOnly || ($0.role != "header" && $0.role != "footer") } ?? []
         let codes = page?.codes ?? []
+        let tabs: [Tab] = [.page, .text] + (receiptMode ? [.receipt] : []) + (codes.isEmpty ? [] : [.codes])
         let showCodes = tab == .page && lines.isEmpty && !codes.isEmpty && selectedCode == nil
         let readCode = selectedCode != nil && (decoded ?? "").isEmpty
-        let copy: (label: String, value: String) = if selectedCode != nil {
+        let copy: (label: String, value: String) = if tab == .receipt {
+            ("Copy expense", receipt.row)
+        } else if selectedCode != nil {
             ("Copy code", decoded ?? "")
         } else if let selection, lines.indices.contains(selection) {
             ("Copy line", lines[selection].text)
@@ -85,8 +90,13 @@ private struct Review: View {
                 }
                 Menu {
                     if tab == .page { Toggle("Show highlights", isOn: $boxes) }
-                    if tab != .codes { Toggle("Hide headers and footers", isOn: $bodyOnly) }
+                    if !receiptMode, tab != .codes { Toggle("Hide headers and footers", isOn: $bodyOnly) }
                     Divider()
+                    Button(receiptMode ? "Read as page" : "Read as receipt", systemImage: receiptMode ? "doc" : "receipt") {
+                        receiptMode.toggle()
+                        bodyOnly = false
+                        restart()
+                    }
                     Button("Run again", systemImage: "arrow.clockwise") { restart() }
                 } label: { Image(systemName: "ellipsis").frame(width: 44, height: 44) }
                     .accessibilityLabel("Page options")
@@ -96,7 +106,9 @@ private struct Review: View {
                     ContentUnavailableView("Unable to read image", systemImage: "exclamationmark.triangle",
                                            description: Text(error))
                 } else if let page {
-                    if tab == .codes {
+                    if tab == .receipt {
+                        expense(page)
+                    } else if tab == .codes {
                         codeList(codes, in: page.image)
                     } else if tab == .text, lines.isEmpty {
                         Text(page.dense ? OCR.Failure.dense.localizedDescription : "No text found")
@@ -110,7 +122,7 @@ private struct Review: View {
                 } else { ProgressView("Reading on device…").tint(Color.pruneLight) }
             }.clipShape(RoundedRectangle(cornerRadius: 8)).frame(maxWidth: .infinity, maxHeight: .infinity)
             HStack(spacing: 14) {
-                ForEach(codes.isEmpty ? [Tab.page, .text] : [.page, .text, .codes], id: \.self) { mode in
+                ForEach(tabs, id: \.self) { mode in
                     Button(mode.rawValue) { tab = mode; selection = nil; selectedCode = nil; copied = false }
                         .font(.body.weight(.medium)).frame(minWidth: 44, minHeight: 44)
                         .foregroundStyle(Color.white.opacity(tab == mode ? 1 : 0.6))
@@ -123,7 +135,7 @@ private struct Review: View {
                 if let page {
                     let count = tab == .codes || showCodes || selectedCode != nil
                         ? (codes.count == 1 ? "1 code" : "\(codes.count) codes") : "\(lines.count) lines"
-                    Text("\(count)  ·  \(page.ms) ms")
+                    Text(receiptMode ? "\(page.ms) ms" : "\(count)  ·  \(page.ms) ms")
                         .font(.system(.caption, design: .monospaced)).foregroundStyle(.secondary)
                         .lineLimit(1).minimumScaleFactor(0.75)
                 }
@@ -144,13 +156,14 @@ private struct Review: View {
                     .font(.headline).frame(maxWidth: .infinity, minHeight: 54)
                     .foregroundStyle(.white).background(Color.prune, in: RoundedRectangle(cornerRadius: 14))
                 }
-                .disabled(reading != nil || decoded == "" || (copy.value.isEmpty && !readCode && !showCodes))
+                .disabled(page == nil || reading != nil || decoded == "" || (copy.value.isEmpty && !readCode && !showCodes))
                 .sensoryFeedback(.success, trigger: copied) { _, value in value }
             }
         }
         .padding(.horizontal, 18).padding(.bottom, 10).buttonStyle(.plain)
         .onChange(of: bodyOnly) { copied = false; selection = nil }
         .onChange(of: selection) { copied = false }
+        .onChange(of: receipt) { copied = false }
         .onChange(of: selectedCode) { copied = false; reading = nil; decoded = nil }
         .onChange(of: index) { restart() }
         .task(id: reading) {
@@ -167,18 +180,75 @@ private struct Review: View {
             do {
                 let result: ResultPage = switch source {
                 case let .frozen(frame):
-                    revision == 0 ? frame : try await reader.read(frame.image)
-                case let .snap(data): try await reader.run(data)
+                    revision == 0 ? frame : try await reader.read(frame.image, receipt: receiptMode)
+                case let .snap(data): try await reader.run(data, receipt: receiptMode)
                 case let .photo(photo):
-                    try await reader.run(photo.loadTransferable(type: Data.self))
+                    try await reader.run(photo.loadTransferable(type: Data.self), receipt: receiptMode)
                 case let .scan(scan):
-                    try await reader.run(scan.imageOfPage(at: index).jpegData(compressionQuality: 0.97))
+                    try await reader.run(scan.imageOfPage(at: index).jpegData(compressionQuality: 0.97), receipt: receiptMode)
                 }
-                if !Task.isCancelled { page = result }
+                guard !Task.isCancelled else { return }
+                if receiptMode {
+                    receipt = Receipt(result.lines)
+                    tab = .receipt
+                }
+                page = result
             } catch let cause {
                 if !Task.isCancelled { error = cause.localizedDescription }
             }
         }
+    }
+
+    private func expense(_ page: ResultPage) -> some View {
+        func field(_ name: String, _ binding: Binding<Receipt.Field>) -> some View {
+            let value = binding.wrappedValue
+            return VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text(name).foregroundStyle(.secondary)
+                    Spacer()
+                    if value.inferred {
+                        Button("Confirm digits", systemImage: "checkmark.circle") { binding.inferred.wrappedValue = false }
+                            .accessibilityLabel("Confirm \(name.lowercased())").foregroundStyle(.orange)
+                    }
+                    if name == "Total", receipt.totals.count > 1 {
+                        Menu("Choose amount") {
+                            ForEach(receipt.totals, id: \.value) { total in
+                                Button(total.value) { receipt.amount = total }
+                            }
+                        }.foregroundStyle(Color.pruneLight)
+                    }
+                }.font(.subheadline)
+                TextField("Enter \(name.lowercased())", text: Binding(get: { binding.value.wrappedValue }, set: {
+                    binding.value.wrappedValue = $0
+                    binding.inferred.wrappedValue = false
+                }))
+                .accessibilityLabel(name).autocorrectionDisabled().textInputAutocapitalization(.never)
+                .font(name == "Total" ? .title.bold() : .title3.weight(.medium))
+                if let i = value.line {
+                    let line = page.lines[i].box
+                    let box = name == "Total" ? CGRect(x: 0, y: line.minY, width: CGFloat(page.image.width), height: line.height) : line
+                    if let crop = page.image.cropping(to: box.insetBy(dx: -6, dy: -4).integral) {
+                        Button { tab = .page; selection = i } label: {
+                            HStack {
+                                Image(decorative: crop, scale: 1).resizable().scaledToFit()
+                                    .frame(maxHeight: 40).clipShape(RoundedRectangle(cornerRadius: 3))
+                                Spacer(minLength: 10)
+                                Image(systemName: "scope").foregroundStyle(Color.pruneLight)
+                            }.frame(minHeight: 44).contentShape(Rectangle())
+                        }.accessibilityLabel("Show \(name.lowercased()) on page")
+                    }
+                }
+            }
+        }
+        return ScrollView {
+            VStack(spacing: 18) {
+                field("Merchant", $receipt.merchant)
+                Divider()
+                field("Date", $receipt.date)
+                Divider()
+                field("Total", $receipt.amount)
+            }.padding(.vertical, 12)
+        }.scrollDismissesKeyboard(.interactively)
     }
 
     private func codeList(_ codes: [Barcode], in image: CGImage) -> some View {
@@ -198,7 +268,8 @@ private struct Review: View {
     }
 
     private func restart() {
-        if tab == .codes { tab = .page }
+        if tab == .codes || tab == .receipt { tab = .page }
+        receipt = Receipt([])
         error = nil; page = nil; copied = false; selection = nil; selectedCode = nil; revision += 1
     }
 }

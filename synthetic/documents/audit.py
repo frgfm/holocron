@@ -68,6 +68,12 @@ def check_geometry(row):
 
 
 def check_text(row, detail):
+    if row.get("document_type") == "receipt":
+        fields = row.get("fields", {})
+        if set(fields) != {"company", "date", "total"} or any(
+            [line["text"] for line in row["lines"] if line["kind"] == key] != [text] for key, text in fields.items()
+        ):
+            raise ValueError("receipt fields disagree with printed lines")
     if row["text"] != "\n".join(line["text"] for line in row["lines"]):
         raise ValueError("incorrect reading-order transcription")
     if set(row["text"]) - set(DOCUMENT_ALPHABET + "\n"):

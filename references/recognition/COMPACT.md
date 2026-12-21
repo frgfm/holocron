@@ -21,11 +21,13 @@ uv run --no-sync python -m references.recognition.runtime "$sample" "$sample/pag
 
 The command prints Markdown and saves ordered text, boxes, roles and table coordinates. Use `--body-only` to omit running headers and footers in Markdown. The JSON `text` and `lines` always retain the complete transcript. Omit `--scan` on upright digital images.
 
-In Python, call `CompactOCR(directory, scan=True)` from `references.recognition.runtime` on a Pillow image. To use a PyTorch checkpoint, pass `ocr.pth` to the same command or load `DocumentOCR` from `references.recognition.ocr`. The CPU reader loads formats 2, 3 and 4. For the original format 1 experiments, use the [archived training and inference instructions](https://github.com/frgfm/Holocron/blob/915b003332c382a05b67497c9c6838a96e9ca547/references/recognition/DOCUMENTS.md) with that revision.
+Pass the original color image. Both CPU readers adjust faint or reversed print before detection and can recover a color channel that grayscale would lose.
+
+In Python, call `CompactOCR(directory, scan=True)` from `references.recognition.runtime` on a Pillow image. To use a PyTorch checkpoint, pass `ocr.pth` to the same command or load `DocumentOCR` from `references.recognition.ocr`. The CPU reader loads formats 2 through 5. For the original format 1 experiments, use the [archived training and inference instructions](https://github.com/frgfm/Holocron/blob/915b003332c382a05b67497c9c6838a96e9ca547/references/recognition/DOCUMENTS.md) with that revision.
 
 ### Locate barcodes and QR codes
 
-Use the [format 4 export](#mixed-directions). The published v0.1.0 weights read upright text only.
+Use the [format 4 export](#mixed-directions) or the [receipt checkpoint](#thermal-receipts). The published v0.1.0 weights read upright text only.
 
 ```sh
 uv run --no-sync python -m references.recognition.runtime checkpoints/ocr/mixed/fp32 apps/shared/Codes.png --codes | jq -r '.codes[].kind'
@@ -38,7 +40,7 @@ barcode
 
 Each JSON entry gives the `kind`, pixel `box` and four corners (`quad`) after EXIF orientation. Printed captions stay in the transcript. Only the [iPhone app](../../apps/ios/README.md#barcodes-and-qr-codes) offers optional decoding.
 
-`reader.read_with_codes(image)` returns `(lines, codes)`. Older models return an empty list of codes. The CLI flag `--codes` requires format 4. Saved JSON always includes `codes` for this format.
+`reader.read_with_codes(image)` returns `(lines, codes)`. Older models return an empty list of codes. The CLI flag `--codes` requires format 4 or later. Saved JSON always includes `codes` for this format.
 
 ## Train an invoice reader for iPhone
 
@@ -102,6 +104,37 @@ Use fresh directories and the same held-out fonts throughout. Omit `--synth-ocr`
 Omit `--code-steps` for format 3. To train only the two [code masks](../../synthetic/README.md#mixed-directions-and-graphics), start from a format 3 checkpoint and set `--code-steps`. Format 4 adds 17,538 parameters to the 319,981-parameter reader.
 
 In JSON, `quad` follows reading order and `box` encloses it. Apply `mirrored` before the clockwise `angle`. Mixed scenes use a learned reading order and treat every line as body text. Header filtering applies to document layouts. Evaluation pairs lines at 50% polygon intersection over union. `direction_accuracy` checks reflection and a 15° tolerance among matches. `region/` scores compare text inside graphics. `code/barcode` and `code/qr` measure one-to-one matches of the same type at 50% overlap, independent of decoding.
+
+### Thermal receipts
+
+Start from format 4. The trainer freezes the existing weights and learns 11,047 corrections from synthetic thermal print and ordinary pages. Use `--device cpu` without Apple Silicon.
+
+```sh
+python -m references.recognition.train_document --tune-receipts "$mix/model/ocr.pth" \
+  --corpus "$run/v2/rust/pages.jsonl" --font-dir "$run/engine/fonts" \
+  --reader-steps 12000 --seed 998 --device mps --threads 2 --output-dir "$mix/receipt"
+python -m references.recognition.export "$mix/receipt/ocr.pth" "$mix/receipt/fp32"
+python -m references.recognition.runtime "$mix/receipt/fp32" apps/shared/Receipt.png --receipt --scan
+```
+
+Use `--receipt` with `evaluate_document` or `receipt=True` with `CompactOCR`. The [iPhone app](../../apps/ios/README.md#check-a-receipt) also selects the merchant, date and total.
+
+To check the bundled Core ML reader on a Mac with Xcode, reuse the `fonts` array above to generate [held-out receipts](../../synthetic/README.md#receipts).
+
+```sh
+python -m synthetic.documents "${fonts[@]}" --layouts receipt --renderers rust --detail line \
+  --pages 300 --seed 853761 --split held --captures photo --output "$mix/slips"
+compiled=$(mktemp -d)
+for model in detector direction reader layout; do
+  xcrun coremlcompiler compile "apps/shared/Models/$model.mlpackage" "$compiled"
+done
+cp apps/shared/Models/ocr.json "$compiled/"
+xcrun swiftc -O -parse-as-library apps/shared/{OCR,Orientation,Reader,Receipt}.swift \
+  references/recognition/score_receipts.swift -o "$compiled/score"
+"$compiled/score" "$mix/slips/pages.jsonl"
+```
+
+Before edits, 202 merchants, 259 dates, 262 totals and 161 complete rows matched, ignoring case. Missing and ambiguous fields count as misses. `review` counts rows that require confirmation or edits.
 
 ### Mixed-direction results
 

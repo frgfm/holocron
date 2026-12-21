@@ -9,7 +9,7 @@ import argparse
 import json
 from dataclasses import asdict, replace
 from functools import cache
-from itertools import combinations, groupby
+from itertools import combinations, groupby, product
 from pathlib import Path
 from statistics import median
 
@@ -131,6 +131,73 @@ def _sheet(pixels, threads):
         return None
     dims = np.float32([w, h])
     return perspective((0.02 + 0.96 * corners) * dims, np.float32(points) * dims)
+
+
+def _contrast(image):
+    """Prepare ink for page correction and line detection.
+
+    Returns:
+        Grayscale image with dark strokes on light paper when the polarity is clear.
+    """
+    gray = image if image.mode == "L" else image.convert("L")
+    sample = np.asarray(gray.resize((96, 96), Image.Resampling.NEAREST), dtype=np.int16)
+    low, paper, high = np.percentile(sample, [1, 50, 99], method="inverted_cdf")
+    channel = None
+    if high - low < 64 and image.mode in {"RGB", "RGBA"}:
+        # Luminance alone can erase a colored label.
+        rgb = np.asarray(image.resize((96, 96), Image.Resampling.NEAREST), dtype=np.int16)[:, :, :3]
+        spans = np.ptp(np.percentile(rgb, [1, 99], axis=(0, 1), method="inverted_cdf"), axis=0)
+        if spans.max() > high - low + 10:
+            channel = int(spans.argmax())
+            sample, gray = rgb[:, :, channel], image.getchannel(channel)
+            low, paper, high = np.percentile(sample, [1, 50, 99], method="inverted_cdf")
+
+    flat = np.mean(abs(sample - paper) < 6) > 0.8
+    shaded = paper >= 180 and high - paper > 20
+    limit = 224 if flat and paper < 250 else 176 if shaded else 120
+    low, high = int(sample.min()), int(sample.max())
+    span = high - low
+
+    def peaks(a):
+        # A narrow stroke is lighter than both neighbors, or darker than both.
+        c = a[18:78, 18:78] - max(5, span // 6)
+        return (c > np.maximum(a[18:78, 17:77], a[18:78, 19:79])).sum() + (
+            c > np.maximum(a[17:77, 18:78], a[19:79, 18:78])
+        ).sum()
+
+    faint = span < limit
+    light, dark = (peaks(sample), peaks(-sample)) if faint or paper < 130 else (0, 0)
+    inverse = light > 2 * dark + 5 or (flat and high - paper > 2 * (paper - low))
+    if inverse or faint or channel is not None:
+        if inverse:
+            gray = ImageOps.invert(gray)
+        elif channel is None and dark <= 2 * light + 5 and paper <= 155:
+            return gray
+        low, high = gray.getextrema()
+        if 10 <= high - low < limit:
+            if flat or high - low <= 86 or paper <= 155:
+                return ImageOps.autocontrast(gray)
+            # Local paper levels under uneven light.
+            plane = np.array(gray)
+            for y, x in product(range(0, gray.height, 64), range(0, gray.width, 144)):
+                tile = plane[y : y + 64, x : x + 144]
+                ink, bg = np.percentile(tile[::4, ::4], [1, 50], method="inverted_cdf").astype(int)
+                if bg - ink >= 12:
+                    tile[:] = np.clip((tile.astype(np.float32) - ink) * (255 / (bg - ink - 2)), 0, 255)
+            return Image.fromarray(plane)
+    elif np.mean((sample <= 4) | (sample >= 251)) > 0.8:
+        for i in range(0, 96, 6):
+            tile = sample[i : i + 6]
+            low, bg = np.percentile(tile, [1, 50], method="inverted_cdf")
+            reverse = bg < 6
+            if reverse or (bg >= 250 and low > 136 and bg - low >= 12 and low - tile.min() < 12):
+                box = (0, i * gray.height // 96, gray.width, (i + 6) * gray.height // 96)
+                patch = gray.crop(box)
+                if patch.height and (reverse or patch.getextrema()[0] >= low - 14):
+                    if gray is image:
+                        gray = gray.copy()
+                    gray.paste(ImageOps.invert(patch) if reverse else ImageOps.autocontrast(patch), box)
+    return gray
 
 
 def deskew(image, threads=4):
@@ -314,11 +381,11 @@ def _runtime():
 class CompactOCR:
     """Read printed pages with ONNX Runtime and no training dependencies."""
 
-    def __init__(self, directory, *, scan=False, threads=1):
+    def __init__(self, directory, *, scan=False, threads=1, receipt=False):
         ort = _runtime()
         directory = Path(directory)
         self.metadata = json.loads((directory / "metadata.json").read_text(encoding="utf-8"))
-        if self.metadata.get("format") not in {2, 3, 4} or tuple(self.metadata.get("roles", ())) not in {
+        if self.metadata.get("format") not in {2, 3, 4, 5} or tuple(self.metadata.get("roles", ())) not in {
             ROLES,
             PRINT_ROLES,
         }:
@@ -327,6 +394,7 @@ class CompactOCR:
             raise ValueError("threads must be positive")
         self.threads = threads
         self.scan = scan
+        self.receipt = receipt
         self.multiple = 4
         options = ort.SessionOptions()
         options.add_session_config_entry("session.use_env_allocators", "1")
@@ -340,8 +408,12 @@ class CompactOCR:
             model = ort.InferenceSession(
                 str(directory / (name + ".onnx")), sess_options=options, providers=["CPUExecutionProvider"]
             )
-            if name == "detector" and len(model.get_outputs()) != self.metadata["format"] - 1:
+            if name == "detector" and len(model.get_outputs()) != min(3, self.metadata["format"] - 1):
                 raise ValueError("detector outputs do not match metadata.json")
+            if name == "reader" and ("profile" in {i.name for i in model.get_inputs()}) != (
+                self.metadata["format"] == 5
+            ):
+                raise ValueError("reader inputs do not match metadata.json")
             setattr(self, name, model)
 
     def _run(self, name, **inputs):
@@ -351,8 +423,10 @@ class CompactOCR:
         if batch_size <= 0:
             raise ValueError("batch size must be positive")
         crops = []
+        if isinstance(image, Image.Image):
+            image = _contrast(image)
         if quads is None:
-            gray = np.asarray(image.convert("L") if isinstance(image, Image.Image) and image.mode != "L" else image)
+            gray = np.asarray(image)
         for i, box in enumerate(boxes):
             if quads is not None:
                 crop = rectified_strip(image, quads[i])
@@ -367,6 +441,7 @@ class CompactOCR:
 
     def _read(self, crops, batch_size):
         alphabet = self.metadata["alphabet"]
+        options = {"profile": np.array([self.receipt], np.float32)} if self.metadata["format"] == 5 else {}
         order = sorted(range(len(crops)), key=lambda i: crops[i].shape[1])
         texts = [("", 0.0)] * len(crops)
         for start in range(0, len(order), batch_size):
@@ -378,7 +453,7 @@ class CompactOCR:
                 x[0, :, : crops[i].shape[1]] = crops[i]
             images /= -127.5
             images += 1
-            (logp,) = self._run("reader", images=images, lengths=lengths)
+            (logp,) = self._run("reader", images=images, lengths=lengths, **options)
             indices = logp.argmax(-1)
             emitted = indices != 0
             emitted[1:] &= indices[1:] != indices[:-1]
@@ -400,7 +475,8 @@ class CompactOCR:
         return a, self._run("detector", images=pixels[None, None])
 
     def _detect(self, gray, inverse):
-        a, (prediction, *other) = self._maps(gray, 1536)
+        edge = min(1152, max(704, 448 * max(gray.shape) // min(gray.shape))) if self.receipt else 1536
+        a, (prediction, *other) = self._maps(gray, edge)
         h, w = a.shape
         # Mask the padded fringe so the three planes stay contiguous.
         out = prediction[0]
@@ -449,8 +525,7 @@ class CompactOCR:
             Ordered OCR lines and a list of code regions in original image coordinates.
             Earlier checkpoints return an empty region list.
         """
-        if image.mode != "L":
-            image = image.convert("L")
+        image = _contrast(image)
         image, inverse = deskew(image, self.threads) if self.scan else (image, None)
         gray = np.asarray(image)
         boxes, extra, codes = self._detect(gray, inverse)
@@ -601,6 +676,9 @@ def main():
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--scan", action="store_true", help="correct paper shading, mild tilt and page perspective")
     parser.add_argument(
+        "--receipt", action="store_true", help="use receipt scale and thermal print corrections when available"
+    )
+    parser.add_argument(
         "--codes", action="store_true", help="require code localization and print JSON without --output"
     )
     parser.add_argument("--body-only", action="store_true", help="omit running headers and footers in Markdown")
@@ -612,20 +690,19 @@ def main():
     if args.checkpoint.is_dir():
         if args.device != "cpu":
             parser.error("the ONNX bundle uses CPU inference")
-        ocr = CompactOCR(args.checkpoint, threads=args.threads, scan=args.scan)
+        ocr = CompactOCR(args.checkpoint, threads=args.threads, scan=args.scan, receipt=args.receipt)
     else:
         import torch  # noqa: PLC0415
 
         from references.recognition.ocr import DocumentOCR  # noqa: PLC0415
 
         torch.set_num_threads(args.threads)
-        ocr = DocumentOCR(args.checkpoint, args.device, scan=args.scan)
+        ocr = DocumentOCR(args.checkpoint, args.device, scan=args.scan, receipt=args.receipt)
     if args.codes and ocr.metadata["format"] < 4:
-        parser.error("--codes requires a format 4 checkpoint with a trained code head")
-    with Image.open(args.image) as source:
-        ImageOps.exif_transpose(source, in_place=True)
-        image = source.convert("L")
-    lines, codes = ocr.read_with_codes(image)
+        parser.error("--codes requires a checkpoint with a trained code head (format 4 or later)")
+    with Image.open(args.image) as image:
+        ImageOps.exif_transpose(image, in_place=True)
+        lines, codes = ocr.read_with_codes(image)
     result = {
         "width": image.width,
         "height": image.height,
