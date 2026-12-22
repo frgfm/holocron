@@ -13,6 +13,7 @@ struct MixedPageTest {
         }
 
         let scan = try await sample("Receipt", receipt: true)
+        precondition(scan.lines.map(\.text).joined(separator: "\n").contains("REMISE\n-13,55\nTVA 5%\n6,10"))
         var expense = Receipt(scan.lines)
         precondition(expense.merchant.value.uppercased() == "ÉPICERIE DES LILAS")
         precondition(expense.date.value == "26/07/19" && expense.amount.value == "128,06")
@@ -33,9 +34,11 @@ struct MixedPageTest {
             }
         }
         func slip(_ lines: String...) -> Receipt {
-            Receipt(lines.enumerated().map { i, text in
-                OCR.Line(local: CGRect(x: 0, y: i * 20, width: 140, height: 15), transform: .identity,
-                         confidence: 0.93, text: text, words: [])
+            Receipt(lines.enumerated().flatMap { i, row in
+                row.split(separator: "|").enumerated().map { j, text in
+                    OCR.Line(local: CGRect(x: j * 150, y: i * 20, width: 140, height: 15), transform: .identity,
+                             confidence: 0.93, text: String(text), words: [])
+                }
             })
         }
         let us = slip("CAFÉ", "12/25/2026", "TOTAL 7.50")
@@ -46,6 +49,20 @@ struct MixedPageTest {
         precondition(hotel.merchant.value == "GRAND HOTEL" && hotel.date.value == "29 FÉV 2024")
         precondition(hotel.amount.value == "100.00" && slip("TOTAL 12.50 21.12.2026").amount.value == "12.50")
         precondition(slip("GRAND TOTAL", "TOTAL 3.40").amount.value.isEmpty)
+        precondition(slip("TOTAL HT 7,00").amount.value.isEmpty && slip("À payer 8,40").amount.value == "8,40")
+        precondition(slip("TOTAL CASH 10.00", "CHANGE 1.80").amount.value.isEmpty)
+        precondition(slip("TOTAL|CASH|10.00").amount.value.isEmpty)
+        precondition(slip("TOTAL", "TOTAL PAID 10.00", "Amount due 0.00").amount.value.isEmpty)
+        precondition(slip("TOTAL|8.20", "Rounding|0.00", "Cash|10.00").amount.value == "8.20")
+        precondition(slip("TOTAL 8.19", "Rounding 0.01", "Net tax 0.83").amount.value.isEmpty)
+        precondition(slip("TOTAL 8.19", "Rounding 0.01").amount.value.isEmpty)
+        precondition(slip("TOTAL 8.19", "Rounded 0.01", "Net total 8.20").amount.value == "8.20")
+        precondition(slip("TOTAL 8.19", "Rounded total 8.20").amount.value == "8.20")
+        precondition(slip("TOTAL 8.21", "Round off -0.01", "Net amount 8.20").amount.value == "8.20")
+        precondition(slip("TOTAL 8.20", "Cash 10.00", "Amount due 0.00").amount.value == "8.20")
+        precondition(slip("TOTAL 8.20", "Total paid 10.00", "CHANGE 1.80").amount.value == "8.20")
+        precondition(slip("GST included in total 1.75").amount.value.isEmpty)
+        precondition(slip("NORD SARL(123456 A)").merchant.value == "NORD SARL")
         let ambiguous = slip("TEL 12.05.21", "5SOUS- TOTAL 8.00", "TOTAL 9.00", "TOTAL 10.00")
         precondition(ambiguous.date.value.isEmpty && ambiguous.amount.value.isEmpty && ambiguous.row.isEmpty)
         precondition(ambiguous.totals.map(\.value) == ["9.00", "10.00"])

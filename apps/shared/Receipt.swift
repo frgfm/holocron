@@ -11,17 +11,17 @@ struct Receipt: Equatable {
 
     private static let nonName = #/\b(?:INVOICE|RECEIPT|TICKET|T[EÉ]L|GST|THANK YOU|DUPLICATE)\b/#
     private static let suffix = #/\b(SDN|BHD|ENTERPRISE|LTD|INC|SAS|SARL|EURL|LLC)\b/#
-    private static let registration = #/\s+\(?\d{5,}-[A-Za-z]\)?$/#
+    private static let registration = #/(?:\s*\(|\s+)\d{5,}[ –—-]+[A-Za-z]\)?[.,]?$/#
     private static let nonDate = #/\b(?:EXP|EXPIRY|EXPIRATION|T[EÉ]L(?:[EÉ]PHONE)?|PHONE|FAX)\b|\d+(?:\.\d+){3}/#
     private static let months: [Substring: Int] = [
         "JAN": 1, "FEB": 2, "FÉV": 2, "MAR": 3, "APR": 4, "AVR": 4, "MAY": 5, "MAI": 5,
         "JUN": 6, "JUL": 7, "AUG": 8, "AOÛ": 8, "SEP": 9, "OCT": 10, "NOV": 11, "DEC": 12, "DÉC": 12,
     ]
     private static let calendarDate = #/(?:^|[^\d])([0-9O]{4}[.\/-][0-9O]{1,2}[.\/-][0-9O]{1,2}|[0-9O]{1,2}(?:[.\/-][0-9O]{1,2}[.\/-]|[.\/ -][A-ZÉÛ]{3}[.\/ -])(?:[0-9O]{4}|[0-9O]{2}))(?!\d)/#
-    private static let exclude = #/(?:SUB|SOUS)(?:TOT|\b)|\b(?:EXC|EXCL|EXCLUDING|CHANGE)\b|SAVING|PROMO|DISCOUNT|REMISE|(?:GST|TAX|TVA) (?:PAYABLE|TOTAL)|TOTAL (?:TAX|TVA|GST|ITEM|QTY)|TAXABLE/#
-    private static let payable = #/GRAND TOTAL|NET [ÀA] PAYER|AMOUNT (?:DUE|PAYABLE|TO BE PAID)|TOTAL (?:DUE|PAYABLE|TTC)|BALANCE DUE|MONTANT (?:[ÀA]\b|TTC)/#
+    private static let exclude = #/(?:SUB|SOUS)(?:TOT|\b)|\b(?:EXC|EXCL|EXCLUDING|HT|CHANGE)\b|SAVING|PROMO|DISCOUNT|REMISE|(?:GST|TAX|TVA) (?:PAYABLE|TOTAL)|(?:TOTAL|NETT?) (?:TAX|TVA|GST|ITEM|QTY)|TAXABLE|INCLUDED IN TOTAL/#
+    private static let payable = #/GRAND TOTAL|(?:NET *|\b)[ÀA] *PAYER|AMOUNT (?:DUE|PAYABLE|TO BE PAID)|TOTAL (?:DUE|PAYABLE|TTC)|BALANCE DUE|MONTANT (?:[ÀA]\b|TTC)/#
     private static let total = #/\b(?:[TI][O0]T[ A-Z]?[AE][LI1]|TOTL|TOTA L)\b/#
-    private static let payment = #/^(?:CASH|CHANGE|TENDERED|PAID|RENDU|CARTE|CARD|VISA|MASTERCARD|TAX CODE)\b/#
+    private static let payment = #/^(?:(?:TOTAL )?(?:CASH|TENDERED|PAID|ESP[ÈE]CES)|CHANGE|RENDU|CARTE|CARD|VISA|MASTERCARD|TAX CODE)\b/#
     private static let price = #/(?:^|[^\d.,A-Z]|[A-Z](?!O))([-−]?(?:[0-9O]{1,3}(?:[ ,.'’][0-9O]{3})+|[0-9O]+)[.,] ?[0-9O]{2})(?!\d|[.,]\d|\s*%)/#
 
     var merchant: Field
@@ -48,6 +48,23 @@ struct Receipt: Equatable {
             let name = text[i].replacing(Self.registration, with: "")
             return Field(line: i, value: name)
         } ?? Field()
+        func prices(near i: Int) -> [Field] {
+            var prices = [Field]()
+            let label = lines[i].box
+            for j in order {
+                let box = lines[j].box
+                guard box.midX >= label.midX, abs(box.midY - label.midY) < (box.height + label.height) * 0.25
+                else { continue }
+                if j != i && (upper[j].contains(Self.exclude) || upper[j].contains(Self.payment)) { return [] }
+                for match in upper[j].matches(of: Self.price) {
+                    let raw = String(match.1)
+                    let value = raw.replacing("O", with: "0").replacing(" ", with: "")
+                    let check = raw.contains("O") || raw.dropLast(3).contains(" ") || lines[j].confidence < 0.95
+                    prices.append(Field(line: j, value: value, inferred: check))
+                }
+            }
+            return prices
+        }
         var issued: Field?, alternate: Field?
         var amounts: [Field] = []
         var priority = 0
@@ -61,31 +78,33 @@ struct Receipt: Equatable {
                 if !monthFirst { issued = field }
                 else if alternate == nil { alternate = field }
             }
-            if s.contains(Self.payment), !amounts.isEmpty { paid = true }
-            if priority > 0, s.contains(#/\bROUND|ARRONDI/#) { rounded = true }
+            guard !paid else { continue }
+            if priority > 0, s.contains(#/^(?:(?:CASH )?ROUND(?:ING|ED)?|ARRONDI)\b/#) {
+                // Keep the earlier total only for an explicit zero adjustment.
+                rounded = true
+                let delta = prices(near: i)
+                if delta.count != 1 || !delta[0].value.contains(#/^[-−]?0[.,]00$/#) {
+                    amounts.removeAll()
+                } else if delta[0].inferred {
+                    for j in amounts.indices { amounts[j].inferred = true }
+                }
+                if !s.contains(Self.total) { continue }
+            }
+            if s.contains(Self.payment) {
+                paid = priority > 0 || s.contains(Self.total)
+                continue
+            }
             guard !s.contains(Self.exclude) else { continue }
             let rank: Int
             if s.contains(Self.payable) { rank = 3 }
-            else if s.contains(Self.total) { rank = rounded ? 3 : 2 }
+            else if s.contains(Self.total) || (rounded && s.contains(#/^NETT?\b/#)) { rank = rounded ? 3 : 2 }
             else if s == "AMOUNT" || s.hasPrefix("AMT DUE") || s.hasPrefix("NET ") { rank = 1 }
             else { continue }
-            guard rank >= priority, !paid || s.contains(Self.payable) else { continue }
+            guard rank >= priority else { continue }
             // A missing grand total must not silently fall back to a lesser amount.
             if rank > priority { amounts = []; priority = rank }
-            let label = lines[i].box
-            for j in order {
-                let box = lines[j].box
-                guard box.midX >= label.midX, abs(box.midY - label.midY) < (box.height + label.height) * 0.25
-                else { continue }
-                if j != i && (upper[j].contains(Self.exclude) || upper[j].contains(Self.payment)) { continue }
-                for match in upper[j].matches(of: Self.price) {
-                    let raw = String(match.1)
-                    let value = raw.replacing("O", with: "0").replacing(" ", with: "")
-                    if !amounts.contains(where: { $0.value == value }) {
-                        let check = raw.contains("O") || raw.dropLast(3).contains(" ") || lines[j].confidence < 0.95
-                        amounts.append(Field(line: j, value: value, inferred: check))
-                    }
-                }
+            for price in prices(near: i) where !amounts.contains(where: { $0.value == price.value }) {
+                amounts.append(price)
             }
         }
         date = issued ?? alternate ?? Field()

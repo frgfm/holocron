@@ -197,8 +197,10 @@ def test_table_cells_and_reading_order():
         Line("A|B", (1, 45, 48, 60), "cell"),
     ]
     title = Line("Invoice", (0, 0, 110, 16), "title")
+    receipt = CompactOCR._order(SimpleNamespace(receipt=True), [*cells, title], [], (180, 90))
     ordered = ocr.order_lines([*cells, title], np.float32([[0, 0, 0, 0, -1]] * 4 + [[1, 1, 1, 1, 0]]))
     assert [line.text for line in ordered] == ["Invoice", "Code", "Count", "A|B", "8"]
+    assert ocr.markdown(receipt) == ocr.markdown(ordered).removeprefix("# ")
     assert [(cell.row, cell.column) for cell in ordered[1:]] == [(0, 0), (0, 1), (1, 0), (1, 1)]
     assert ocr.markdown(ordered) == "# Invoice\n\n| Code | Count |\n| --- | --- |\n| A\\|B | 8 |"
     page = [Line("Part II", title.box, "header"), title, Line("23", title.box, "footer")]

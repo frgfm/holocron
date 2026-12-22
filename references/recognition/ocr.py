@@ -40,7 +40,7 @@ class ReceiptReader(torch.nn.Module):
             _Correction(m, 7 if m is reader.head else 2) for m in reader.modules() if isinstance(m, torch.nn.Conv2d)
         )
 
-    def forward(self, images, lengths, profile=1.0):
+    def forward(self, images, lengths, profile=1.0, support=None):
         # Apply corrections after normalization so each frozen convolution
         # can still be fused with its batch norm for deployment.
         layers = iter(self.adjust)
@@ -54,6 +54,10 @@ class ReceiptReader(torch.nn.Module):
         valid = torch.arange(x.shape[-1], device=x.device)[None, :] < lengths.to(x.device)[:, None]
         for block in self.base.context:
             y = conv(block, 0, x * valid[:, None, None, :]).relu()
+            # A blank frame can still have a nonzero projection. Simulate the
+            # physical edge of a shorter batch before the seven-tap convolution.
+            if support is not None:
+                y = torch.mul(y, support[:, None, None, :])
             x = (x + conv(block, 3, y)).relu()
         logits = next(layers)(x, self.base.head(x), profile)
         return logits.squeeze(2).permute(2, 0, 1).log_softmax(-1)

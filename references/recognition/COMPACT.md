@@ -7,19 +7,20 @@ Both recipes start from random weights and use synthetic labels throughout.
 
 ## Read a page
 
-The [iPhone app](../../apps/ios/) includes the experimental [mixed-direction model](#mixed-directions) and runs locally using Core ML.
+The [iPhone app](../../apps/ios/) downloads the [mixed-direction model](#mixed-directions) at build time and runs locally using Core ML.
 
-Try [HolOCRon v0.1.0](https://huggingface.co/frgfm/holocron-ocr) from the repository root with uv and stable Rust. This downloads the full-precision ONNX models and a sample page. The CPU runner uses ONNX Runtime and the same Rust image kernels as the generator. It runs without PyTorch.
+Try [HolOCRon v0.1.0](https://huggingface.co/frgfm/holocron-ocr) from the repository root with uv and stable Rust. This downloads the matching full-precision ONNX models and a synthetic receipt. The CPU runner uses ONNX Runtime and the same Rust image kernels as the generator. It runs without PyTorch.
 
 ```sh
 sample=checkpoints/ocr/sample
-uvx --from huggingface-hub hf download frgfm/holocron-ocr page.png metadata.json \
-  detector.onnx reader.onnx layout.onnx --revision 75d79cb74cb198e7acea3edd1daa3806de0f2639 --local-dir "$sample"
+uvx --from huggingface-hub hf download frgfm/holocron-ocr --revision 5de18e45b3efda33905d4968006fc8932d05c086 \
+  --include 'print/fp32/*' --include print/rounding.png --local-dir "$sample"
 uv sync --locked --only-group ocr-runtime --python 3.11
-uv run --no-sync python -m references.recognition.runtime "$sample" "$sample/page.png" --scan --output page.json
+uv run --no-sync python -m references.recognition.runtime "$sample/print/fp32" "$sample/print/rounding.png" \
+  --receipt --scan --output page.json
 ```
 
-The command prints Markdown and saves ordered text, boxes, roles and table coordinates. Use `--body-only` to omit running headers and footers in Markdown. The JSON `text` and `lines` always retain the complete transcript. Omit `--scan` on upright digital images.
+Omit `--receipt` for ordinary pages. The command prints Markdown and saves ordered text, boxes, roles and table coordinates. Use `--body-only` to omit running headers and footers in Markdown. The JSON `text` and `lines` always retain the complete transcript. Omit `--scan` on upright digital images.
 
 Pass the original color image. Both CPU readers adjust faint or reversed print before detection and can recover a color channel that grayscale would lose.
 
@@ -27,10 +28,10 @@ In Python, call `CompactOCR(directory, scan=True)` from `references.recognition.
 
 ### Locate barcodes and QR codes
 
-Use the [format 4 export](#mixed-directions) or the [receipt checkpoint](#thermal-receipts). The published v0.1.0 weights read upright text only.
+Use the download above or any format 4 or 5 export.
 
 ```sh
-uv run --no-sync python -m references.recognition.runtime checkpoints/ocr/mixed/fp32 apps/shared/Codes.png --codes | jq -r '.codes[].kind'
+uv run --no-sync python -m references.recognition.runtime "$sample/print/fp32" apps/shared/Codes.png --codes | jq -r '.codes[].kind'
 ```
 
 ```text
@@ -69,7 +70,7 @@ python -m references.recognition.evaluate_document "$run/model/ocr.pth" --scan \
 python -m references.recognition.export_coreml "$run/model/ocr.pth" "$run/coreml"
 ```
 
-The exporter compresses eligible detector and reader weights to 8 bits and checks the saved models against PyTorch. Replace the contents of [`apps/shared/Models`](../../apps/shared/Models/) with all three `.mlpackage` directories and `ocr.json` from `$run/coreml`. Then [build the iPhone app](../../apps/ios/README.md#run-the-app) with Xcode.
+The exporter compresses eligible detector and reader weights to 8 bits and checks the saved models against PyTorch. Set `HOLOCRON_MODELS` to the absolute path of `$run/coreml` in the [iPhone target](../../apps/ios/README.md#export-another-checkpoint) and rebuild.
 
 Compare the bundled reader and your export on the same real photos. Check invoice numbers, totals and reading order alongside the app's elapsed time. The [published results](#accuracy) cover the original model.
 
@@ -105,19 +106,35 @@ Omit `--code-steps` for format 3. To train only the two [code masks](../../synth
 
 In JSON, `quad` follows reading order and `box` encloses it. Apply `mirrored` before the clockwise `angle`. Mixed scenes use a learned reading order and treat every line as body text. Header filtering applies to document layouts. Evaluation pairs lines at 50% polygon intersection over union. `direction_accuracy` checks reflection and a 15° tolerance among matches. `region/` scores compare text inside graphics. `code/barcode` and `code/qr` measure one-to-one matches of the same type at 50% overlap, independent of decoding.
 
-### Thermal receipts
+### Fine print
 
-Start from format 4. The trainer freezes the existing weights and learns 11,047 corrections from synthetic thermal print and ordinary pages. Use `--device cpu` without Apple Silicon.
+Refine the format 4 reader on short fields, small print and uneven typewriter strikes. This keeps normalization statistics fixed. Reuse the variables above. Without Apple Silicon, replace `mps` with `cpu`.
 
 ```sh
-python -m references.recognition.train_document --tune-receipts "$mix/model/ocr.pth" \
-  --corpus "$run/v2/rust/pages.jsonl" --font-dir "$run/engine/fonts" \
-  --reader-steps 12000 --seed 998 --device mps --threads 2 --output-dir "$mix/receipt"
+pages=(--corpus "$run/v2/rust/pages.jsonl" --font-dir "$run/engine/fonts"
+       --synth-ocr "$run/v2/train/pages.jsonl" --reserve "$run/pleias-dev/pages.jsonl"
+       "$run/pleias/pages.jsonl" "$run/v2/test/pages.jsonl")
+python -m references.recognition.train_document --tune-print "$mix/model/ocr.pth" "${pages[@]}" \
+  --reader-steps 30000 --seed 9612 --device mps --threads 2 --output-dir "$mix/print"
+```
+
+### Thermal receipts
+
+Start with the [fine print](#fine-print) checkpoint and reuse its `pages` array. Mix live renders with crops from simulated photos and scans. The trainer varies the gap after a decimal point and the right margin to match tight batches on the phone. Format 5 freezes the print reader and learns 11,047 corrections. The final pass updates only the upright line detector’s decoder, keeping the shared features used for direction and code detection fixed.
+
+```sh
+python -m synthetic.documents "${fonts[@]}" --layouts receipt --renderers rust --detail line \
+  --pages 1024 --seed 6182100 --captures photo scan --threads 2 --output "$mix/till"
+python -m references.recognition.train_document --tune-receipts "$mix/print/ocr.pth" \
+  --corpus "$mix/till/pages.jsonl" --font-dir "$run/engine/fonts" \
+  --reader-steps 24000 --seed 7432 --device mps --threads 2 --output-dir "$mix/thermal"
+python -m references.recognition.train_document --tune-lines "$mix/thermal/ocr.pth" "$mix/till/pages.jsonl" \
+  "${pages[@]}" --detector-steps 6000 --seed 3251 --device mps --threads 2 --output-dir "$mix/receipt"
 python -m references.recognition.export "$mix/receipt/ocr.pth" "$mix/receipt/fp32"
 python -m references.recognition.runtime "$mix/receipt/fp32" apps/shared/Receipt.png --receipt --scan
 ```
 
-Use `--receipt` with `evaluate_document` or `receipt=True` with `CompactOCR`. The [iPhone app](../../apps/ios/README.md#check-a-receipt) also selects the merchant, date and total.
+Use `--receipt` with `evaluate_document` or `receipt=True` with `CompactOCR`. Receipt mode groups boxes by row and reads across each row without running the document layout model. In Python, boxes sharing a row become table cells. Single boxes become body text. The [iPhone app](../../apps/ios/README.md#check-a-receipt) also selects the merchant, date and total.
 
 To check the bundled Core ML reader on a Mac with Xcode, reuse the `fonts` array above to generate [held-out receipts](../../synthetic/README.md#receipts).
 
@@ -125,16 +142,13 @@ To check the bundled Core ML reader on a Mac with Xcode, reuse the `fonts` array
 python -m synthetic.documents "${fonts[@]}" --layouts receipt --renderers rust --detail line \
   --pages 300 --seed 853761 --split held --captures photo --output "$mix/slips"
 compiled=$(mktemp -d)
-for model in detector direction reader layout; do
-  xcrun coremlcompiler compile "apps/shared/Models/$model.mlpackage" "$compiled"
-done
-cp apps/shared/Models/ocr.json "$compiled/"
+apps/shared/models.sh "$compiled"
 xcrun swiftc -O -parse-as-library apps/shared/{OCR,Orientation,Reader,Receipt}.swift \
   references/recognition/score_receipts.swift -o "$compiled/score"
 "$compiled/score" "$mix/slips/pages.jsonl"
 ```
 
-Before edits, 202 merchants, 259 dates, 262 totals and 161 complete rows matched, ignoring case. Missing and ambiguous fields count as misses. `review` counts rows that require confirmation or edits.
+On these 300 synthetic photos, 215 merchants, 276 dates, 278 totals and 190 complete rows matched before edits, ignoring case. Missing and ambiguous fields count as misses. `review` counts rows that require confirmation or edits.
 
 ### Mixed-direction results
 

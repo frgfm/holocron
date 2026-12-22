@@ -26,14 +26,18 @@ UNIT = 8.0
 PRINT_ROLES = (*ROLES, "header")
 
 
-def table_cells(cells):
-    # Cluster baselines before finding the columns.
+def _rows(cells):
     scale = median(c.box[3] - c.box[1] for c in cells)
     rows = []
     for cell in sorted(cells, key=lambda c: c.box[3]):
         if not rows or cell.box[3] - rows[-1][0].box[3] > scale * 0.65:
             rows.append([])
         rows[-1].append(cell)
+    return [sorted(row, key=lambda c: c.box[0]) for row in rows]
+
+
+def table_cells(cells):
+    rows = _rows(cells)
     # Overlapping spans form columns, including right-aligned amounts.
     # Skip sparse spanning headers when fitting, then assign them too.
     width = max(map(len, rows))
@@ -49,11 +53,7 @@ def table_cells(cells):
     def column(box):
         return min(range(len(columns)), key=lambda j: max(0, box[0] - columns[j][1], columns[j][0] - box[2]))
 
-    return [
-        replace(cell, row=i, column=column(cell.box))
-        for i, row in enumerate(rows)
-        for cell in sorted(row, key=lambda c: c.box[0])
-    ]
+    return [replace(cell, row=i, column=column(cell.box)) for i, row in enumerate(rows) for cell in row]
 
 
 def order_lines(lines, scores):
@@ -613,6 +613,13 @@ class CompactOCR:
                 q = corners(line)
                 dx, dy = abs(q[1] - q[0])
                 (lines if dx > dy or left < q[:, 0].mean() < right else margin).append(line)
+        if self.receipt:
+            # Keep each price beside its label without predicting document layout.
+            return [
+                replace(c, role="cell", row=i, column=j) if len(row) > 1 else replace(c, role="body")
+                for i, row in enumerate(_rows(lines))
+                for j, c in enumerate(row)
+            ] + margin
         # Anchor vertical headings at the bottom of their row.
         boxes = []
         for line in lines:

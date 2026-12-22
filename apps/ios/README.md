@@ -6,7 +6,7 @@ and bundle it with the same SwiftUI app. The app has no server, API key, Python 
 
 ## Run the app
 
-Keep `apps/ios` and [`apps/shared`](../shared/) together. The project includes the [Core ML models](../shared/Models/) and [checkpoint metadata](../shared/Models/ocr.json). No download or training is needed.
+All checkouts share one [Core ML archive](https://huggingface.co/frgfm/holocron-ocr/tree/main/print) per Mac user at `~/Library/Caches/holocron/ocr.zip`. The [build script](../shared/models.sh) checks SHA-256 and downloads the pinned version only on a cache miss. Switching versions replaces the archive after verification. Rebuilds of the cached version and all scans work offline.
 
 On a Mac with Xcode and XcodeGen, run these commands from the repository root.
 
@@ -36,7 +36,7 @@ All modes check for faint or reversed print before detecting lines. If grayscale
 
 ### Check a receipt
 
-Tap a value to edit it or its image to see the source line on **Page**. Choose between competing totals and confirm flagged digits. **Copy expense** requires all three fields and copies one tab-separated row. Always check the amount. To retry any scan, use **Page options → Read as receipt**.
+Receipt mode reads each row from left to right so a price stays beside its item. If the slip shows a rounding adjustment, check the final amount. Tap a value to edit it or its image to see the source line on **Page**. Choose between competing totals and confirm flagged digits. **Copy expense** requires all three fields and copies one tab-separated row. Always check the amount. To retry any scan, use **Page options → Read as receipt**.
 
 ### Barcodes and QR codes
 
@@ -58,7 +58,7 @@ In the iOS simulator, **Photos** loads a picture into the viewfinder. **Photo** 
 
 ## Export another checkpoint
 
-On Apple Silicon, start at the repository root with a [compact PyTorch checkpoint](../../references/recognition/COMPACT.md), stable Rust, uv and Python 3.11. The exporter needs a new output directory. It verifies the saved models with the local Core ML runtime. To try them in the app, replace the contents of `apps/shared/Models` with the exported files and rebuild.
+On Apple Silicon, start at the repository root with a [compact PyTorch checkpoint](../../references/recognition/COMPACT.md), stable Rust, uv and Python 3.11. The exporter needs a new output directory. It verifies the saved models with the local Core ML runtime. To use your own export, set the Xcode target’s user-defined build setting `HOLOCRON_MODELS` to the absolute path of the directory containing `ocr.json` and the model packages. Clear it to return to the published weights.
 
 ```sh
 uv sync --locked --group ocr --extra coreml --inexact
@@ -66,7 +66,7 @@ uv sync --locked --group ocr --extra coreml --inexact
   checkpoints/ocr/mixed/model/ocr.pth checkpoints/ocr/mixed/coreml
 ```
 
-Receipt mode uses a smaller detection image and extracts fields with formats 2 through 5. [Format 5](../../references/recognition/COMPACT.md#thermal-receipts) also adapts the reader to thermal print. Regenerate the project after switching formats.
+Receipt mode uses a smaller detection image and extracts fields with formats 2 through 5. [Format 5](../../references/recognition/COMPACT.md#thermal-receipts) also adapts the reader to thermal print. Clean the build folder when switching formats.
 
 ## Model interface
 

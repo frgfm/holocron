@@ -49,7 +49,7 @@ For [code localization training](../references/recognition/COMPACT.md#mixed-dire
 
 ## Receipts
 
-Use `--layouts receipt` for English and French thermal receipts. Each page records `fields.company`, `fields.date` and `fields.total` with matching line `kind` tags. The generator calculates tax, discounts and change in cents, then simulates print defects before capture. See the [training recipe](../references/recognition/COMPACT.md#thermal-receipts).
+Use `--layouts receipt` for English and French thermal receipts. Each page records `fields.company`, `fields.date` and `fields.total` with matching line `kind` tags. Prices mix whole units, tenths and smaller increments. The generator calculates discounts, tax and change in integer cents. Some cash slips show a pre-rounding total, an adjustment and a final amount rounded to five cents. Only the final amount gets the `total` tag. See the [training recipe](../references/recognition/COMPACT.md#thermal-receipts).
 
 ## Control the data distribution
 
