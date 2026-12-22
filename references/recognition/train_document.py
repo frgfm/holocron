@@ -163,14 +163,15 @@ def train_layout(pages, rng, steps):
     return model, optimize(model, loss_fn, 0.002, steps, "layout")
 
 
-def train_reader(pages, fonts, rng, device, steps, initial=None, *, receipts=False, fine=False):
+def train_reader(pages, fonts, rng, device, steps, initial=None, *, stage="reader"):
+    receipts, fine = stage == "receipts", stage == "print_tuning"
     codec = CTCCodec(lines.ALPHABET)
     if initial is None:
         model = ConvCTCRecognizer(len(codec.alphabet))
     else:
         model = ReceiptReader(initial) if receipts else deepcopy(initial)
     model.to(device)
-    batches = lines.batches(pages, fonts, rng, codec, steps, worn=initial is not None, receipts=receipts, fine=fine)
+    batches = lines.batches(pages, fonts, rng, codec, steps, stage=stage)
 
     def loss_fn(net):
         nonlocal pending
@@ -247,19 +248,21 @@ def main(args):
     detector_device = resolve_device(args.detector_device) if args.detector_device else device
     rng = random.Random(args.seed)  # noqa: S311
     pages = Corpus(args.corpus)
-    fonts = lines.font_data(args.font_dir, pages.recipe["fonts"])
-    model, receipts = args.tune_lines or (None, None)
+    model, receipt_corpus = args.tune_lines or (None, None)
+    fonts = None if receipt_corpus else lines.font_data(args.font_dir, pages.recipe["fonts"])
     if checkpoint := args.tune_receipts or args.tune_print or model:
         if args.refine_steps:
             raise ValueError("checkpoint tuning cannot use --refine-steps")
         base = torch.load(checkpoint, map_location="cpu", weights_only=True)
-        versions = (4, 5) if receipts else (4,)
+        versions = (4, 5) if receipt_corpus else (4,)
         if base.get("format") not in versions or base["alphabet"] != lines.ALPHABET:
             raise ValueError(f"tuning expects a checkpoint in {versions} with the print alphabet")
-        slips = Corpus(receipts) if receipts else None
+        slips = Corpus(receipt_corpus) if receipt_corpus else None
         recipes = [pages.recipe, slips.recipe] if slips else [pages.recipe]
         held = set(base["held_out"]).union(*(r["configuration"]["held_out"] for r in recipes))
-        if any(f["family"] in held for group in (base, *recipes) for f in group["fonts"]):
+        for recipe in recipes:
+            base["fonts"].extend(f for f in recipe["fonts"] if f not in base["fonts"])
+        if any(f["family"] in held for f in base["fonts"]):
             raise ValueError("a training font belongs to the held-out split")
         if args.synth_ocr:
             pages.include(args.synth_ocr, args.reserve or [], held_out=held)
@@ -274,9 +277,7 @@ def main(args):
             stage, steps = ("receipts" if args.tune_receipts else "print_tuning"), args.reader_steps
             reader = ConvCTCRecognizer(len(lines.ALPHABET))
             reader.load_state_dict(base["reader"])
-            tuned, history = train_reader(
-                pages, fonts, rng, device, steps, reader, receipts=bool(args.tune_receipts), fine=bool(args.tune_print)
-            )
+            tuned, history = train_reader(pages, fonts, rng, device, steps, reader, stage=stage)
             base["format"] = 5 if args.tune_receipts else 4
             base["parameters"]["reader"] = sum(p.numel() for p in tuned.parameters())
             base["reader"] = tuned.cpu().state_dict()
@@ -325,7 +326,7 @@ def main(args):
     reader, reader_history = train_reader(pages, fonts, rng, device, args.reader_steps)
     if args.refine_steps:
         rng.seed(args.seed + 1)
-        reader, extra = train_reader(pages, fonts, rng, device, args.refine_steps, reader)
+        reader, extra = train_reader(pages, fonts, rng, device, args.refine_steps, reader, stage="refine")
         reader_history.extend(extra)
     models = {"detector": detector, "layout": layout, "reader": reader}
     metadata["parameters"] = {name: sum(p.numel() for p in model.parameters()) for name, model in models.items()}

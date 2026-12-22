@@ -224,7 +224,8 @@ def test_price_endings():
 def _check_mixed(base, train, fonts, held, engine):
     root = base.parents[1]
     scenes, target, bundle = root / "scenes", root / "mixed", root / "cpu"
-    args = [f"--font-dir={fonts}", f"--held-out={held}", "--pages=3", "--renderers=rust", f"--output={scenes}"]
+    render = [f"--font-dir={fonts}", f"--held-out={held}", "--renderers=rust"]
+    args = [*render, "--pages=3", f"--output={scenes}"]
     exporter.main(exporter.get_parser().parse_args([*args, "--layouts", "labels", "margin", "plates"]))
     assert audit(scenes / "pages.jsonl")["sources"] == 3
     common = [f"--documents={train}", f"--scenes={scenes / 'pages.jsonl'}", "--threads=1"]
@@ -249,12 +250,15 @@ def _check_mixed(base, train, fonts, held, engine):
         for key, value in mixed.detector.state_dict().items():
             assert torch.equal(value, state[key])
         _check_export(extended, coded, root / "cpu-codes")
-        refined, adapted, final = root / "print", root / "receipt", root / "lines"
-        args = [f"--corpus={train}", f"--font-dir={fonts}", "--device=cpu", "--threads=1", "--reader-steps=2"]
-        for stage, src, dest in (("print", coded, refined), ("receipts", refined, adapted)):
-            tune = [f"--tune-{stage}={src / 'ocr.pth'}", f"--output-dir={dest}"]
+        refined, adapted, final, slips = root / "print", root / "receipt", root / "lines", root / "till" / "pages.jsonl"
+        args = [*render, "--layouts=receipt", "--pages=1", "--seed=1", f"--output={slips.parent}"]
+        exporter.main(exporter.get_parser().parse_args(args))
+        assert json.loads(slips.read_text())["fields"]["total"] == "384,75"
+        args = [f"--font-dir={fonts}", "--device=cpu", "--threads=1", "--reader-steps=2", "--detector-steps=2"]
+        for stage, src, dest, pages in (("print", coded, refined, train), ("receipts", refined, adapted, slips)):
+            tune = [f"--tune-{stage}={src / 'ocr.pth'}", f"--corpus={pages}", f"--output-dir={dest}"]
             train_document.main(train_document.get_parser().parse_args(args + tune))
-        tune = ["--tune-lines", str(adapted / "ocr.pth"), str(train), "--detector-steps=2", f"--output-dir={final}"]
+        tune = ["--tune-lines", str(adapted / "ocr.pth"), str(slips), f"--corpus={train}", f"--output-dir={final}"]
         train_document.main(train_document.get_parser().parse_args(args + tune))
         extended = DocumentOCR(refined / "ocr.pth")
         tuned = DocumentOCR(final / "ocr.pth")

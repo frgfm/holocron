@@ -56,9 +56,8 @@ def table_cells(cells):
     return [replace(cell, row=i, column=column(cell.box)) for i, row in enumerate(rows) for cell in row]
 
 
-def order_lines(lines, scores, *, receipt=False):
-    # A receipt is one list of rows, even when prices form a separate column.
-    ordered = [c for row in _rows(lines) for c in row] if receipt else [lines[i] for i in reading_order(scores)]
+def order_lines(lines, scores):
+    ordered = [lines[i] for i in reading_order(scores)]
     result = []
     for is_table, group in groupby(ordered, key=lambda item: item.role == "cell"):
         items = list(group)
@@ -614,6 +613,13 @@ class CompactOCR:
                 q = corners(line)
                 dx, dy = abs(q[1] - q[0])
                 (lines if dx > dy or left < q[:, 0].mean() < right else margin).append(line)
+        if self.receipt:
+            # Keep each price beside its label without predicting document layout.
+            return [
+                replace(c, role="cell", row=i, column=j) if len(row) > 1 else replace(c, role="body")
+                for i, row in enumerate(_rows(lines))
+                for j, c in enumerate(row)
+            ] + margin
         # Anchor vertical headings at the bottom of their row.
         boxes = []
         for line in lines:
@@ -624,7 +630,7 @@ class CompactOCR:
         roles, scores = self._layout(layout_inputs(boxes, [line.text for line in lines], size))
         names = self.metadata["roles"]
         labeled = [replace(line, role=names[r]) for line, r in zip(lines, roles.argmax(1), strict=True)]
-        return order_lines(labeled, scores, receipt=self.receipt) + margin
+        return order_lines(labeled, scores) + margin
 
 
 def _code_edges(gray, x, y, qr):

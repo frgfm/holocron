@@ -198,12 +198,13 @@ def _fine_strip(a, edges, text, rng, typed):
     return strip_tensor(a, rng if rng.random() < 0.85 else None, 1.0, text, edges, worn=typed or rng.random() < 0.24)
 
 
-def batches(corpus, fonts, rng, codec, steps, *, worn=False, receipts=False, fine=False):
+def batches(corpus, fonts, rng, codec, steps, *, stage="reader"):
     """Mix realigned page crops with live, width-bucketed Rust renders.
 
     Yields:
         images, frame lengths, labels and optional frame targets
     """
+    worn, receipts, fine = stage != "reader", stage == "receipts", stage == "print_tuning"
     historic = []
     for face in fonts if worn else ():
         # Only some fonts can render a long s.

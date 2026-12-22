@@ -119,7 +119,7 @@ python -m references.recognition.train_document --tune-print "$mix/model/ocr.pth
 
 ### Thermal receipts
 
-Mix live renders with crops from simulated photos and scans. The trainer varies the gap after a decimal point and the right margin to match tight batches on the phone. Format 5 freezes the print reader and learns 11,047 corrections. The final pass updates only the upright line detector’s decoder, keeping the shared features used for direction and code detection fixed.
+Start with the [fine print](#fine-print) checkpoint and reuse its `pages` array. Mix live renders with crops from simulated photos and scans. The trainer varies the gap after a decimal point and the right margin to match tight batches on the phone. Format 5 freezes the print reader and learns 11,047 corrections. The final pass updates only the upright line detector’s decoder, keeping the shared features used for direction and code detection fixed.
 
 ```sh
 python -m synthetic.documents "${fonts[@]}" --layouts receipt --renderers rust --detail line \
@@ -133,7 +133,7 @@ python -m references.recognition.export "$mix/receipt/ocr.pth" "$mix/receipt/fp3
 python -m references.recognition.runtime "$mix/receipt/fp32" apps/shared/Receipt.png --receipt --scan
 ```
 
-Use `--receipt` with `evaluate_document` or `receipt=True` with `CompactOCR`. The [iPhone app](../../apps/ios/README.md#check-a-receipt) also selects the merchant, date and total.
+Use `--receipt` with `evaluate_document` or `receipt=True` with `CompactOCR`. Receipt mode groups boxes by row and reads across each row without running the document layout model. In Python, boxes sharing a row become table cells. Single boxes become body text. The [iPhone app](../../apps/ios/README.md#check-a-receipt) also selects the merchant, date and total.
 
 To check the bundled Core ML reader on a Mac with Xcode, reuse the `fonts` array above to generate [held-out receipts](../../synthetic/README.md#receipts).
 
