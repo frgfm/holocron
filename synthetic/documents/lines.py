@@ -21,7 +21,7 @@ from synthetic.imaging import jpeg, resize
 
 from .layout import _amount, _paragraph
 from .raster import native_strips
-from .receipts import receipt_text, thermal
+from .receipts import receipt_text, register_field, thermal
 
 # The extra historical and scientific characters also occur in SYNTH-OCR.
 PRINT = DOCUMENT_ALPHABET + r"\^{}~`•±×©áíóúÁÍÓÚñÑß‘§†¥"  # noqa: RUF001
@@ -91,10 +91,16 @@ def strip_tensor(a, rng=None, strength=1.0, text="", edges=None, *, worn=False):
     return torch.from_numpy(a.astype(np.float32)).unsqueeze(0).mul_(-1 / 127.5).add_(1), centers
 
 
-def _text(rng, n, prose):
+def _text(rng, n, prose, fine=False):
     p = rng.random()
-    if p < 0.52:
-        s = rng.choice(prose) if prose and rng.random() < 0.88 else _paragraph(rng, rng.choice((True, False)))
+    if fine and p < 0.1:
+        return receipt_text(rng, rng.choice((4, 6, 6, 8, 11, 12)))
+    if p < (0.62 if fine else 0.52):
+        s = (
+            rng.choice(prose)
+            if prose and rng.random() < (0.94 if fine else 0.88)
+            else _paragraph(rng, rng.choice((True, False)))
+        )
         start = rng.randint(0, max(0, len(s) - n))
         return s[start : start + n].strip() or "X"
     if p < 0.66:
@@ -137,29 +143,62 @@ def _crops(pages):
 
 
 def _till(fonts, mono, rng):
-    kind = rng.randrange(10)
+    # Keep one field type per batch so short prices often reach the right edge.
+    kind = rng.choice((*range(17), 0, 1, 4, 6, 6, 6, 6, 12, 14, 14, 15, 16))
+    draw = receipt_text if kind < 12 else register_field
     for _ in range(4):
-        texts = [receipt_text(rng, kind) for _ in range(8)]
+        texts = [draw(rng, kind) for _ in range(8)]
         size = rng.randint(12, 36)
-        face = rng.choice(mono if mono and rng.random() < 0.58 else fonts)
+        face = rng.choice(mono if mono and rng.random() < 0.52 else fonts)
         weight = rng.choice((350, 400, 400, 400, 450, 500, 600, 700))
-        tracking = rng.choice((0.0, 0.0, rng.uniform(0.02, 0.17) * size))
-        space = rng.uniform(0, 0.27) * size if rng.random() < 0.35 else 0.0
+        tracking = rng.choice((0.0, 0.0, rng.uniform(0.015, 0.155) * size))
+        space = rng.uniform(0.02, 0.26) * size if rng.random() < 0.25 else 0.0
         batch = native_strips(face, size, weight, tracking, texts, False, space)
-        for ((w, h), data, stops), text in zip(batch, texts, strict=True):
-            ink = np.frombuffer(data, np.uint8).reshape(h, w)
+        for (shape, data, stops), text in zip(batch, texts, strict=True):
+            ink = np.frombuffer(data, np.uint8).reshape(shape[::-1])
             edges = stops
+            if kind == 6 and rng.random() < 0.62:
+                # A faint separator and uneven spacing should still represent one amount.
+                left, right = map(round, stops[-4:-2])
+                gap = rng.randint(1, max(1, size // 3))
+                ink = np.concatenate((ink[:, :right], np.zeros((len(ink), gap), np.uint8), ink[:, right:]), axis=1)
+                if rng.random() < 0.55:
+                    ink[:, max(0, left) : right] //= 2
+                edges = np.array(stops, np.float32)
+                edges[-3:] += gap
             if rng.random() < 0.82:
                 # Sample the printer grid before blurring the printed dots.
-                height = rng.randint(9, 24)
-                width = max(len(text) * 4, round(w * height / h * rng.uniform(0.64, 1.08)))
-                edges = np.asarray(stops) * (width / w)
+                h, w = ink.shape
+                height = rng.randint(9, 23)
+                width = max(len(text) * 4, round(w * height / h * rng.uniform(0.69, 1.15)))
+                edges = np.asarray(edges) * (width / w)
                 ink = thermal(resize(ink, (width, height), threads=1), rng)
-            pixels, centers = strip_tensor(ink, rng, text=text, edges=edges, worn=rng.random() < 0.32)
+            pixels, centers = strip_tensor(
+                ink, rng if rng.random() < 0.82 else None, text=text, edges=edges, worn=rng.random() < 0.25
+            )
             yield (pixels, text), centers
 
 
-def batches(corpus, fonts, rng, codec, steps, *, worn=False, receipts=False):
+def _fine_strip(a, edges, text, rng, typed):
+    h, w = a.shape
+    if typed:
+        # A weak or misaligned typebar affects a whole glyph at once.
+        noise = np.random.default_rng(rng.getrandbits(64))
+        glyph = np.searchsorted(edges[1:], np.arange(w))
+        shift = noise.integers(-1, 2, len(text) + 1)[glyph]
+        y = np.arange(h + 2)[:, None] - 1 + shift
+        a = np.where((y >= 0) & (y < h), a[y.clip(0, h - 1), np.arange(w)], 0)
+        a = np.minimum(255, a * noise.uniform(0.6, 1.3, len(text) + 1)[glyph]).astype(np.uint8)
+    elif rng.random() < 0.52:
+        # Reduce the optical resolution before normalizing the line to 32 rows.
+        height = rng.randint(7, 17)
+        width = max(len(text) * 3, round(w * height / h * rng.uniform(0.85, 1.1)))
+        a = resize(a, (width, height), threads=1)
+        edges = np.asarray(edges) * width / w
+    return strip_tensor(a, rng if rng.random() < 0.85 else None, 1.0, text, edges, worn=typed or rng.random() < 0.24)
+
+
+def batches(corpus, fonts, rng, codec, steps, *, worn=False, receipts=False, fine=False):
     """Mix realigned page crops with live, width-bucketed Rust renders.
 
     Yields:
@@ -172,7 +211,7 @@ def batches(corpus, fonts, rng, codec, steps, *, worn=False, receipts=False):
             native_strips(face, 20, 400, 0, [LONG_S])
             historic.append(face)
     windows = corpus.windows(rng)
-    if receipts:
+    if receipts or fine:
         mono = [
             f
             for f, r in zip(fonts, corpus.recipe["fonts"], strict=True)
@@ -186,16 +225,24 @@ def batches(corpus, fonts, rng, codec, steps, *, worn=False, receipts=False):
         strength = min(1.0, 0.12 + fraction * 5)
         samples = []
         hints = []
-        if receipts and step % 7 != 0:
+        # Mix live fields with crops that have already passed through a camera simulation.
+        crop_rate = 0.78 if receipts else 0.2 if fraction < 0.45 else 0.36
+        if receipts and step % 5:
             samples, hints = zip(*_till(fonts, mono, rng), strict=True)
-        elif groups and fraction > 0.12 and rng.random() < (0.2 if fraction < 0.45 else 0.36):
+        elif groups and fraction > 0.12 and rng.random() < crop_rate:
             group = rng.choices(groups, weights=list(map(len, groups)))[0]
             for a, text in rng.choices(group, k=32):
-                samples.append((strip_tensor(a, rng, strength, text, worn=worn)[0], text))
+                augment = rng if not (fine or receipts) or rng.random() < (0.45 if receipts else 0.72) else None
+                weathered = rng.random() < 0.30 if fine else worn
+                samples.append((strip_tensor(a, augment, strength, text, worn=weathered)[0], text))
         else:
-            n = rng.randint(2, 12 if fraction < 0.1 else 24 if fraction < 0.32 else 44)
+            n = (
+                rng.randint(3, rng.choice((20, 42, 58, 68)))
+                if fine
+                else rng.randint(2, 12 if fraction < 0.1 else 24 if fraction < 0.32 else 44)
+            )
             for _ in range(4):
-                texts = [_text(rng, rng.randint(round(n * 0.65), n + 1), prose) for _ in range(8)]
+                texts = [_text(rng, rng.randint(round(n * 0.65), n + 1), prose, fine) for _ in range(8)]
                 caps = rng.random() < 0.12
                 if caps:
                     texts = [t.title() for t in texts]
@@ -203,17 +250,21 @@ def batches(corpus, fonts, rng, codec, steps, *, worn=False, receipts=False):
                     texts = [t.upper() for t in texts]
                 size = rng.randint(20 if fraction < 0.1 else 12, 40)
                 weight = rng.choice((320, 380, 400, 400, 400, 450, 500, 600, 700, 780))
-                tracking = rng.choice((0.0, 0.0, 0.0, 0.0, rng.random() * size * 0.065))
+                tracking = rng.choice((0.0, 0.0, 0.0, 0.0, rng.random() * size * (0.045 if fine else 0.065)))
                 # Justification widens the gap without adding a space to the target.
-                extra = rng.uniform(0, 0.42) * size if rng.random() < 0.14 else 0.0
-                face = rng.choice(fonts)
+                extra = rng.uniform(0, 0.42) * size if rng.random() < (0.21 if fine else 0.14) else 0.0
+                typed = fine and bool(mono) and rng.random() < 0.23
+                face = rng.choice(mono if typed else fonts)
                 if historic and rng.random() < 0.07:
                     texts = [t.replace("s", LONG_S) for t in texts]
                     face = rng.choice(historic)
                 rendered = native_strips(face, size, weight, tracking, texts, caps, extra)
                 for ((w, h), data, edges), text in zip(rendered, texts, strict=True):
                     a = np.frombuffer(data, np.uint8).reshape(h, w)
-                    pixels, centers = strip_tensor(a, rng, strength, text, edges, worn=worn)
+                    if fine:
+                        pixels, centers = _fine_strip(a, edges, text, rng, typed)
+                    else:
+                        pixels, centers = strip_tensor(a, rng, strength, text, edges, worn=worn)
                     samples.append((pixels, text))
                     hints.append(centers)
         images, lengths, labels = collate_lines(samples, multiple=128)

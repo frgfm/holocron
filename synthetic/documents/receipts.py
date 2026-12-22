@@ -18,6 +18,7 @@ _STORES = (
     "MARKET MART SUPPLIES ENTERPRISE TRADING CAFE GROCERY FOODS BAKERY RESTAURANT EXPRESS",
     "MARCHÉ ÉPICERIE COMPTOIR MAISON BOULANGERIE CAFÉ RESTAURANT HALLES",
 )
+_LABELS = ("SUBTOTAL", "TOTAL", "Tax", "TVA", "TOTAL TTC", "CASH", "VISA", "Amount due", "Total", "NET", "CHANGE")
 
 
 def merchant(rng, fr):
@@ -62,6 +63,36 @@ def issue_date(rng, fr):
     )
 
 
+def _price(rng, low, high):
+    # Retail prices often end in whole units, tenths or five-cent increments.
+    step = rng.choice((1, 1, 1, 5, 10, 10, 100, 100))
+    return step * rng.randint((low + step - 1) // step, high // step)
+
+
+def register_field(rng, kind):
+    if kind == 13:
+        rate = _amount(rng.choice((0, 500, 600, 750, 1000, 2000, rng.randint(1, 2300))), False)
+        return rng.choice(("TAX ", "GST @ ", "VAT ", "TVA ", "", "Tax ")) + rate + rng.choice(("%", " %"))
+    label = rng.choice(("COUNT", "REF", "TAX NO", "REG", "TEL", "GST", "LOT", "QTY", "Item", "No.", "ID"))
+    if kind == 16:
+        return label + rng.choice(("", "(%)", "(RM)", "(EUR)", ".NO", "(tax)")) + rng.choice(("", ":", ":"))
+    # Serial numbers, receipt references and postal codes often start with zeros.
+    length = rng.randint(1, 13) if kind == 12 else rng.randint(5, 14)
+    code = str(rng.randrange(10**length)).zfill(length)
+    if kind == 12:
+        return rng.choice(("", "", "", "#", "No. ", "ID: ", "Ref. ", "TEL ", "CODE ")) + code
+    if kind == 15:
+        city = "".join(rng.choices(string.ascii_uppercase, k=rng.randint(3, 10)))
+        return code[:5] + " " + city + rng.choice((",", "", ".")) + " " + city[:3]
+    prefix = label + rng.choice((":", ": ", " ", " #", " : ", " No.:", "-"))
+    return (
+        prefix
+        + rng.choice(("", "0", "00", _token(rng, 2)))
+        + code
+        + rng.choice(("", "", "-" + code[:3], " " + _token(rng, 3)))
+    )
+
+
 def receipt_text(rng, kind):
     fr = rng.random() < 0.3
     if kind < 4:
@@ -71,10 +102,26 @@ def receipt_text(rng, kind):
         suffix = "" if rng.random() < 0.5 else f" {rng.randrange(24):02}:{rng.randrange(60):02}"
         return prefix + issue_date(rng, fr) + suffix
     if kind < 9:
-        prefix = rng.choice(("", "", "", "TOTAL ", "Total TTC ", "NET ", "AMOUNT ", "TOTAL DUE "))
-        currency = rng.choice(("", "", "", "RM", "RM ", "$", "€ "))
-        return prefix + currency + _amount(rng.randrange(1, rng.choice((1000, 10000, 100000, 1000000))), fr)
-    return "".join(rng.choices(string.ascii_uppercase + string.digits + " .-/& ", k=rng.randint(6, 25))).strip() or "X"
+        prefix = currency = ""
+        if kind == 6:
+            cents = _price(rng, 0, rng.choice((999, 9999, 99999)))
+        else:
+            prefix = rng.choice(("", "", "", "TOTAL ", "Total TTC ", "NET ", "AMOUNT ", "TOTAL DUE "))
+            currency = rng.choice(("", "", "", "RM", "RM ", "$", "€ "))
+            cents = _price(rng, 1, rng.choice((999, 9999, 99999, 999999)))
+        return prefix + currency + _amount(cents, fr)
+    if kind == 9:
+        chars = string.ascii_uppercase + string.digits * 3 + " .-/& "
+        label = "".join(rng.choices(chars, k=rng.randint(3, 25))).strip() or "X"
+    elif kind == 10:
+        label = rng.choice(_LABELS)
+    elif kind == 11:
+        unit = rng.choice(("KG", "unit", "mL", "pcs", "pack", "Box", "L", "g"))
+        label = f"{rng.randint(1, 12)} x {_token(rng, rng.randint(3, 10))} {rng.randint(1, 500)} {unit}"
+    else:
+        code = "".join(rng.choices(string.digits, k=rng.randint(1, 14)))
+        label = rng.choice(("", "", "", "No. ", "TEL ", "#", "Ref. ", "ID: ")) + code
+    return label
 
 
 def thermal(ink, rng):
@@ -157,7 +204,7 @@ def receipt(records, seed, layout, language):
     subtotal = 0
     for _ in range(rng.randint(3, 16)):
         qty = rng.randint(1, 4)
-        amount = qty * rng.randint(60, 1280)
+        amount = qty * _price(rng, 60, 1280)
         item = rng.choice(goods)
         row(f"{qty} x {item}" if qty > 1 else item, _amount(amount, fr))
         subtotal += amount
@@ -173,8 +220,16 @@ def receipt(records, seed, layout, language):
     label = rng.choice(
         ("TOTAL TTC", "NET À PAYER", "Total") if fr else ("GRAND TOTAL", "TOTAL", "Amount due", "Total incl. tax")
     )
+    cash = rng.random() < 0.5
+    if cash and total % 5 and rng.random() < 0.5:
+        # Round cash to the nearest five cents, keeping the adjustment visible.
+        row(label, _amount(total, fr))
+        delta = 2 - (total + 2) % 5
+        row("Arrondi" if fr else "Rounding", _amount(delta, fr))
+        total += delta
+        label = "Net à payer" if fr else "Net total"
     row(f"{label} {currency}", _amount(total, fr), "total", bold)
-    if rng.random() < 0.5:
+    if cash:
         paid = (total // 1000 + 1) * 1000
         row("ESPÈCES" if fr else "CASH", _amount(paid, fr))
         row("RENDU" if fr else "CHANGE", _amount(paid - total, fr))

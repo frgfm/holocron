@@ -24,6 +24,7 @@ from synthetic.documents.corpus import Corpus, document
 from synthetic.documents.engine import CAPTURES, LAYOUTS, variants
 from synthetic.documents.layout import Face, Plan, Slot
 from synthetic.documents.raster import paint
+from synthetic.documents.receipts import receipt_text
 from synthetic.documents.review import build_review
 
 
@@ -213,6 +214,13 @@ def test_pipeline_and_holdout_guards(records, tmp_path, monkeypatch):
         Corpus(train)
 
 
+def test_price_endings():
+    rng = random.Random(998)  # noqa: S311
+    prices = [receipt_text(rng, 6) for _ in range(1000)]
+    assert 400 < sum(p.endswith("0") for p in prices) < 700
+    assert 200 < sum(p.endswith((".00", ",00")) for p in prices) < 400
+
+
 def _check_mixed(base, train, fonts, held, engine):
     root = base.parents[1]
     scenes, target, bundle = root / "scenes", root / "mixed", root / "cpu"
@@ -241,15 +249,22 @@ def _check_mixed(base, train, fonts, held, engine):
         for key, value in mixed.detector.state_dict().items():
             assert torch.equal(value, state[key])
         _check_export(extended, coded, root / "cpu-codes")
-        adapted = root / "receipt"
-        args = [f"--tune-receipts={coded / 'ocr.pth'}", f"--corpus={train}", f"--font-dir={fonts}"]
-        args.extend(("--device=cpu", "--threads=1", "--reader-steps=2", f"--output-dir={adapted}"))
-        train_document.main(train_document.get_parser().parse_args(args))
-        tuned = DocumentOCR(adapted / "ocr.pth")
+        refined, adapted, final = root / "print", root / "receipt", root / "lines"
+        args = [f"--corpus={train}", f"--font-dir={fonts}", "--device=cpu", "--threads=1", "--reader-steps=2"]
+        for stage, src, dest in (("print", coded, refined), ("receipts", refined, adapted)):
+            tune = [f"--tune-{stage}={src / 'ocr.pth'}", f"--output-dir={dest}"]
+            train_document.main(train_document.get_parser().parse_args(args + tune))
+        tune = ["--tune-lines", str(adapted / "ocr.pth"), str(train), "--detector-steps=2", f"--output-dir={final}"]
+        train_document.main(train_document.get_parser().parse_args(args + tune))
+        extended = DocumentOCR(refined / "ocr.pth")
+        tuned = DocumentOCR(final / "ocr.pth")
+        changed = {k for k, v in tuned.detector.state_dict().items() if not torch.equal(v, state[k])}
+        assert changed
+        assert all(k.startswith(("base.1.decoder", "base.1.bridge", "base.1.classifier")) for k in changed)
         assert isinstance(tuned.reader, ReceiptReader)
         assert sum(tuned.metadata["parameters"].values()) < 350000
         torch.testing.assert_close(tuned.reader.base.state_dict(), extended.reader.state_dict(), rtol=0, atol=0)
-        cpu = _check_export(tuned, adapted, root / "cpu-receipt")
+        cpu = _check_export(tuned, final, root / "cpu-receipt")
         x = {"images": np.ones((1, 1, 32, 96), np.float32), "lengths": np.array([24], np.int64)}
         (original,) = extended._run("reader", **x)
         for enabled in (0, 1):

@@ -105,14 +105,30 @@ Omit `--code-steps` for format 3. To train only the two [code masks](../../synth
 
 In JSON, `quad` follows reading order and `box` encloses it. Apply `mirrored` before the clockwise `angle`. Mixed scenes use a learned reading order and treat every line as body text. Header filtering applies to document layouts. Evaluation pairs lines at 50% polygon intersection over union. `direction_accuracy` checks reflection and a 15° tolerance among matches. `region/` scores compare text inside graphics. `code/barcode` and `code/qr` measure one-to-one matches of the same type at 50% overlap, independent of decoding.
 
-### Thermal receipts
+### Fine print
 
-Start from format 4. The trainer freezes the existing weights and learns 11,047 corrections from synthetic thermal print and ordinary pages. Use `--device cpu` without Apple Silicon.
+Refine the format 4 reader on short fields, small print and uneven typewriter strikes. This keeps normalization statistics fixed. Reuse the variables above. Without Apple Silicon, replace `mps` with `cpu`.
 
 ```sh
-python -m references.recognition.train_document --tune-receipts "$mix/model/ocr.pth" \
-  --corpus "$run/v2/rust/pages.jsonl" --font-dir "$run/engine/fonts" \
-  --reader-steps 12000 --seed 998 --device mps --threads 2 --output-dir "$mix/receipt"
+pages=(--corpus "$run/v2/rust/pages.jsonl" --font-dir "$run/engine/fonts"
+       --synth-ocr "$run/v2/train/pages.jsonl" --reserve "$run/pleias-dev/pages.jsonl"
+       "$run/pleias/pages.jsonl" "$run/v2/test/pages.jsonl")
+python -m references.recognition.train_document --tune-print "$mix/model/ocr.pth" "${pages[@]}" \
+  --reader-steps 30000 --seed 9612 --device mps --threads 2 --output-dir "$mix/print"
+```
+
+### Thermal receipts
+
+Mix live renders with crops from simulated photos and scans. The trainer varies the gap after a decimal point and the right margin to match tight batches on the phone. Format 5 freezes the print reader and learns 11,047 corrections. The final pass updates only the upright line detector’s decoder, keeping the shared features used for direction and code detection fixed.
+
+```sh
+python -m synthetic.documents "${fonts[@]}" --layouts receipt --renderers rust --detail line \
+  --pages 1024 --seed 6182100 --captures photo scan --threads 2 --output "$mix/till"
+python -m references.recognition.train_document --tune-receipts "$mix/print/ocr.pth" \
+  --corpus "$mix/till/pages.jsonl" --font-dir "$run/engine/fonts" \
+  --reader-steps 24000 --seed 7432 --device mps --threads 2 --output-dir "$mix/thermal"
+python -m references.recognition.train_document --tune-lines "$mix/thermal/ocr.pth" "$mix/till/pages.jsonl" \
+  "${pages[@]}" --detector-steps 6000 --seed 3251 --device mps --threads 2 --output-dir "$mix/receipt"
 python -m references.recognition.export "$mix/receipt/ocr.pth" "$mix/receipt/fp32"
 python -m references.recognition.runtime "$mix/receipt/fp32" apps/shared/Receipt.png --receipt --scan
 ```
@@ -134,7 +150,7 @@ xcrun swiftc -O -parse-as-library apps/shared/{OCR,Orientation,Reader,Receipt}.s
 "$compiled/score" "$mix/slips/pages.jsonl"
 ```
 
-Before edits, 202 merchants, 259 dates, 262 totals and 161 complete rows matched, ignoring case. Missing and ambiguous fields count as misses. `review` counts rows that require confirmation or edits.
+On these 300 synthetic photos, 215 merchants, 276 dates, 278 totals and 190 complete rows matched before edits, ignoring case. Missing and ambiguous fields count as misses. `review` counts rows that require confirmation or edits.
 
 ### Mixed-direction results
 

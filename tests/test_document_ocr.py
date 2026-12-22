@@ -197,6 +197,8 @@ def test_table_cells_and_reading_order():
         Line("A|B", (1, 45, 48, 60), "cell"),
     ]
     title = Line("Invoice", (0, 0, 110, 16), "title")
+    receipt = [Line(c.text, c.box, "body") for c in cells]
+    assert [line.text for line in ocr.order_lines(receipt, None, receipt=True)] == ["Code", "Count", "A|B", "8"]
     ordered = ocr.order_lines([*cells, title], np.float32([[0, 0, 0, 0, -1]] * 4 + [[1, 1, 1, 1, 0]]))
     assert [line.text for line in ordered] == ["Invoice", "Code", "Count", "A|B", "8"]
     assert [(cell.row, cell.column) for cell in ordered[1:]] == [(0, 0), (0, 1), (1, 0), (1, 1)]

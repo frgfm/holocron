@@ -26,14 +26,18 @@ UNIT = 8.0
 PRINT_ROLES = (*ROLES, "header")
 
 
-def table_cells(cells):
-    # Cluster baselines before finding the columns.
+def _rows(cells):
     scale = median(c.box[3] - c.box[1] for c in cells)
     rows = []
     for cell in sorted(cells, key=lambda c: c.box[3]):
         if not rows or cell.box[3] - rows[-1][0].box[3] > scale * 0.65:
             rows.append([])
         rows[-1].append(cell)
+    return [sorted(row, key=lambda c: c.box[0]) for row in rows]
+
+
+def table_cells(cells):
+    rows = _rows(cells)
     # Overlapping spans form columns, including right-aligned amounts.
     # Skip sparse spanning headers when fitting, then assign them too.
     width = max(map(len, rows))
@@ -49,15 +53,12 @@ def table_cells(cells):
     def column(box):
         return min(range(len(columns)), key=lambda j: max(0, box[0] - columns[j][1], columns[j][0] - box[2]))
 
-    return [
-        replace(cell, row=i, column=column(cell.box))
-        for i, row in enumerate(rows)
-        for cell in sorted(row, key=lambda c: c.box[0])
-    ]
+    return [replace(cell, row=i, column=column(cell.box)) for i, row in enumerate(rows) for cell in row]
 
 
-def order_lines(lines, scores):
-    ordered = [lines[i] for i in reading_order(scores)]
+def order_lines(lines, scores, *, receipt=False):
+    # A receipt is one list of rows, even when prices form a separate column.
+    ordered = [c for row in _rows(lines) for c in row] if receipt else [lines[i] for i in reading_order(scores)]
     result = []
     for is_table, group in groupby(ordered, key=lambda item: item.role == "cell"):
         items = list(group)
@@ -623,7 +624,7 @@ class CompactOCR:
         roles, scores = self._layout(layout_inputs(boxes, [line.text for line in lines], size))
         names = self.metadata["roles"]
         labeled = [replace(line, role=names[r]) for line, r in zip(lines, roles.argmax(1), strict=True)]
-        return order_lines(labeled, scores) + margin
+        return order_lines(labeled, scores, receipt=self.receipt) + margin
 
 
 def _code_edges(gray, x, y, qr):

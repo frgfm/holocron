@@ -36,7 +36,7 @@ All modes check for faint or reversed print before detecting lines. If grayscale
 
 ### Check a receipt
 
-Tap a value to edit it or its image to see the source line on **Page**. Choose between competing totals and confirm flagged digits. **Copy expense** requires all three fields and copies one tab-separated row. Always check the amount. To retry any scan, use **Page options → Read as receipt**.
+Receipt mode reads each row from left to right so a price stays beside its item. If the slip shows a rounding adjustment, check the final amount. Tap a value to edit it or its image to see the source line on **Page**. Choose between competing totals and confirm flagged digits. **Copy expense** requires all three fields and copies one tab-separated row. Always check the amount. To retry any scan, use **Page options → Read as receipt**.
 
 ### Barcodes and QR codes
 

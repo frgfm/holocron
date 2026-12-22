@@ -900,6 +900,18 @@ struct OCR {
     private func order(_ lines: [Line], _ size: CGSize) async throws -> [Line] {
         let n = lines.count
         guard n > 0 else { return [] }
+        if receipt {
+            // A slip has one list of rows. Skip document layout and keep prices beside their labels.
+            var heights = lines.map { Float($0.box.height) }
+            let tolerance = 0.65 * Self.median(&heights)
+            var rows = [[Line]]()
+            for line in lines.sorted(by: { $0.box.maxY < $1.box.maxY }) {
+                if let first = rows.last?.first, line.box.maxY - first.box.maxY <= tolerance {
+                    rows[rows.count - 1].append(line)
+                } else { rows.append([line]) }
+            }
+            return rows.flatMap { $0.sorted { $0.box.minX < $1.box.minX } }
+        }
         let features = lines.map { line -> [Float] in
             var b = line.box
             if !line.transform.isIdentity, b.height > b.width { b.origin.y = b.maxY - b.width; b.size.height = b.width }
