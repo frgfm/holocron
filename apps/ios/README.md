@@ -6,7 +6,7 @@ and bundle it with the same SwiftUI app. The app has no server, API key, Python 
 
 ## Run the app
 
-Xcode downloads the [Core ML archive](https://huggingface.co/frgfm/holocron-ocr/tree/main/print) on the first build. The [build script](../shared/models.sh) pins a revision, verifies SHA-256 and caches the archive in `~/Library/Caches/holocron`. Later builds can run offline. The phone never downloads weights.
+All checkouts share one [Core ML archive](https://huggingface.co/frgfm/holocron-ocr/tree/main/print) per Mac user at `~/Library/Caches/holocron/ocr.zip`. The [build script](../shared/models.sh) checks SHA-256 and downloads the pinned version only on a cache miss. Switching versions replaces the archive after verification. Rebuilds of the cached version and all scans work offline.
 
 On a Mac with Xcode and XcodeGen, run these commands from the repository root.
 

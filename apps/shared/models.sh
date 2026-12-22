@@ -10,14 +10,16 @@ if [ -z "$src" ]; then
     mkdir -p "$cache"
     src=$(mktemp -d "$cache/build.XXXXXX")
     trap 'rm -r "$src"' EXIT
-    zip="$cache/$sha.zip"
-    if [ ! -f "$zip" ] || ! echo "$sha  $zip" | shasum -a 256 -cs; then
+    # Keep this build's verified copy stable while another checkout replaces the cache.
+    zip="$src/cached.zip"
+    if ! ln "$cache/ocr.zip" "$zip" 2>/dev/null || ! echo "$sha  $zip" | shasum -a 256 -cs; then
+        zip="$src/new.zip"
         curl -qfsSL --retry 2 --max-time 60 \
-            "https://huggingface.co/frgfm/holocron-ocr/resolve/$revision/print/coreml.zip" -o "$src/models.zip"
-        echo "$sha  $src/models.zip" | shasum -a 256 -c
-        mv "$src/models.zip" "$zip"
+            "https://huggingface.co/frgfm/holocron-ocr/resolve/$revision/print/coreml.zip" -o "$zip"
+        echo "$sha  $zip" | shasum -a 256 -c
     fi
     unzip -q "$zip" -d "$src"
+    if [ -f "$src/new.zip" ]; then mv "$zip" "$cache/ocr.zip"; fi
 fi
 
 mkdir -p "$1"
