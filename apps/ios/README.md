@@ -6,7 +6,7 @@ and bundle it with the same SwiftUI app. The app has no server, API key, Python 
 
 ## Run the app
 
-Keep `apps/ios` and [`apps/shared`](../shared/) together. The project includes the [Core ML models](../shared/Models/) and [checkpoint metadata](../shared/Models/ocr.json). No download or training is needed.
+Xcode downloads the [Core ML archive](https://huggingface.co/frgfm/holocron-ocr/tree/main/print) on the first build. The [build script](../shared/models.sh) pins a revision, verifies SHA-256 and caches the archive in `~/Library/Caches/holocron`. Later builds can run offline. The phone never downloads weights.
 
 On a Mac with Xcode and XcodeGen, run these commands from the repository root.
 
@@ -58,7 +58,7 @@ In the iOS simulator, **Photos** loads a picture into the viewfinder. **Photo** 
 
 ## Export another checkpoint
 
-On Apple Silicon, start at the repository root with a [compact PyTorch checkpoint](../../references/recognition/COMPACT.md), stable Rust, uv and Python 3.11. The exporter needs a new output directory. It verifies the saved models with the local Core ML runtime. To try them in the app, replace the contents of `apps/shared/Models` with the exported files and rebuild.
+On Apple Silicon, start at the repository root with a [compact PyTorch checkpoint](../../references/recognition/COMPACT.md), stable Rust, uv and Python 3.11. The exporter needs a new output directory. It verifies the saved models with the local Core ML runtime. To use your own export, set the Xcode target’s user-defined build setting `HOLOCRON_MODELS` to the absolute path of the directory containing `ocr.json` and the model packages. Clear it to return to the published weights.
 
 ```sh
 uv sync --locked --group ocr --extra coreml --inexact
@@ -66,7 +66,7 @@ uv sync --locked --group ocr --extra coreml --inexact
   checkpoints/ocr/mixed/model/ocr.pth checkpoints/ocr/mixed/coreml
 ```
 
-Receipt mode uses a smaller detection image and extracts fields with formats 2 through 5. [Format 5](../../references/recognition/COMPACT.md#thermal-receipts) also adapts the reader to thermal print. Regenerate the project after switching formats.
+Receipt mode uses a smaller detection image and extracts fields with formats 2 through 5. [Format 5](../../references/recognition/COMPACT.md#thermal-receipts) also adapts the reader to thermal print. Clean the build folder when switching formats.
 
 ## Model interface
 

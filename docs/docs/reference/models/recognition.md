@@ -58,18 +58,18 @@ normalization into the reader's convolutions and compresses eligible weights to 
 Bundle the exported models with the [Swift reader](https://github.com/frgfm/holocron/tree/main/apps/shared)
 to run inference offline on your iPhone.
 
-The [iPhone app](https://github.com/frgfm/holocron/tree/main/apps/ios) includes the experimental
-[mixed-direction model](https://github.com/frgfm/holocron/blob/main/references/recognition/COMPACT.md#mixed-directions).
+The [iPhone app](https://github.com/frgfm/holocron/tree/main/apps/ios) downloads the experimental
+[mixed-direction model](https://github.com/frgfm/holocron/blob/main/references/recognition/COMPACT.md#mixed-directions) at build time.
 It finds rotated and mirrored lines on the same page as upright print.
 The same detector [locates barcodes and QR codes](https://github.com/frgfm/holocron/blob/main/references/recognition/COMPACT.md#locate-barcodes-and-qr-codes).
 With format 4 or later, the CPU runner returns each type and its four corners with `--codes`.
 On iPhone, tap **Read code** to ask Apple Vision to decode a selected crop.
 The [receipt profile](https://github.com/frgfm/holocron/blob/main/references/recognition/COMPACT.md#thermal-receipts) lets you check a merchant, date and total against the original image.
 The [CPU example](https://github.com/frgfm/holocron/blob/main/references/recognition/COMPACT.md#read-a-page)
-uses [HolOCRon v0.1.0](https://huggingface.co/frgfm/holocron-ocr) and ONNX Runtime
+uses the matching [HolOCRon weights](https://huggingface.co/frgfm/holocron-ocr/tree/main/print) and ONNX Runtime
 to produce Markdown and JSON with text, line boxes and table coordinates.
 
-On 58 held-out synthetic pages, the published 8-bit ONNX model had a character error rate
+On 58 held-out synthetic pages, the original upright 8-bit ONNX model had a character error rate
 of 1.72% on known line crops and 12.16% on full pages. The [page evaluation](https://github.com/frgfm/holocron/blob/main/references/recognition/COMPACT.md#accuracy)
 also counts missed lines and reading order errors.
 

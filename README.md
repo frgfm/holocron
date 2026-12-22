@@ -109,9 +109,8 @@ The app includes an experimental [mixed-direction reader](references/recognition
 It recognizes rotated and mirrored English and French print alongside upright text.
 The same detector [locates barcodes and QR codes](references/recognition/COMPACT.md#locate-barcodes-and-qr-codes)
 without reading their values. [Receipt mode](apps/ios/README.md#check-a-receipt) links the merchant, date and total to their source lines.
-The full reader has 348,566 parameters in a 582 KB Core ML bundle.
-The [published HolOCRon model](https://huggingface.co/frgfm/holocron-ocr)
-reads upright print. [Run it on CPU](references/recognition/COMPACT.md#read-a-page) to get Markdown and JSON with line positions.
+Xcode fetches the [348,566-parameter reader](https://huggingface.co/frgfm/holocron-ocr/tree/main/print) at build time and bundles 582 KB of Core ML files.
+[Run the same model on CPU](references/recognition/COMPACT.md#read-a-page) to get Markdown and JSON with line positions.
 
 ## Loss functions
 

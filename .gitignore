@@ -127,6 +127,7 @@ flagged/
 
 # Training
 checkpoints/
+/apps/shared/Models/
 /repvit-imagenette-mps.json
 /mps-training-diagnostics.json
 runs/
