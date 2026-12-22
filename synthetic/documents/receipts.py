@@ -1,0 +1,188 @@
+# Copyright (C) 2019-2026, François-Guillaume Fernandez.
+
+# This program is licensed under the Apache License 2.0.
+# See LICENSE or go to <https://www.apache.org/licenses/LICENSE-2.0> for full license details.
+
+"""Synthetic till receipts and thermal printer effects."""
+
+import random
+import string
+from datetime import date, timedelta
+
+import numpy as np
+from PIL import Image
+
+from .layout import Face, Plan, Slot, _amount, _token
+
+_STORES = (
+    "MARKET MART SUPPLIES ENTERPRISE TRADING CAFE GROCERY FOODS BAKERY RESTAURANT EXPRESS",
+    "MARCHÉ ÉPICERIE COMPTOIR MAISON BOULANGERIE CAFÉ RESTAURANT HALLES",
+)
+
+
+def merchant(rng, fr):
+    def name():
+        return "".join(rng.choice("BCDFGHJKLMNPRSTVWZ") + rng.choice("AAEIOUY") for _ in range(rng.randint(1, 4)))
+
+    if rng.random() < 0.3:
+        company = rng.choice(("CAFÉ", "MARCHÉ", "ÉPICERIE", "MAISON") if fr else ("BAKERY", "CAFE", "MARKET", "GROCER"))
+        brand = rng.choice(
+            ("DU PORT", "DES LILAS", "DU MIDI", "LE BELVÉDÈRE")
+            if fr
+            else ("HILL & DALE", "WILLOW", "CLOVER", "GREY FOX")
+        )
+        words = [company, brand] if fr else [brand, company]
+        if rng.random() < 0.4:
+            words.append(name())
+        return " ".join(words)
+    company = rng.choice(_STORES[fr].split())
+    words = [name(), company]
+    if fr or rng.random() < 0.4:
+        words.reverse()
+    if rng.random() < 0.45:
+        words.insert(1, rng.choice((name(), "&", "DE" if fr else "AND")))
+    if rng.random() < 0.32:
+        words.append(f"({rng.choice((name(), 'M', 'HQ', str(rng.randint(1, 99))))})")
+    if rng.random() < 0.6:
+        words.append(
+            rng.choice(("SAS", "SARL", "S.A.", "EURL") if fr else ("LTD", "INC.", "SDN BHD", "SDN. BHD.", "LLC", "CO."))
+        )
+    text = " ".join(words)
+    return text if rng.random() < 0.85 else text.title()
+
+
+def issue_date(rng, fr):
+    day = date(2014, 1, 1) + timedelta(days=rng.randrange(4550))
+    months = (
+        "JAN FÉV MAR AVR MAI JUN JUL AOÛ SEP OCT NOV DÉC" if fr else "JAN FEB MAR APR MAY JUN JUL AUG SEP OCT NOV DEC"
+    )
+    month = months.split()[day.month - 1]
+    return day.strftime(
+        rng.choice(("%d/%m/%Y", "%d/%m/%y", "%d-%m-%Y", "%Y-%m-%d", "%d.%m.%Y", "%d-%m-%y", f"%d {month} %Y"))
+    )
+
+
+def receipt_text(rng, kind):
+    fr = rng.random() < 0.3
+    if kind < 4:
+        return merchant(rng, fr)
+    if kind < 6:
+        prefix = rng.choice(("", "", "DATE: ", "Date : ", "TIME "))
+        suffix = "" if rng.random() < 0.5 else f" {rng.randrange(24):02}:{rng.randrange(60):02}"
+        return prefix + issue_date(rng, fr) + suffix
+    if kind < 9:
+        prefix = rng.choice(("", "", "", "TOTAL ", "Total TTC ", "NET ", "AMOUNT ", "TOTAL DUE "))
+        currency = rng.choice(("", "", "", "RM", "RM ", "$", "€ "))
+        return prefix + currency + _amount(rng.randrange(1, rng.choice((1000, 10000, 100000, 1000000))), fr)
+    return "".join(rng.choices(string.ascii_uppercase + string.digits + " .-/& ", k=rng.randint(6, 25))).strip() or "X"
+
+
+def thermal(ink, rng):
+    # A print head fires a row of dots. A cold pin affects the same column
+    # on successive rows, while a paper feed defect spoils a whole row.
+    h, w = ink.shape
+    noise = np.random.default_rng(rng.getrandbits(64))
+    cutoff = rng.randint(55, 170) + noise.integers(-45, 46, ink.shape, dtype=np.int16)
+    fired = np.where(ink >= cutoff, 255, 0).astype(np.uint8)
+    result = fired - fired // 4 + ink // 4
+    result[:, noise.random(w) < rng.uniform(0, 0.04)] //= 4
+    result[noise.random(h) < rng.uniform(0, 0.06)] //= 4
+    return result
+
+
+def thermal_print(image, seed):
+    rng = random.Random(seed)  # noqa: S311
+    return Image.fromarray(255 - thermal(255 - np.asarray(image), rng))
+
+
+def receipt(records, seed, layout, language):
+    rng = random.Random(seed)  # noqa: S311
+    fr = language == "fr"
+    width = rng.choice((384, 480, 576, 640, 768))
+    plan = Plan(width, 0, language, layout)
+    mono = [f for f in records if "Mono" in f.family or f.family in {"Cousine", "Inconsolata"}]
+    family = rng.choice(mono if mono and rng.random() < 0.7 else records)
+    size = round(width / rng.uniform(19, 28))
+    body = Face(family, size, rng.choice((380, 400, 450, 550)), rng.uniform(0, 0.07 * size))
+    bold = Face(family, round(size * rng.uniform(1, 1.4)), 700)
+    title = Face(rng.choice(records), round(size * rng.uniform(1.1, 1.9)), rng.choice((450, 700, 800)))
+    pad = rng.randint(size, size * 2)
+    span = width - 2 * pad
+    y = pad
+    currency = rng.choice(("EUR", "€")) if fr else rng.choice(("RM", "USD", "GBP", "$"))
+    align = rng.choice(("center", "center", "left"))
+    leading = rng.uniform(1.23, 1.49)
+
+    def row(left, right="", kind="body", face=body):
+        nonlocal y
+        if right:
+            split = round(0.62 * span)
+            plan.slots.append(Slot(left, pad, y, split - 6, face, "label", y))
+            plan.slots.append(Slot(right, pad + split, y, span - split, face, kind, y, "right"))
+        else:
+            plan.slots.append(Slot(left, pad, y, span, face, kind, y, align))
+        y += round(face.size * leading)
+
+    def rule():
+        nonlocal y
+        y += size // 3
+        if rng.random() < 0.72:
+            plan.marks.append((pad, y, width - pad, y + rng.choice((1, 2)), rng.choice((10, 70, 130))))
+        y += size // 2
+
+    row(merchant(rng, fr), kind="company", face=title)
+    street = rng.choice(
+        ("rue du Port", "avenue Victor Hugo", "place des Arts") if fr else ("Hill Road", "Pine St", "Broadway")
+    )
+    row(f"{rng.randint(1, 320)} {street}")
+    if rng.random() < 0.7:
+        row("TEL " + " ".join(f"{rng.randrange(100):02}" for _ in range(5)))
+    if rng.random() < 0.45:
+        row("SIRET " + "".join(rng.choices(string.digits, k=14)) if fr else "Reg. No. " + _token(rng, 12))
+    rule()
+    issue = issue_date(rng, fr)
+    time = f"{rng.randrange(24):02}:{rng.randrange(60):02}"
+    if rng.random() < 0.5:
+        row(rng.choice(("DATE", "Date :", "Le" if fr else "Issued")), issue, "date")
+        row(f"{'Ticket' if fr else 'Ref'} #{_token(rng, 8)}", time)
+    else:
+        row(issue, kind="date")
+        row(("Caisse " if fr else "Till ") + str(rng.randint(1, 20)), time)
+    rule()
+    goods = (
+        ("Café long", "Pain complet", "Confiture", "Riz 1 kg", "Pommes", "Sel de mer", "Brioche", "Lait", "Citrons")
+        if fr
+        else ("Coffee", "Wholemeal bread", "Tea", "Apples", "Rice 1 kg", "Mineral water", "Milk", "Olive oil", "Pears")
+    )
+    subtotal = 0
+    for _ in range(rng.randint(3, 16)):
+        qty = rng.randint(1, 4)
+        amount = qty * rng.randint(60, 1280)
+        item = rng.choice(goods)
+        row(f"{qty} x {item}" if qty > 1 else item, _amount(amount, fr))
+        subtotal += amount
+    rule()
+    row("SOUS-TOTAL HT" if fr else "SUBTOTAL", _amount(subtotal, fr))
+    discount = rng.choice((0, subtotal // 10))
+    if discount:
+        row("REMISE" if fr else "DISCOUNT", _amount(-discount, fr))
+    rate = rng.choice((5, 10, 20))
+    tax = ((subtotal - discount) * rate + 50) // 100
+    row(f"{'TVA' if fr else 'Tax'} {rate}%", _amount(tax, fr))
+    total = subtotal - discount + tax
+    label = rng.choice(
+        ("TOTAL TTC", "NET À PAYER", "Total") if fr else ("GRAND TOTAL", "TOTAL", "Amount due", "Total incl. tax")
+    )
+    row(f"{label} {currency}", _amount(total, fr), "total", bold)
+    if rng.random() < 0.5:
+        paid = (total // 1000 + 1) * 1000
+        row("ESPÈCES" if fr else "CASH", _amount(paid, fr))
+        row("RENDU" if fr else "CHANGE", _amount(paid - total, fr))
+    else:
+        row("CARTE" if fr else "CARD", _amount(total, fr))
+    rule()
+    row("Merci de votre visite" if fr else "Thank you for shopping")
+    if rng.random() < 0.3:
+        row(("Réf. " if fr else "Transaction ") + _token(rng, 9))
+    plan.height = y + pad
+    return plan

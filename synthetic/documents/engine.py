@@ -9,8 +9,9 @@ import hashlib
 from contextlib import nullcontext
 
 from .capture import CAPTURES, _corners, _project, annotations, capture
-from .layout import LAYOUTS, SCENES, compose
+from .layout import ALL_LAYOUTS, LAYOUTS, SCENES, compose
 from .raster import BROWSER_RENDERERS, RENDERERS, browser, paint
+from .receipts import receipt, thermal_print
 from .scenes import scene
 
 
@@ -45,7 +46,7 @@ def variants(
     for chosen, available in [
         (renderers, RENDERERS),
         (captures if captures is not None else CAPTURES, CAPTURES),
-        (layouts, LAYOUTS + SCENES),
+        (layouts, ALL_LAYOUTS),
         (languages, ("en", "fr")),
     ]:
         if not chosen or len(set(chosen)) != len(chosen) or set(chosen) - set(available):
@@ -54,7 +55,13 @@ def variants(
         for index in range(seed, seed + count):
             layout = layouts[index % len(layouts)]
             lang = languages[index // len(layouts) % len(languages)]
-            plan = (scene if layout in SCENES else compose)(records, index, layout, lang)
+            planner = receipt if layout == "receipt" else scene if layout in SCENES else compose
+            plan = planner(records, index, layout, lang)
+            fields = (
+                {s.kind: s.text for s in plan.slots if s.kind in {"company", "date", "total"}}
+                if layout == "receipt"
+                else {}
+            )
             source = f"print-v1-{index}-{lang}-{layout}"
             # Vary acquisition across layouts in a batch and across repeats
             # of the same (layout, language) pair, even for one-layout runs.
@@ -62,6 +69,8 @@ def variants(
             modes = captures or (CAPTURES[(index % len(layouts) + cycle) % len(CAPTURES)],)
             for renderer in renderers:
                 clean, positions = paint(plan, renderer, session)
+                if fields:
+                    clean = thermal_print(clean, index)
                 for mode in modes:
                     capture_seed = int.from_bytes(hashlib.sha256(f"{source}-{mode}".encode()).digest()[:8], "big")
                     image, matrix, settings = capture(clean, mode, capture_seed, threads=threads)
@@ -87,6 +96,7 @@ def variants(
                             "capture_seed": capture_seed,
                             "acquisition": settings,
                             "lines": lines,
+                            **({"fields": fields} if fields else {}),
                             **({"regions": regions} if regions else {}),
                             "text": "\n".join(line["text"] for line in lines),
                         },

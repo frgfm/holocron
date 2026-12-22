@@ -23,6 +23,7 @@ from holocron.models.recognition import ConvCTCRecognizer, PairwiseLayout
 from holocron.trainer import resolve_device
 from holocron.utils import CTCCodec
 from references.classification._fonts import _sha256
+from references.recognition.ocr import ReceiptReader
 from references.recognition.page_detection import detector_loss, detector_sample, line_detector, patch, upright
 from references.recognition.runtime import PRINT_ROLES, layout_inputs
 from references.recognition.train import ctc_loss
@@ -30,7 +31,7 @@ from synthetic.documents import lines
 from synthetic.documents.corpus import Corpus
 
 
-def optimize(model, loss_fn, lr, steps, stage, *, warmup=False):
+def optimize(model, loss_fn, lr, steps, stage, *, warmup=False, update_stats=True):
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr)
     if warmup:
 
@@ -41,7 +42,7 @@ def optimize(model, loss_fn, lr, steps, stage, *, warmup=False):
         schedule = torch.optim.lr_scheduler.LambdaLR(optimizer, rate)
     else:
         schedule = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, steps, eta_min=lr * 0.1)
-    model.train()
+    model.train(update_stats)
     started = time.monotonic()
     history = []
     losses = []
@@ -136,11 +137,14 @@ def train_layout(pages, rng, steps):
     return model, optimize(model, loss_fn, 0.002, steps, "layout")
 
 
-def train_reader(pages, fonts, rng, device, steps, initial=None):
+def train_reader(pages, fonts, rng, device, steps, initial=None, *, receipts=False):
     codec = CTCCodec(lines.ALPHABET)
-    model = deepcopy(initial) if initial is not None else ConvCTCRecognizer(len(codec.alphabet))
+    if initial is None:
+        model = ConvCTCRecognizer(len(codec.alphabet))
+    else:
+        model = ReceiptReader(initial) if receipts else deepcopy(initial)
     model.to(device)
-    batches = lines.batches(pages, fonts, rng, codec, steps, worn=initial is not None)
+    batches = lines.batches(pages, fonts, rng, codec, steps, worn=initial is not None, receipts=receipts)
 
     def loss_fn(net):
         nonlocal pending
@@ -158,6 +162,8 @@ def train_reader(pages, fonts, rng, device, steps, initial=None):
     # Keep one batch in flight while the accelerator processes the previous one.
     with ThreadPoolExecutor(max_workers=1) as worker:
         pending = worker.submit(next, batches)
+        if receipts:
+            return model, optimize(model, loss_fn, 0.0015, steps, "receipts", update_stats=False)
         if initial is None:
             return model, optimize(model, loss_fn, 0.0016, steps, "reader", warmup=True)
         history = optimize(model, loss_fn, 0.00023, steps, "refine")
@@ -179,6 +185,7 @@ def get_parser():
     parser.add_argument("--detector-steps", type=int, default=14000)
     parser.add_argument("--layout-steps", type=int, default=80000)
     parser.add_argument("--reader-steps", type=int, default=62500)
+    parser.add_argument("--tune-receipts", type=Path, help="adapt only the reader in this checkpoint to thermal print")
     parser.add_argument("--refine-steps", type=int, default=0, help="extra reader updates on worn print")
     parser.add_argument("--seed", type=int, default=610)
     parser.add_argument("--device", default="auto")
@@ -205,6 +212,40 @@ def main(args):
     rng = random.Random(args.seed)  # noqa: S311
     pages = Corpus(args.corpus)
     fonts = lines.font_data(args.font_dir, pages.recipe["fonts"])
+    if args.tune_receipts:
+        if args.refine_steps:
+            raise ValueError("--tune-receipts uses --reader-steps and cannot run --refine-steps")
+        base = torch.load(args.tune_receipts, map_location="cpu", weights_only=True)
+        if base.get("format") != 4 or base["alphabet"] != lines.ALPHABET:
+            raise ValueError("receipt tuning expects a format 4 checkpoint with the print alphabet")
+        held = set(base["held_out"]) | set(pages.recipe["configuration"]["held_out"])
+        if any(f["family"] in held for group in (base, pages.recipe) for f in group["fonts"]):
+            raise ValueError("a training font belongs to the held-out split")
+        if args.synth_ocr:
+            pages.include(args.synth_ocr, args.reserve or [], held_out=held)
+        args.output_dir.mkdir(parents=True, exist_ok=False)
+        torch.set_num_threads(args.threads)
+        reader = ConvCTCRecognizer(len(lines.ALPHABET))
+        reader.load_state_dict(base["reader"])
+        tuned, history = train_reader(pages, fonts, rng, device, args.reader_steps, reader, receipts=True)
+        base["format"] = 5
+        base["parameters"]["reader"] = sum(p.numel() for p in tuned.parameters())
+        base["reader"] = tuned.cpu().state_dict()
+        base.pop("reader_sha256", None)
+        base["history"].extend(history)
+        base["external_groups"] = sorted(set(base["external_groups"]) | pages.sources)
+        base["held_out"] = sorted(held)
+        base["receipts"] = {
+            "base_sha256": _sha256(args.tune_receipts),
+            "corpus_sha256": pages.recipe["pages_sha256"],
+            "seed": args.seed,
+            "steps": args.reader_steps,
+            "device": str(device),
+            "torch": str(torch.__version__),
+        }
+        torch.save(base, args.output_dir / "ocr.pth")
+        (args.output_dir / "history.json").write_text(json.dumps(history, indent=2) + "\n", encoding="utf-8")
+        return
     extra_lines = pages.include(args.synth_ocr, args.reserve or []) if args.synth_ocr else 0
     print(f"Reading {len(pages.offsets)} synthetic training pages", flush=True)
     args.output_dir.mkdir(parents=True, exist_ok=True)

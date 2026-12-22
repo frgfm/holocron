@@ -11,6 +11,7 @@ targets:
       - ../shared/Orientation.swift
       - ../shared/Highlights.swift
       - ../shared/Reader.swift
+      - ../shared/Receipt.swift
       - Scanner.swift
       - Capture.swift
       - Assets.xcassets
@@ -26,6 +27,7 @@ targets:
       - ../shared/Models/ocr.json
       - ../shared/Sample.png
       - ../shared/Codes.png
+      - ../shared/Receipt.png
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.frgfm.holocron.ocr
@@ -41,4 +43,4 @@ targets:
         COREML_CODEGEN_LANGUAGE: None
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         MARKETING_VERSION: "0.1.0"
-        CURRENT_PROJECT_VERSION: "6"
+        CURRENT_PROJECT_VERSION: "11"

@@ -7,6 +7,7 @@
 
 import argparse
 import json
+from copy import deepcopy
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -39,6 +40,37 @@ def align_decoder(detector):
         unet.decoder = torch.nn.ModuleList(AlignedUp(stage) for stage in unet.decoder).eval()
 
 
+def pack_reader(reader, threshold):
+    """Run compatible base and low-rank projections in one convolution.
+
+    Returns:
+        An inference copy with both recognition profiles.
+    """
+    reader = deepcopy(reader)
+    base = reader.base
+    layers = iter(reader.adjust)
+
+    def pack(conv):
+        correction = next(layers)
+        down = correction.down
+        # Core ML quantizes whole tensors. Only join filters if their precision stays unchanged.
+        n, m = conv.weight.numel(), down.weight.numel()
+        if n + m >= threshold and min(n, m) < threshold:
+            return conv
+        conv.weight = torch.nn.Parameter(torch.cat((conv.weight, down.weight)))
+        conv.bias = torch.nn.Parameter(torch.nn.functional.pad(conv.bias, (0, down.out_channels)))
+        conv.out_channels += down.out_channels
+        correction.down = None
+        return conv
+
+    for block in (base.encoder, *base.context):
+        for i in range(0, len(block), 3):
+            block[i] = pack(torch.nn.utils.fuse_conv_bn_eval(block[i], block[i + 1]))
+            block[i + 1] = torch.nn.Identity()
+    base.head = pack(base.head)
+    return reader
+
+
 @torch.inference_mode()
 def export(checkpoint: Path, output: Path) -> None:
     import coremltools as ct  # ty: ignore[import-not-found]  # noqa: PLC0415
@@ -59,7 +91,9 @@ def export(checkpoint: Path, output: Path) -> None:
 
         def convert(name, inputs, outputs, examples):
             model = getattr(net, name)
-            traced = torch.jit.trace(model, examples[0], check_trace=False)
+            threshold = 512
+            deployed = pack_reader(model, threshold) if name == "reader" and version == 5 else model
+            traced = torch.jit.trace(deployed, examples[0], check_trace=False)
             program = ct.convert(
                 traced,
                 inputs=inputs,
@@ -69,7 +103,7 @@ def export(checkpoint: Path, output: Path) -> None:
                 compute_units=ct.ComputeUnit.CPU_ONLY,
             )
             if name != "layout":
-                quantizer = opt.OpLinearQuantizerConfig(mode="linear_symmetric", weight_threshold=512)
+                quantizer = opt.OpLinearQuantizerConfig(mode="linear_symmetric", weight_threshold=threshold)
                 program = opt.linear_quantize_weights(program, config=opt.OptimizationConfig(global_config=quantizer))
             path = folder / f"{name}.mlpackage"
             program.save(str(path))
@@ -108,12 +142,14 @@ def export(checkpoint: Path, output: Path) -> None:
             [
                 ct.TensorType("images", shape=(batch, 1, 32, ct.RangeDim(4, 4104, default=512))),
                 ct.TensorType("lengths", shape=(batch,), dtype=np.int32),
+                *([ct.TensorType("profile", shape=(1,), dtype=np.float32)] if version == 5 else []),
             ],
             ["logp"],
             [
                 (
                     torch.rand(len(lengths), 1, 32, lengths[0] * 4, generator=rng) * 2 - 1,
                     torch.tensor(lengths, dtype=torch.int32),
+                    *((torch.tensor([float(len(lengths) == 1)]),) if version == 5 else ()),
                 )
                 for lengths in [[128], [93, 80, 40]]
             ],

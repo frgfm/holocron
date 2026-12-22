@@ -19,6 +19,25 @@ from references.recognition.synth_ocr import source_group, training_records
 from references.recognition.train_mixed import oriented_targets
 
 
+@pytest.mark.parametrize(("ink", "paper"), [("#add8e6", "white"), ("white", "black"), ("#ff0000", "#008200")])
+def test_faint_or_reversed_print(ink, paper):
+    image = Image.new("RGB", (96, 96), paper)
+    ImageDraw.Draw(image).text((24, 40), "Ticket 123", fill=ink)
+    plane = np.asarray(ocr._contrast(image))
+    assert plane[0, 0] > 220
+    assert plane.min() < 32
+
+
+def test_paper_on_a_dark_table():
+    slip = Image.open("apps/shared/Receipt.png").convert("L")
+    frame = Image.new("L", (900, 1200))
+    frame.paste(slip, (258, 299))
+    np.testing.assert_array_equal(ocr._contrast(frame), frame)
+    transparent = Image.new("RGBA", slip.size)
+    transparent.putalpha(Image.fromarray(255 - np.asarray(slip)))
+    np.testing.assert_array_equal(ocr._contrast(transparent), ocr._contrast(slip))
+
+
 def test_repeated_characters_and_batch_padding():
     image = torch.ones(1, 32, 8)
     wide, _ = ocr.fit(np.ones((32, 8), np.uint8), minimum=4 * required_frames("AAA"), margin=0)
@@ -87,7 +106,7 @@ def test_thumbnail_recovers_codes_without_replacing_text_maps():
         codes[0, 0, 1:7, 2:14] = 12 if edge == 320 else -8
         return gray[:64, :128], (regions, oriented, codes)
 
-    engine = SimpleNamespace(_maps=maps)
+    engine = SimpleNamespace(_maps=maps, receipt=False)
     image = np.tile(np.uint8(np.arange(1024) // 4 % 2 * 255), (256, 1))
     _, (text, _), found = CompactOCR._detect(engine, image[:, :512], None)
     assert np.all(text == 1536)

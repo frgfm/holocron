@@ -72,14 +72,14 @@ actor Reader {
     private var loading: Task<OCR, Error>?
     private lazy var context = CIContext(options: [.cacheIntermediates: false])
 
-    func run(_ data: Data?) async throws -> ResultPage {
+    func run(_ data: Data?, receipt: Bool = false) async throws -> ResultPage {
         guard let data, let source = CGImageSourceCreateWithData(data as CFData, nil),
               let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
                   kCGImageSourceCreateThumbnailFromImageAlways: true,
                   kCGImageSourceCreateThumbnailWithTransform: true,
                   kCGImageSourceThumbnailMaxPixelSize: 2560,
               ] as CFDictionary) else { throw OCR.Failure.image }
-        return try await read(image)
+        return try await read(image, receipt: receipt)
     }
 
     func live(_ frame: CIImage) async throws -> ResultPage {
@@ -102,13 +102,15 @@ actor Reader {
         catch { loading = nil; throw error }
     }
 
-    func read(_ image: CGImage, straighten: Bool = true) async throws -> ResultPage {
+    func read(_ image: CGImage, straighten: Bool = true, receipt: Bool = false) async throws -> ResultPage {
         try Task.checkCancellation()
-        let engine = try await models()
+        var engine = try await models()
+        engine.receipt = receipt
         try Task.checkCancellation()
         let start = CACurrentMediaTime()
-        let upright = straighten ? try await engine.straighten(image) : image
-        let (lines, codes) = try await engine.recognize(upright)
+        let guide = try engine.enhance(image) ?? image
+        let (upright, input) = straighten ? try await engine.straighten(image, guide) : (image, guide)
+        let (lines, codes) = try await engine.recognize(input)
         try Task.checkCancellation()
         return ResultPage(image: upright, lines: lines ?? [], codes: codes, dense: lines == nil,
                           ms: Int((CACurrentMediaTime() - start) * 1000))

@@ -7,10 +7,50 @@ import Foundation
 struct MixedPageTest {
     static func main() async throws {
         let reader = Reader()
-        func sample(_ name: String) async throws -> ResultPage {
+        func sample(_ name: String, receipt: Bool = false) async throws -> ResultPage {
             let url = URL(fileURLWithPath: "apps/shared/\(name).png")
-            return try await reader.run(Data(contentsOf: url))
+            return try await reader.run(Data(contentsOf: url), receipt: receipt)
         }
+
+        let scan = try await sample("Receipt", receipt: true)
+        var expense = Receipt(scan.lines)
+        precondition(expense.merchant.value.uppercased() == "ÉPICERIE DES LILAS")
+        precondition(expense.date.value == "26/07/19" && expense.amount.value == "128,06")
+        expense.amount.inferred = true
+        precondition(expense.row.isEmpty)
+        expense.amount.inferred = false
+        precondition(expense.row.uppercased() == "ÉPICERIE DES LILAS\t26/07/19\t128,06")
+        let context = CIContext(options: [.workingColorSpace: NSNull()])
+        let blue = CIColor(red: 173 / 255, green: 216 / 255, blue: 230 / 255)
+        for (ink, paper) in [(blue, CIColor.white), (.white, .black), (.black, .white)] {
+            let slip = CIImage(cgImage: scan.image).applyingFilter("CIFalseColor", parameters: [
+                "inputColor0": ink, "inputColor1": paper,
+            ])
+            let framed = slip.composited(over: CIImage(color: paper == .white ? .black : .white))
+            for rect in [slip.extent, slip.extent.insetBy(dx: -258, dy: -299)] {
+                let result = try await reader.read(context.createCGImage(framed, from: rect)!, receipt: true)
+                precondition(Receipt(result.lines).row.uppercased() == expense.row.uppercased())
+            }
+        }
+        func slip(_ lines: String...) -> Receipt {
+            Receipt(lines.enumerated().map { i, text in
+                OCR.Line(local: CGRect(x: 0, y: i * 20, width: 140, height: 15), transform: .identity,
+                         confidence: 0.93, text: text, words: [])
+            })
+        }
+        let us = slip("CAFÉ", "12/25/2026", "TOTAL 7.50")
+        precondition(us.date.value == "12/25/2026" && us.date.inferred && us.amount.inferred && us.row.isEmpty)
+        precondition(slip("02/29/23", "2026-13-01").date.value.isEmpty)
+        precondition(slip("09/20/24", "26/07/19").date.value == "26/07/19")
+        let hotel = slip("GRAND HOTEL", "TEL 12.05.21", "31 APR 2026", "29 FÉV 2024", "TOTAL EURO 100.00")
+        precondition(hotel.merchant.value == "GRAND HOTEL" && hotel.date.value == "29 FÉV 2024")
+        precondition(hotel.amount.value == "100.00" && slip("TOTAL 12.50 21.12.2026").amount.value == "12.50")
+        precondition(slip("GRAND TOTAL", "TOTAL 3.40").amount.value.isEmpty)
+        let ambiguous = slip("TEL 12.05.21", "5SOUS- TOTAL 8.00", "TOTAL 9.00", "TOTAL 10.00")
+        precondition(ambiguous.date.value.isEmpty && ambiguous.amount.value.isEmpty && ambiguous.row.isEmpty)
+        precondition(ambiguous.totals.map(\.value) == ["9.00", "10.00"])
+        let taxed = slip("GRAND TOTAL 54.20 TAX 4.20")
+        precondition(taxed.amount.line == 0 && taxed.amount.value.isEmpty && taxed.totals.map(\.value) == ["54.20", "4.20"])
 
         let sheet = try await sample("Codes")
         precondition(sheet.lines.contains { $0.text == "9359076466588" })

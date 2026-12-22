@@ -14,7 +14,7 @@ from references.recognition import export, train_document, train_mixed
 from references.recognition.data import inspect_fonts
 from references.recognition.documents import DOCUMENT_ALPHABET
 from references.recognition.evaluate_document import external_pages
-from references.recognition.ocr import DocumentOCR
+from references.recognition.ocr import DocumentOCR, ReceiptReader
 from references.recognition.runtime import CompactOCR, rectified_strip
 from references.recognition.synth_ocr import training_records
 from synthetic.documents import __main__ as exporter
@@ -33,7 +33,7 @@ def records():
     return inspect_fonts([root / "DejaVuSans.ttf", root / "DejaVuSerif.ttf"], DOCUMENT_ALPHABET)
 
 
-@pytest.mark.parametrize("layout", LAYOUTS)
+@pytest.mark.parametrize("layout", [*LAYOUTS, "receipt"])
 def test_projection_and_supervision(records, layout):
     text = None
     for image, row in variants(
@@ -43,6 +43,9 @@ def test_projection_and_supervision(records, layout):
         check_text(row, "character")
         page = document(image, row)
         assert len(page.lines) > 12
+        if layout == "receipt":
+            with pytest.raises(ValueError, match="receipt fields"):
+                check_text({**row, "fields": {**row["fields"], "total": "wrong"}}, "line")
         if text is not None:
             assert text == row["text"]
             assert not np.allclose(row["transform"], np.eye(3))
@@ -104,7 +107,9 @@ def test_dispatch_separates_graphics_and_captions(records):
         if row["capture"] == "clean":
             for region in row["regions"]:
                 if region["kind"] in {"barcode", "qr"}:
-                    assert zx.read_barcode(image.crop(region["source_box"])).text == region["payload"]
+                    decoded = zx.read_barcode(image.crop(region["source_box"]))
+                    assert decoded is not None
+                    assert decoded.text == region["payload"]
         for line in row["lines"]:
             if line["kind"] in {"tick", "axis", "plate"}:
                 assert row["regions"][line["region"]]["kind"] == ("plate" if line["kind"] == "plate" else "chart")
@@ -236,6 +241,22 @@ def _check_mixed(base, train, fonts, held, engine):
         for key, value in mixed.detector.state_dict().items():
             assert torch.equal(value, state[key])
         _check_export(extended, coded, root / "cpu-codes")
+        adapted = root / "receipt"
+        args = [f"--tune-receipts={coded / 'ocr.pth'}", f"--corpus={train}", f"--font-dir={fonts}"]
+        args.extend(("--device=cpu", "--threads=1", "--reader-steps=2", f"--output-dir={adapted}"))
+        train_document.main(train_document.get_parser().parse_args(args))
+        tuned = DocumentOCR(adapted / "ocr.pth")
+        assert isinstance(tuned.reader, ReceiptReader)
+        assert sum(tuned.metadata["parameters"].values()) < 350000
+        torch.testing.assert_close(tuned.reader.base.state_dict(), extended.reader.state_dict(), rtol=0, atol=0)
+        cpu = _check_export(tuned, adapted, root / "cpu-receipt")
+        x = {"images": np.ones((1, 1, 32, 96), np.float32), "lengths": np.array([24], np.int64)}
+        (original,) = extended._run("reader", **x)
+        for enabled in (0, 1):
+            profile = np.array([enabled], np.float32)
+            (out,) = cpu._run("reader", **x, profile=profile)
+            np.testing.assert_allclose(out, tuned._run("reader", **x, profile=profile)[0], atol=1e-4)
+            assert np.allclose(out, original, atol=1e-5) == (not enabled)
 
 
 def _check_export(mixed, target, bundle):
@@ -245,6 +266,7 @@ def _check_export(mixed, target, bundle):
         x = np.random.default_rng(42).random(shape, dtype=np.float32)
         for a, b in zip(mixed._run(name, images=x), cpu._run(name, images=x), strict=True):
             np.testing.assert_allclose(a, b, rtol=1e-4, atol=1e-4)
+    return cpu
 
 
 def _export_with_retry(checkpoint, bundle, monkeypatch):

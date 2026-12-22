@@ -47,6 +47,10 @@ Only `dispatch` needs the optional ZXing-C++ encoder (`uv sync --locked --only-g
 
 For [code localization training](../references/recognition/COMPACT.md#mixed-directions), the trainer streams rotated and reflected crops, including Code 39, Code 128, EAN-8, EAN-13 and QR symbols. It records the target area before it erases bars or finder patterns. Text, charts and ruled tables teach the detector what to ignore. ZXing-C++ generates the symbols. The loss uses only their location and type.
 
+## Receipts
+
+Use `--layouts receipt` for English and French thermal receipts. Each page records `fields.company`, `fields.date` and `fields.total` with matching line `kind` tags. The generator calculates tax, discounts and change in cents, then simulates print defects before capture. See the [training recipe](../references/recognition/COMPACT.md#thermal-receipts).
+
 ## Control the data distribution
 
 - **Layout** cycles through invoices, account statements, technical catalogs, directories, newspapers, scientific papers and contracts. Use `--layouts directory catalog` to focus on dense small print. Use `--languages fr` to generate French only.

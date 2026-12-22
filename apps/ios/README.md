@@ -22,14 +22,21 @@ For a simulator, choose an iPhone destination and press **⌘R**. For a physical
 
 Choose **Holocron → Try mixed directions** to inspect upright, vertical, upside-down and mirrored print. **Text** keeps the line angles and makes mirrored words readable.
 
-Allow camera access. In Photo or Live, tap the part of the page you want to focus on. A prune square marks the target. The camera also adjusts exposure there when supported. Switch modes above the shutter.
+Allow camera access. In any mode, tap the part of the page you want to focus on. A prune square marks the target. The camera also adjusts exposure there when supported. Switch modes above the shutter.
 
 - **Photo** opens by default. Press the shutter to capture a still, correct small tilts and run OCR once. Use it for fine print.
+- **Receipt** reads a till slip from the shutter or Photos. Try **Holocron → Try a receipt**.
 - **Live** highlights recognized lines as you aim. The caption shows the line nearest the center. Tap **Pause** to review and copy the last analyzed frame. **Camera** resumes Live.
 
 **Photos** reads an existing image. **Pages** opens the system document scanner for page correction and multipage capture. Use the arrows to read each page.
 
 On **Page**, tap or drag over a line and use **Copy line**. Tap empty space to clear the selection. **Text** places the recognized words back on a clean page. Pinch or double-tap to zoom. **Copy text** copies the plain transcript in reading order. The menu can hide highlights, filter headers and footers, or run the still-image recognizer again. **Camera** discards the result. The app keeps scans in memory and copies text locally only on request.
+
+All modes check for faint or reversed print before detecting lines. If grayscale loses contrast, OCR can use a single color channel. The app adjusts only the copy it reads. Glare and very low contrast can still hide characters.
+
+### Check a receipt
+
+Tap a value to edit it or its image to see the source line on **Page**. Choose between competing totals and confirm flagged digits. **Copy expense** requires all three fields and copies one tab-separated row. Always check the amount. To retry any scan, use **Page options → Read as receipt**.
 
 ### Barcodes and QR codes
 
@@ -37,7 +44,7 @@ Tap **Holocron → Try barcodes and QR**, choose a photo or freeze a live frame.
 
 **Read code** asks Apple Vision to decode that crop on device. The example contains `LOT-FG8VCVG4X` and `9359076466588`. The app lets you copy a value only when all readable matches agree. It never opens links. Unreadable codes stay outlined.
 
-On images up to 768 pixels on the long side, a miss triggers a second check at 320 pixels. This can recover blurred bars. Nearby codes can share an outline.
+On images up to 768 pixels on the long side, a miss triggers a 320-pixel retry alongside text recognition. Nearby codes can share an outline.
 
 ### Timing and layout
 
@@ -59,7 +66,7 @@ uv sync --locked --group ocr --extra coreml --inexact
   checkpoints/ocr/mixed/model/ocr.pth checkpoints/ocr/mixed/coreml
 ```
 
-The [mixed training recipe](../../references/recognition/COMPACT.md#mixed-directions) produces format 4 with the code head. Format 3 reads mixed directions. Format 2 reads upright print. Regenerate the project after switching formats.
+Receipt mode uses a smaller detection image and extracts fields with formats 2 through 5. [Format 5](../../references/recognition/COMPACT.md#thermal-receipts) also adapts the reader to thermal print. Regenerate the project after switching formats.
 
 ## Model interface
 
@@ -71,7 +78,7 @@ The reader's batch normalization is folded into the exported convolutions. Paddi
 |---|---|---|
 | detector | `images` [1,1,H,W], multiples of 8 through 1536, paper 0 and ink 1 | `regions` [1,3,H,W] for upright lines, `oriented` [1,4,H/2,W/2] for line centers, height and axis, and `codes` [1,2,H/8,W/8] for barcodes and QR codes |
 | direction | `images` [B,1,16,96], B up to 128, normalized ink | `logits` [B,5] for four axis flips or non-text |
-| reader | `images` [B,1,32,W], B up to 16, W a multiple of 4 through 4104, paper +1 and ink −1. `lengths` [B] Int32 in frames | `logp` [W/4,B,173] with CTC blank at index 0 |
+| reader | `images` [B,1,32,W], B up to 16, W a multiple of 4 through 4104, paper +1 and ink −1. `lengths` [B] Int32 in frames. Format 5 adds `profile` [1], 0 for ordinary print or 1 for receipts | `logp` [W/4,B,173] with CTC blank at index 0 |
 | layout | `lines` [N,10], 1–512 lines, normalized boxes and six text statistics | `roles` [N,5] and `scores` [N,N] |
 
 The app decodes still images at up to 2,560 pixels on the long side. It returns plain text and does not reconstruct table cells or math markup. For pages with more than 1,500 initial detections, scan a smaller section.
