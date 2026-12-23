@@ -69,7 +69,13 @@ def _price(rng, low, high):
     return step * rng.randint((low + step - 1) // step, high // step)
 
 
-def register_field(rng, kind):
+def register_field(rng, kind, *, amounts=False):
+    if amounts and kind == 12 and rng.random() < 0.3:
+        return str(rng.randint(1, 9))
+    if amounts and kind in {14, 15} and rng.random() >= 0.32:
+        n = rng.randrange(1, rng.choice((100, 1000, 10000))) * rng.choice((100, 500, 1000, 1000, 1000, 50))
+        amount = f"{n:,}".replace(",", rng.choice((",", ",", ".", ".", "", " ")))
+        return rng.choice(("", "", "", "", "", "@", "-", "Rp", "Rp. ", "$", "IDR ", "Rp ", "TOTAL ")) + amount
     if kind == 13:
         rate = _amount(rng.choice((0, 500, 600, 750, 1000, 2000, rng.randint(1, 2300))), False)
         return rng.choice(("TAX ", "GST @ ", "VAT ", "TVA ", "", "Tax ")) + rate + rng.choice(("%", " %"))
@@ -79,18 +85,16 @@ def register_field(rng, kind):
     # Serial numbers, receipt references and postal codes often start with zeros.
     length = rng.randint(1, 13) if kind == 12 else rng.randint(5, 14)
     code = str(rng.randrange(10**length)).zfill(length)
-    if kind == 12:
-        return rng.choice(("", "", "", "#", "No. ", "ID: ", "Ref. ", "TEL ", "CODE ")) + code
     if kind == 15:
         city = "".join(rng.choices(string.ascii_uppercase, k=rng.randint(3, 10)))
         return code[:5] + " " + city + rng.choice((",", "", ".")) + " " + city[:3]
-    prefix = label + rng.choice((":", ": ", " ", " #", " : ", " No.:", "-"))
-    return (
-        prefix
-        + rng.choice(("", "0", "00", _token(rng, 2)))
-        + code
-        + rng.choice(("", "", "-" + code[:3], " " + _token(rng, 3)))
-    )
+    if kind == 12:
+        prefix = rng.choice(("", "", "", "#", "No. ", "ID: ", "Ref. ", "TEL ", "CODE "))
+    else:
+        prefix = label + rng.choice((":", ": ", " ", " #", " : ", " No.:", "-"))
+        prefix += rng.choice(("", "0", "00", _token(rng, 2)))
+        code += rng.choice(("", "", "-" + code[:3], " " + _token(rng, 3)))
+    return prefix + code
 
 
 def receipt_text(rng, kind):
@@ -137,34 +141,55 @@ def thermal(ink, rng):
     return result
 
 
-def thermal_print(image, seed):
+def thermal_print(image, seed, *, faded=False):
     rng = random.Random(seed)  # noqa: S311
-    return Image.fromarray(255 - thermal(255 - np.asarray(image), rng))
+    result = Image.fromarray(255 - thermal(255 - np.asarray(image), rng))
+    if faded:
+        # A dark background can hide low-contrast print from global normalization.
+        paper = rng.randint(125, 246)
+        contrast = rng.uniform(0.23, 1)
+        result = result.point(lambda p: paper - contrast * (255 - p))
+    return result
 
 
 def receipt(records, seed, layout, language):
     rng = random.Random(seed)  # noqa: S311
     fr = language == "fr"
+    register = layout == "register"
     width = rng.choice((384, 480, 576, 640, 768))
     plan = Plan(width, 0, language, layout)
     mono = [f for f in records if "Mono" in f.family or f.family in {"Cousine", "Inconsolata"}]
     family = rng.choice(mono if mono and rng.random() < 0.7 else records)
-    size = round(width / rng.uniform(19, 28))
+    size = round(width / (rng.uniform(23, 41) if register else rng.uniform(19, 28)))
     body = Face(family, size, rng.choice((380, 400, 450, 550)), rng.uniform(0, 0.07 * size))
     bold = Face(family, round(size * rng.uniform(1, 1.4)), 700)
     title = Face(rng.choice(records), round(size * rng.uniform(1.1, 1.9)), rng.choice((450, 700, 800)))
     pad = rng.randint(size, size * 2)
-    span = width - 2 * pad
-    y = pad
     currency = rng.choice(("EUR", "€")) if fr else rng.choice(("RM", "USD", "GBP", "$"))
     align = rng.choice(("center", "center", "left"))
     leading = rng.uniform(1.23, 1.49)
+    if register:
+        currency = rng.choice(("Rp", "IDR", "VND", "KRW"))
+        separator = rng.choice((",", ".", "", " "))
+        qty_first = rng.random() < 0.6
+        pad = rng.randint(size, size * 4)
+    span = width - 2 * pad
+    y = pad
 
-    def row(left, right="", kind="body", face=body):
+    def price(value):
+        return f"{value:,}".replace(",", separator) if register else _amount(value, fr)
+
+    def row(left, right="", kind="body", face=body, qty=None):
         nonlocal y
         if right:
             split = round(0.62 * span)
-            plan.slots.append(Slot(left, pad, y, split - 6, face, "label", y))
+            space = split - 6 - (2 * size if qty else 0)
+            x = pad + 2 * size if qty and qty_first else pad
+            plan.slots.append(Slot(left, x, y, space, face, "label", y))
+            if qty:
+                qx = pad if qty_first else x + space + size // 2
+                index = -1 if qty_first else len(plan.slots)
+                plan.slots.insert(index, Slot(str(qty), qx, y, size, face, "quantity", y))
             plan.slots.append(Slot(right, pad + split, y, span - split, face, kind, y, "right"))
         else:
             plan.slots.append(Slot(left, pad, y, span, face, kind, y, align))
@@ -204,37 +229,41 @@ def receipt(records, seed, layout, language):
     subtotal = 0
     for _ in range(rng.randint(3, 16)):
         qty = rng.randint(1, 4)
-        amount = qty * _price(rng, 60, 1280)
+        amount = qty * (rng.randint(2, 189) * 500 if register else _price(rng, 60, 1280))
         item = rng.choice(goods)
-        row(f"{qty} x {item}" if qty > 1 else item, _amount(amount, fr))
+        if register:
+            row(item.upper() if rng.random() < 0.5 else item, price(amount), qty=qty)
+        else:
+            row(f"{qty} x {item}" if qty > 1 else item, price(amount))
         subtotal += amount
     rule()
-    row("SOUS-TOTAL HT" if fr else "SUBTOTAL", _amount(subtotal, fr))
+    row("SOUS-TOTAL HT" if fr else "SUBTOTAL", price(subtotal))
     discount = rng.choice((0, subtotal // 10))
     if discount:
-        row("REMISE" if fr else "DISCOUNT", _amount(-discount, fr))
+        row("REMISE" if fr else "DISCOUNT", price(-discount))
     rate = rng.choice((5, 10, 20))
     tax = ((subtotal - discount) * rate + 50) // 100
-    row(f"{'TVA' if fr else 'Tax'} {rate}%", _amount(tax, fr))
+    row(f"{'TVA' if fr else 'Tax'} {rate}%", price(tax))
     total = subtotal - discount + tax
     label = rng.choice(
         ("TOTAL TTC", "NET À PAYER", "Total") if fr else ("GRAND TOTAL", "TOTAL", "Amount due", "Total incl. tax")
     )
     cash = rng.random() < 0.5
-    if cash and total % 5 and rng.random() < 0.5:
+    if cash and not register and total % 5 and rng.random() < 0.5:
         # Round cash to the nearest five cents, keeping the adjustment visible.
         row(label, _amount(total, fr))
         delta = 2 - (total + 2) % 5
         row("Arrondi" if fr else "Rounding", _amount(delta, fr))
         total += delta
         label = "Net à payer" if fr else "Net total"
-    row(f"{label} {currency}", _amount(total, fr), "total", bold)
+    row(f"{label} {currency}", price(total), "total", bold)
     if cash:
-        paid = (total // 1000 + 1) * 1000
-        row("ESPÈCES" if fr else "CASH", _amount(paid, fr))
-        row("RENDU" if fr else "CHANGE", _amount(paid - total, fr))
+        step = 10000 if register else 1000
+        paid = (total // step + 1) * step
+        row("ESPÈCES" if fr else "CASH", price(paid))
+        row("RENDU" if fr else "CHANGE", price(paid - total))
     else:
-        row("CARTE" if fr else "CARD", _amount(total, fr))
+        row("CARTE" if fr else "CARD", price(total))
     rule()
     row("Merci de votre visite" if fr else "Thank you for shopping")
     if rng.random() < 0.3:

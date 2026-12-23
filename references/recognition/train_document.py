@@ -76,7 +76,7 @@ def optimize(model, loss_fn, lr, steps, stage, *, warmup=False, update_stats=Tru
     return history
 
 
-def train_detector(pages, rng, device, steps, initial=None, slips=None):
+def train_detector(pages, rng, device, steps, initial=None, slips=None, *, weight=0.2):
     def windows():
         sides = (960, 1088, 1280, 1408, 1536, 1664) if slips else (1024, 1152, 1280, 1408, 1536, 1664)
         till = slips.windows(rng, 6) if slips else None
@@ -110,7 +110,7 @@ def train_detector(pages, rng, device, steps, initial=None, slips=None):
     history = optimize(model, loss_fn, 0.00022, steps, "lines", update_stats=False)
     for key, tensor in detector.cpu().state_dict().items():
         if tensor.is_floating_point():
-            torch.lerp(initial[key], tensor, 0.2, out=tensor)
+            torch.lerp(initial[key], tensor, weight, out=tensor)
     return detector, history
 
 
@@ -164,12 +164,12 @@ def train_layout(pages, rng, steps):
 
 
 def train_reader(pages, fonts, rng, device, steps, initial=None, *, stage="reader"):
-    receipts, fine = stage == "receipts", stage == "print_tuning"
+    receipts, fine = stage in {"receipts", "register"}, stage == "print_tuning"
     codec = CTCCodec(lines.ALPHABET)
     if initial is None:
         model = ConvCTCRecognizer(len(codec.alphabet))
     else:
-        model = ReceiptReader(initial) if receipts else deepcopy(initial)
+        model = ReceiptReader(initial) if stage == "receipts" else deepcopy(initial)
     model.to(device)
     batches = lines.batches(pages, fonts, rng, codec, steps, stage=stage)
 
@@ -194,13 +194,15 @@ def train_reader(pages, fonts, rng, device, steps, initial=None, *, stage="reade
     # Keep one batch in flight while the accelerator processes the previous one.
     with ThreadPoolExecutor(max_workers=1) as worker:
         pending = worker.submit(next, batches)
-        if receipts:
+        if stage == "receipts":
             return model, optimize(model, loss_fn, 0.0015, steps, "receipts", update_stats=False)
         if initial is None:
             return model, optimize(model, loss_fn, 0.0016, steps, "reader", warmup=True)
-        history = optimize(model, loss_fn, 0.000115 if fine else 0.00023, steps, "refine", update_stats=not fine)
-    # Average the reader before and after the worn-print pass. This keeps
-    # clean-text accuracy and still exports just one reader.
+        if receipts:
+            history = optimize(model, loss_fn, 0.00044, steps, stage, update_stats=False)
+        else:
+            history = optimize(model, loss_fn, 0.000115 if fine else 0.00023, steps, "refine", update_stats=not fine)
+    # Average the weights before and after refinement, keeping one reader at inference.
     tuned = model.cpu().state_dict()
     for key, tensor in initial.cpu().state_dict().items():
         if tensor.is_floating_point():
@@ -221,6 +223,7 @@ def get_parser():
     tune.add_argument(
         "--tune-lines", type=Path, nargs=2, metavar=("MODEL", "RECEIPTS"), help="refine upright detection"
     )
+    parser.add_argument("--line-weight", type=float, default=0.2, help="fraction of tuned decoder weights to keep")
     tune.add_argument("--tune-print", type=Path, help="refine a format 4 reader on small and typewritten print")
     tune.add_argument("--tune-receipts", type=Path, help="adapt only the reader in this checkpoint to thermal print")
     parser.add_argument("--refine-steps", type=int, default=0, help="extra reader updates on worn print")
@@ -240,6 +243,8 @@ def main(args):
         raise ValueError("steps and threads must be positive")
     if args.reserve and not args.synth_ocr:
         raise ValueError("--reserve requires --synth-ocr")
+    if not 0 < args.line_weight <= 1:
+        raise ValueError("--line-weight must be in (0, 1]")
     if args.refine_steps < 0:
         raise ValueError("--refine-steps must be nonnegative")
     torch.set_num_threads(args.detector_threads)
@@ -254,7 +259,7 @@ def main(args):
         if args.refine_steps:
             raise ValueError("checkpoint tuning cannot use --refine-steps")
         base = torch.load(checkpoint, map_location="cpu", weights_only=True)
-        versions = (4, 5) if receipt_corpus else (4,)
+        versions = (4,) if args.tune_print else (4, 5)
         if base.get("format") not in versions or base["alphabet"] != lines.ALPHABET:
             raise ValueError(f"tuning expects a checkpoint in {versions} with the print alphabet")
         slips = Corpus(receipt_corpus) if receipt_corpus else None
@@ -269,13 +274,18 @@ def main(args):
         args.output_dir.mkdir(parents=True, exist_ok=False)
         if slips:
             stage, steps, device = "line_tuning", args.detector_steps, detector_device
-            detector, history = train_detector(pages, rng, device, steps, base["detector"], slips)
+            detector, history = train_detector(
+                pages, rng, device, steps, base["detector"], slips, weight=args.line_weight
+            )
             base["detector"] = detector.state_dict()
             pages.sources.update(slips.sources)
         else:
             torch.set_num_threads(args.threads)
             stage, steps = ("receipts" if args.tune_receipts else "print_tuning"), args.reader_steps
             reader = ConvCTCRecognizer(len(lines.ALPHABET))
+            if base["format"] == 5:
+                stage = "register"
+                reader = ReceiptReader(reader)
             reader.load_state_dict(base["reader"])
             tuned, history = train_reader(pages, fonts, rng, device, steps, reader, stage=stage)
             base["format"] = 5 if args.tune_receipts else 4
@@ -288,7 +298,7 @@ def main(args):
         base[stage] = {
             "base_sha256": _sha256(checkpoint),
             "corpus_sha256": pages.recipe["pages_sha256"],
-            **({"receipts_sha256": slips.recipe["pages_sha256"]} if slips else {}),
+            **({"receipts_sha256": slips.recipe["pages_sha256"], "line_weight": args.line_weight} if slips else {}),
             "seed": args.seed,
             "steps": steps,
             "device": str(device),

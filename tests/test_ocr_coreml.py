@@ -59,6 +59,8 @@ def test_coreml_document_export(tmp_path, version):
     }
     if version >= 3:
         meta["scene_order"] = [0.0] * 16
+    if version == 5:
+        meta["register"] = {"steps": 1}
     torch.save({**meta, **{k: v.state_dict() for k, v in models.items()}}, checkpoint)
     export(checkpoint, bundle)  # Runs the saved programs on multiple tensor shapes.
     assert {p.stem for p in bundle.glob("*.mlpackage")} == set(models)
@@ -74,5 +76,6 @@ def test_coreml_document_export(tmp_path, version):
     metadata = json.loads((bundle / "ocr.json").read_text())
     assert metadata["alphabet"] == ALPHABET
     assert metadata.get("scene_order") == meta.get("scene_order")
+    assert metadata.get("register", False) == (version == 5)
     with pytest.raises(FileExistsError):
         export(checkpoint, bundle)

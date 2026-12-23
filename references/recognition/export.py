@@ -125,6 +125,8 @@ def export(checkpoint, output, corpus=None):
         meta["checkpoint_sha256"] = _sha256(checkpoint)
         if "scene_order" in net.metadata:
             meta["scene_order"] = net.metadata["scene_order"]
+        if net.metadata.get("register"):
+            meta["register"] = True
         (bundle / "metadata.json").write_text(json.dumps(meta, ensure_ascii=False) + "\n", encoding="utf-8")
         bundle.rename(output)
 

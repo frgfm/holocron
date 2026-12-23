@@ -111,9 +111,10 @@ In JSON, `quad` follows reading order and `box` encloses it. Apply `mirrored` be
 Refine the format 4 reader on short fields, small print and uneven typewriter strikes. This keeps normalization statistics fixed. Reuse the variables above. Without Apple Silicon, replace `mps` with `cpu`.
 
 ```sh
-pages=(--corpus "$run/v2/rust/pages.jsonl" --font-dir "$run/engine/fonts"
+sources=(--font-dir "$run/engine/fonts"
        --synth-ocr "$run/v2/train/pages.jsonl" --reserve "$run/pleias-dev/pages.jsonl"
        "$run/pleias/pages.jsonl" "$run/v2/test/pages.jsonl")
+pages=(--corpus "$run/v2/rust/pages.jsonl" "${sources[@]}")
 python -m references.recognition.train_document --tune-print "$mix/model/ocr.pth" "${pages[@]}" \
   --reader-steps 30000 --seed 9612 --device mps --threads 2 --output-dir "$mix/print"
 ```
@@ -149,6 +150,24 @@ xcrun swiftc -O -parse-as-library apps/shared/{OCR,Orientation,Reader,Receipt}.s
 ```
 
 On these 300 synthetic photos, 215 merchants, 276 dates, 278 totals and 190 complete rows matched before edits, ignoring case. Missing and ambiguous fields count as misses. `review` counts rows that require confirmation or edits.
+
+### Dense pages and narrow fields
+
+Continue from [format 5](#thermal-receipts). Keep the full decoder update with `--line-weight 1` (default 20%), then refine the existing receipt reader.
+
+```sh
+render=(python -m synthetic.documents "${fonts[@]}" --renderers rust --detail line --threads 2)
+train=(python -m references.recognition.train_document --device mps --threads 2)
+"${render[@]}" --layouts columns catalog newspaper invoice directory statement paper \
+  --captures scan --pages 252 --seed 4213000 --output "$mix/pages"
+"${render[@]}" --layouts register receipt --captures photo scan --pages 960 --seed 4202100 --output "$mix/register"
+"${train[@]}" --tune-lines "$mix/receipt/ocr.pth" "$mix/register/pages.jsonl" --corpus "$mix/pages/pages.jsonl" \
+  "${sources[@]}" --line-weight 1 --detector-steps 16000 --seed 9204 --output-dir "$mix/lines"
+"${train[@]}" --tune-receipts "$mix/lines/ocr.pth" --corpus "$mix/register/pages.jsonl" \
+  --font-dir "$run/engine/fonts" --reader-steps 6000 --seed 9203 --output-dir "$mix/page"
+```
+
+[Export this checkpoint](../../apps/ios/README.md#export-another-checkpoint) to enable local contrast correction and narrow receipt fields. Older exports omit the `register` flag and keep their original receipt preprocessing.
 
 ### Mixed-direction results
 

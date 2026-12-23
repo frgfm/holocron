@@ -163,6 +163,8 @@ def export(checkpoint: Path, output: Path) -> None:
         info = {key: net.metadata[key] for key in ("alphabet", "roles", "parameters")}
         if version >= 3:
             info.update(format=version, scene_order=net.metadata["scene_order"])
+        if net.metadata.get("register"):
+            info["register"] = True
         info["checkpoint_sha256"] = _sha256(checkpoint)
         (folder / "ocr.json").write_text(json.dumps(info, ensure_ascii=False) + "\n", encoding="utf-8")
         folder.rename(output)

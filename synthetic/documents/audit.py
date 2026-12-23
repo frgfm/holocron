@@ -68,7 +68,7 @@ def check_geometry(row):
 
 
 def check_text(row, detail):
-    if row.get("document_type") == "receipt":
+    if row.get("document_type") in {"receipt", "register"}:
         fields = row.get("fields", {})
         if set(fields) != {"company", "date", "total"} or any(
             [line["text"] for line in row["lines"] if line["kind"] == key] != [text] for key, text in fields.items()

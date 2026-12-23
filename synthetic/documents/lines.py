@@ -142,12 +142,13 @@ def _crops(pages):
     return list(groups.values()), prose
 
 
-def _till(fonts, mono, rng):
+def _till(fonts, mono, rng, *, register=False):
     # Keep one field type per batch so short prices often reach the right edge.
     kind = rng.choice((*range(17), 0, 1, 4, 6, 6, 6, 6, 12, 14, 14, 15, 16))
-    draw = receipt_text if kind < 12 else register_field
     for _ in range(4):
-        texts = [draw(rng, kind) for _ in range(8)]
+        texts = [
+            receipt_text(rng, kind) if kind < 12 else register_field(rng, kind, amounts=register) for _ in range(8)
+        ]
         size = rng.randint(12, 36)
         face = rng.choice(mono if mono and rng.random() < 0.52 else fonts)
         weight = rng.choice((350, 400, 400, 400, 450, 500, 600, 700))
@@ -204,7 +205,7 @@ def batches(corpus, fonts, rng, codec, steps, *, stage="reader"):
     Yields:
         images, frame lengths, labels and optional frame targets
     """
-    worn, receipts, fine = stage != "reader", stage == "receipts", stage == "print_tuning"
+    worn, receipts, fine = stage != "reader", stage in {"receipts", "register"}, stage == "print_tuning"
     historic = []
     for face in fonts if worn else ():
         # Only some fonts can render a long s.
@@ -229,7 +230,7 @@ def batches(corpus, fonts, rng, codec, steps, *, stage="reader"):
         # Mix live fields with crops that have already passed through a camera simulation.
         crop_rate = 0.78 if receipts else 0.2 if fraction < 0.45 else 0.36
         if receipts and step % 5:
-            samples, hints = zip(*_till(fonts, mono, rng), strict=True)
+            samples, hints = zip(*_till(fonts, mono, rng, register=stage == "register"), strict=True)
         elif groups and fraction > 0.12 and rng.random() < crop_rate:
             group = rng.choices(groups, weights=list(map(len, groups)))[0]
             for a, text in rng.choices(group, k=32):

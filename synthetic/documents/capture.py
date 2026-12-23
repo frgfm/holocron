@@ -135,6 +135,8 @@ def annotations(plan, positions, matrix, detail):
                 colspan=slot.colspan,
                 cell_quad=next(cell_quads).tolist(),
             )
+        elif slot.column >= 0:
+            line["column"] = slot.column
         if detail != "line":
             a, b, c, d = source[index]
             top = a + stops[:, None] * (b - a)

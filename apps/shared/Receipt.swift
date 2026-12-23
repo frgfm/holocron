@@ -18,11 +18,12 @@ struct Receipt: Equatable {
         "JUN": 6, "JUL": 7, "AUG": 8, "AOÛ": 8, "SEP": 9, "OCT": 10, "NOV": 11, "DEC": 12, "DÉC": 12,
     ]
     private static let calendarDate = #/(?:^|[^\d])([0-9O]{4}[.\/-][0-9O]{1,2}[.\/-][0-9O]{1,2}|[0-9O]{1,2}(?:[.\/-][0-9O]{1,2}[.\/-]|[.\/ -][A-ZÉÛ]{3}[.\/ -])(?:[0-9O]{4}|[0-9O]{2}))(?!\d)/#
-    private static let exclude = #/(?:SUB|SOUS)(?:TOT|\b)|\b(?:EXC|EXCL|EXCLUDING|HT|CHANGE)\b|SAVING|PROMO|DISCOUNT|REMISE|(?:GST|TAX|TVA) (?:PAYABLE|TOTAL)|(?:TOTAL|NETT?) (?:TAX|TVA|GST|ITEM|QTY)|TAXABLE|INCLUDED IN TOTAL/#
-    private static let payable = #/GRAND TOTAL|(?:NET *|\b)[ÀA] *PAYER|AMOUNT (?:DUE|PAYABLE|TO BE PAID)|TOTAL (?:DUE|PAYABLE|TTC)|BALANCE DUE|MONTANT (?:[ÀA]\b|TTC)/#
+    private static let exclude = #/(?:SUB|SOUS)(?:TOT|\b)|\b(?:ITEMS?|SB\.?) TOTAL|\b(?:EXC|EXCL|EXCLUDING|HT|CHANGE)\b|SAVING|PROMO|DISCOUNT|REMISE|(?:GST|TAX|TVA|VAT) (?:PAYABLE|TOTAL)|(?:TOTAL|NETT?) (?:TAX|TVA|GST|ITEM|QTY)|TAXABLE|INCLUDED IN TOTAL|TOTAL \S{1,4} SUP+L|^\(TOTAL INCLUDED/#
+    private static let payable = #/^PAYABLE\b(?!.*%)|GR *AND TOTAL|(?:NET *|\b)[ÀA] *PAYER|AMOUNT (?:DUE|PAYABLE|TO BE PAID)|TOTAL (?:DUE|PAYABLE|TTC)|BALANCE DUE|MONTANT (?:[ÀA]\b|TTC)/#
     private static let total = #/\b(?:[TI][O0]T[ A-Z]?[AE][LI1]|TOTL|TOTA L)\b/#
-    private static let payment = #/^(?:(?:TOTAL )?(?:CASH|TENDERED|PAID|ESP[ÈE]CES)|CHANGE|RENDU|CARTE|CARD|VISA|MASTERCARD|TAX CODE)\b/#
-    private static let price = #/(?:^|[^\d.,A-Z]|[A-Z](?!O))([-−]?(?:[0-9O]{1,3}(?:[ ,.'’][0-9O]{3})+|[0-9O]+)[.,] ?[0-9O]{2})(?!\d|[.,]\d|\s*%)/#
+    private static let payment = #/^(?:(?:TOTAL )?(?:CASH|TENDERED|PAID|ESP[ÈE]CES)|CHANGE|RENDU|CARTE|CARD|VISA|MASTERCARD|TAX CODE|(?:GST|VAT|TAX) SUMMARY)\b/#
+    private static let price = #/(?:^|[^\d.,A-Z/]|\b[A-Z]{2,3}(?!O))([-−]?(?:[0-9O]{1,3}(?:[ ,.'’][0-9O]{3})+|[0-9O]+)[.,] ?[0-9O]{2})(?!\d|[.,]\d|\s*%)/#
+    private static let units = #/(?:^|\b(?:RP|IDR|VND|KRW) *[:.]? *)(\d{1,3}(?:[., ]\d{3})+|\d{4,})$/#
 
     var merchant: Field
     var date: Field
@@ -51,15 +52,19 @@ struct Receipt: Equatable {
         func prices(near i: Int) -> [Field] {
             var prices = [Field]()
             let label = lines[i].box
+            let whole = upper[i].contains(#/\b(?:RP|IDR|VND|KRW)\b/#)
             for j in order {
                 let box = lines[j].box
                 guard box.midX >= label.midX, abs(box.midY - label.midY) < (box.height + label.height) * 0.25
                 else { continue }
-                if j != i && (upper[j].contains(Self.exclude) || upper[j].contains(Self.payment)) { return [] }
-                for match in upper[j].matches(of: Self.price) {
+                // A detached digit can be the missing first digit of the amount.
+                let s = upper[j]
+                if j != i, s.contains(Self.exclude) || s.contains(Self.payment) || s.contains(#/^[0-9]{1,3}$/#) { return [] }
+                for match in s.matches(of: whole ? Self.units : Self.price) {
                     let raw = String(match.1)
-                    let value = raw.replacing("O", with: "0").replacing(" ", with: "")
-                    let check = raw.contains("O") || raw.dropLast(3).contains(" ") || lines[j].confidence < 0.95
+                    let value = whole ? raw : raw.replacing("O", with: "0").replacing(" ", with: "")
+                    let check = whole || raw.contains("O") || raw.dropLast(3).contains(" ")
+                        || lines[i].confidence < (upper[i].contains(Self.payable) ? 0.9 : 0.95) || lines[j].confidence < 0.95
                     prices.append(Field(line: j, value: value, inferred: check))
                 }
             }
@@ -91,7 +96,7 @@ struct Receipt: Equatable {
                 if !s.contains(Self.total) { continue }
             }
             if s.contains(Self.payment) {
-                paid = priority > 0 || s.contains(Self.total)
+                paid = priority > 0 || s.contains(Self.total) || s.contains("SUMMARY")
                 continue
             }
             guard !s.contains(Self.exclude) else { continue }

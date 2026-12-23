@@ -76,14 +76,17 @@ pub fn components(py: Python<'_>, indices: PyBuffer<i32>, size: Size) -> PyResul
 }
 
 #[pyfunction]
+#[pyo3(signature = (indices, scores, offsets, size, receipt=false))]
 pub fn regions(
     py: Python<'_>,
     indices: PyBuffer<i32>,
     scores: PyBuffer<f32>,
     offsets: PyBuffer<f32>,
     size: Size,
+    receipt: bool,
 ) -> PyResult<Vec<Region>> {
     let (w, _) = size;
+    let (peak, minimum) = if receipt { (1.35, 5) } else { (2.2, 9) };
     let n = indices.item_count();
     if scores.item_count() != n || offsets.item_count() != 2 * n {
         return Err(PyValueError::new_err("invalid detector planes"));
@@ -116,12 +119,12 @@ pub fn regions(
             right = right.max(x + 1);
             // Preserve the detector's 2x2 raster order for tied lines.
             first = first.min((y / 2) * w + x / 2);
-            strong |= scores[k] >= 2.2;
+            strong |= scores[k] >= peak;
             top.push(y as f64 + 0.5 - vote(k));
             bottom.push(y as f64 + 0.5 + vote(n + k));
             true
         });
-        if strong && top.len() >= 9 {
+        if strong && top.len() >= minimum {
             out.push((first, (left, right, median(&mut top), median(&mut bottom))));
         }
     }
