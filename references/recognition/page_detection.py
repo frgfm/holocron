@@ -37,6 +37,8 @@ def detector_sample(page, side):
     scale = side / max(page.image.size)
     size = tuple(max(1, round(dim * scale)) for dim in page.image.size)
     pixels = resize(np.asarray(page.image), size)
+    if not page.quads:
+        return pixels, np.empty((0, 4))
     matrix, boxes = upright(size, np.asarray(page.quads) * scale)
     return warp(pixels, inverse(matrix), size, border=None), boxes
 
@@ -73,28 +75,29 @@ def detector_loss(output, target):
     return bce + dice + (distance.mean(1) * label).sum() / label.sum().clamp(min=1)
 
 
-def code_head():
-    # Classify barcode and QR pixels at one eighth of the input resolution.
+def code_head(scenes=False):
+    # Narrow the head to make room for the plate reader.
+    width, classes = (12, 4) if scenes else (16, 2)
     layers = []
     channels = 24
     for i, dilation in enumerate((1, 1, 2, 4, 8, 2, 1)):
         layers.extend([
-            torch.nn.Conv2d(channels, 16, 3, 1 if i else 2, padding=dilation, dilation=dilation, bias=False),
-            torch.nn.BatchNorm2d(16),
+            torch.nn.Conv2d(channels, width, 3, 1 if i else 2, padding=dilation, dilation=dilation, bias=False),
+            torch.nn.BatchNorm2d(width),
             torch.nn.ReLU(inplace=True),
         ])
-        channels = 16
-    return torch.nn.Sequential(*layers, torch.nn.Conv2d(channels, 2, 1))
+        channels = width
+    return torch.nn.Sequential(*layers, torch.nn.Conv2d(channels, classes, 1))
 
 
 class MixedDetector(torch.nn.Module):
     """Share the upright detector's encoder with the orientation and optional code heads."""
 
-    def __init__(self, *, codes=False):
+    def __init__(self, *, codes=False, scenes=False):
         super().__init__()
         self.base = line_detector().requires_grad_(False)
         self.oriented = UNet([8, 14], in_channels=12, num_classes=4, norm_layer=torch.nn.BatchNorm2d)
-        self.codes = code_head() if codes else None
+        self.codes = code_head(scenes) if codes or scenes else None
 
     def features(self, images):
         return self.base[1].encoder[0](self.base[0](images))

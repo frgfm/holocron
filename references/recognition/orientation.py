@@ -17,12 +17,14 @@ from synthetic.imaging import inverse, perspective, warp
 _CORNERS = np.array([[0, 1, 2, 3], [1, 0, 3, 2], [3, 2, 1, 0], [2, 3, 0, 1]])
 
 
-def rectified_strip(image, quad):
+def rectified_strip(image, quad, output=None):
     # Keep array inputs as arrays so many crops can share the same page pixels.
     points = np.array(quad, np.float32)
     sides = np.linalg.norm(points - points[[3, 0, 1, 2]], axis=1)
     w = max(1, round(float((sides[1] + sides[3]) / 2)))
     h = max(1, round(float((sides[0] + sides[2]) / 2)))
+    if output:
+        w, h = output
     # Clip before cropping. Pillow fills out-of-page pixels with black.
     pil = isinstance(image, Image.Image)
     size = image.size if pil else image.shape[::-1]
@@ -230,7 +232,7 @@ def _reconcile(quads, boxes):
     return q[keep]
 
 
-def select(image, boxes, out, scale, model, read):
+def select(image, boxes, out, scale, model, read, *, field=False):
     quads = _reconcile(join(image, list(regions(out, scale))), boxes)
     lines = orient([strip(image, q, extend=True) for q in quads], model)
     # Vertical rules and paper folds can look like text. Ask the reader to
@@ -281,11 +283,11 @@ def select(image, boxes, out, scale, model, read):
         unsure = {
             i: int(s[:4].argmax())
             for i, (_, _, s) in enumerate(lines)
-            if readings[i][1] < 0.92 and 0 < s[:4].max() - s[0] < 1
+            if s[:4].argmax() and (field or (readings[i][1] < 0.92 and 0 < s[:4].max() - s[0] < 1))
         }
         direct = read([_flip(lines[i][0], f) for i, f in unsure.items()]) if unsure else []
         for (i, f), (text, score) in zip(unsure.items(), direct, strict=True):
-            if len(text) > 1 and score > readings[i][1] + 0.08:
+            if len(text) > 1 and score > readings[i][1] + (0 if field else 0.08):
                 readings[i] = text, score
                 lines[i] = lines[i][0], lines[i][1][_CORNERS[f]], lines[i][2]
         alternate = [(t, lines[i][1]) for i, (t, p) in readings.items() if p >= 0.7]

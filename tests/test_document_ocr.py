@@ -113,6 +113,9 @@ def test_code_areas_survive_rotation_and_inverse_projection():
     assert np.abs(np.diff(codes[0]["quad"], axis=0)).min() > 60
     assert ocr.locate_codes(maps.clip(max=1), gray, (384, 384)) == []
     assert ocr.locate_codes(maps[::-1], gray, (384, 384)) == []
+    scenes = np.tile(maps, (2, 1, 1))
+    assert ocr.locate_codes(scenes, gray, (384, 384), inverse) == codes
+    assert not ocr.locate_codes(scenes, np.uint8(x // 6 % 2 * 255), (384, 384))
     caption = Line("123", (18, 60, 38, 84), "")
     bars = [Line("-", caption.box, ""), Line("III", (44, 60, 56, 84), "")]
     assert ocr._outside_codes([*bars, caption], codes, inverse) == [caption]
@@ -129,9 +132,9 @@ def test_thumbnail_recovers_codes_without_replacing_text_maps():
         codes[0, 0, 1:7, 2:14] = 12 if edge == 320 else -8
         return gray[:64, :128], (regions, oriented, codes)
 
-    engine = SimpleNamespace(_maps=maps, receipt=False)
+    engine = SimpleNamespace(_maps=maps, receipt=False, field=False)
     image = np.tile(np.uint8(np.arange(1024) // 4 % 2 * 255), (256, 1))
-    _, (text, _), found = CompactOCR._detect(engine, image[:, :512], None)
+    _, (text, _), found, _ = CompactOCR._detect(engine, image[:, :512], None)
     assert np.all(text == 1536)
     assert [c["kind"] for c in found] == ["barcode"]
     assert found[0]["box"] == (64, 32, 448, 224)

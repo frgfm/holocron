@@ -7,6 +7,8 @@ import Foundation
 struct MixedPageTest {
     static func main() async throws {
         let reader = Reader()
+        let field = try await reader.live(CIImage(color: .white).cropped(to: CGRect(x: 0, y: 0, width: 320, height: 80)), field: true)
+        precondition(field.lines.isEmpty && field.codes.isEmpty)
         func sample(_ name: String, receipt: Bool = false) async throws -> ResultPage {
             let url = URL(fileURLWithPath: "apps/shared/\(name).png")
             return try await reader.run(Data(contentsOf: url), receipt: receipt)

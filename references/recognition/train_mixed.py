@@ -11,6 +11,7 @@ import math
 import random
 import string
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from importlib.util import find_spec
 from itertools import chain, islice
 from pathlib import Path
@@ -20,10 +21,15 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
+from holocron.models.recognition import ConvCTCRecognizer
+from holocron.trainer import resolve_device
+from holocron.utils import CTCCodec
 from references.classification._fonts import _sha256
+from references.recognition.ocr import ReceiptReader
 from references.recognition.orientation import order_features, regions, strip, thumbnail
 from references.recognition.page_detection import MixedDetector, code_head, direction_classifier
 from references.recognition.synth_ocr import indexed_rows
+from references.recognition.train import ctc_loss
 from references.recognition.train_document import optimize
 from synthetic.documents import lines
 from synthetic.documents.codes import code_batches
@@ -60,7 +66,7 @@ def _sample(page, rng):
     scale = rng.choice((1088, 1280, 1408, 1536, 1536, 1664)) / max(page.image.size)
     size = tuple(max(1, round(dim * scale)) for dim in page.image.size)
     pixels = resize(np.asarray(page.image), size, threads=1)
-    points = np.asarray(page.quads, np.float32) * scale
+    points = np.asarray(page.quads, np.float32).reshape(-1, 4, 2) * scale
     regions = [np.mean(r["quad"], axis=0) * scale for r in page.regions or ()]
     return pixels, points, points.mean(1), regions
 
@@ -70,7 +76,7 @@ def _patch(sample, rng, side=160):
     h, w = pixels.shape
     if regions and rng.random() < 0.32:
         pivot = rng.choice(regions)
-    elif rng.random() < 0.74:
+    elif len(centers) and rng.random() < 0.74:
         pivot = rng.choice(centers)
     else:
         pivot = (rng.uniform(0, w), rng.uniform(0, h))
@@ -118,7 +124,8 @@ def _geometry_loss(out, target):
     )
 
 
-def _train(model, batches, loss, steps, stage):
+def _train(model, batches, loss, steps, stage, device="cpu"):
+    model.to(device)
     with ThreadPoolExecutor(max_workers=1) as pool:
         pending = pool.submit(next, batches)
 
@@ -126,9 +133,13 @@ def _train(model, batches, loss, steps, stage):
             nonlocal pending
             x, y = pending.result()
             pending = pool.submit(next, batches, None)
-            return loss(net(x), y)
+            if isinstance(x, tuple):
+                image, lengths, profile = x
+                return loss(net(image.to(device), lengths, profile), lengths, y)
+            return loss(net(x.to(device)), y.to(device))
 
-        return optimize(model, step, 0.003, steps, stage, warmup=True)
+        fields = stage == "fields"
+        return optimize(model, step, 0.002 if fields else 0.003, steps, stage, warmup=True, update_stats=not fields)
 
 
 @torch.inference_mode()
@@ -144,7 +155,7 @@ def _negatives(net, scenes, rng, limit):
         if not page.regions:
             continue
         figures = [np.asarray(r["quad"]) for r in page.regions if r["kind"] != "plate"]
-        labels = np.asarray(page.quads)
+        labels = np.asarray(page.quads).reshape(-1, 4, 2)
         gray = np.asarray(page.image)
         h, w = gray.shape
         data = np.pad(gray, ((0, -h % 8), (0, -w % 8)), constant_values=255)
@@ -232,13 +243,15 @@ def get_parser():
     parser.add_argument("checkpoint", type=Path)
     parser.add_argument("--documents", required=True, type=Path)
     parser.add_argument("--scenes", required=True, type=Path)
-    parser.add_argument("--font-dir", type=Path, help="training fonts for the orientation stage")
+    parser.add_argument("--font-dir", type=Path, help="fonts for orientation and field training")
     parser.add_argument("--synth-ocr", type=Path)
     parser.add_argument("--reserve", type=Path, nargs="+")
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--detector-steps", type=int, default=18000)
     parser.add_argument("--direction-steps", type=int, default=22000)
     parser.add_argument("--code-steps", type=int, default=0, help="also fit a barcode and QR localization head")
+    parser.add_argument("--field-steps", type=int, default=0, help="adapt format 5 to short text and plates")
+    parser.add_argument("--device", default="cpu", help="device for code and field training")
     parser.add_argument("--threads", type=int, default=2)
     parser.add_argument("--seed", type=int, default=783)
     return parser
@@ -293,22 +306,40 @@ def _code_loss(out, target):
     return 2 * F.binary_cross_entropy_with_logits(out, target) + 1 - overlap
 
 
-def _train_codes(args, base, pages, scenes):
-    # Reuse the frozen encoder. The loss sees only the two masks, never the payload.
-    detector = MixedDetector()
+def _train_codes(args, base, pages, scenes, fonts):
+    # Share the encoder, keeping the previous text and orientation branches frozen.
+    fields = bool(args.field_steps)
+    detector = MixedDetector(codes=fields)
     detector.load_state_dict(base["detector"])
     torch.manual_seed(args.seed + 2)
-    detector.codes = code_head()
+    detector.codes = code_head(fields)
     branch = torch.nn.Sequential(detector.base[0], *detector.base[1].encoder, detector.codes)
     branch.to(memory_format=torch.channels_last)
     sizes = dict(base["parameters"], detector=sum(p.numel() for p in detector.parameters()))
+    device = resolve_device(args.device)
+    faces = lines.field_fonts(scenes, fonts) if fields else None
+    if fields:
+        reader = ReceiptReader(ConvCTCRecognizer(len(lines.ALPHABET)), scenes=True)
+        reader.load_state_dict(reader.state_dict() | base["reader"])
+        reader.requires_grad_(False)
+        for layer in reader.adjust:
+            layer.plate.requires_grad_(True)
+            layer.field.requires_grad_(True)
+        sizes["reader"] = sum(p.numel() for p in reader.parameters())
     if sum(sizes.values()) >= 350000:
         raise ValueError("code localization parameter budget exceeded")
     print(f"{sum(sizes.values()):,} parameters, {args.code_steps} code steps", flush=True)
     rng = random.Random(args.seed + 2)  # noqa: S311
-    batches = code_batches(pages, scenes, rng, args.code_steps)
-    history = _train(branch, batches, _code_loss, args.code_steps, "codes")
-    base.update(format=4, detector=detector.state_dict(), parameters=sizes)
+    batches = code_batches(pages, scenes, rng, args.code_steps, fonts=faces[0] if faces else None)
+    history = _train(branch, batches, _code_loss, args.code_steps, "codes", device)
+    base.update(format=6 if fields else 4, detector=detector.cpu().state_dict(), parameters=sizes)
+    if fields:
+        loss = partial(ctc_loss, codec=CTCCodec(lines.ALPHABET))
+        rng.seed(args.seed + 3)
+        stream = lines.field_batches(faces, rng, args.field_steps)
+
+        history += _train(reader, stream, loss, args.field_steps, "fields", device)
+        base["reader"] = reader.cpu().state_dict()
     base["history"].extend(history)
 
 
@@ -318,14 +349,18 @@ def main(args):
     if args.reserve and not args.synth_ocr:
         raise ValueError("--reserve requires --synth-ocr")
     base = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
-    if args.code_steps < 0:
-        raise ValueError("--code-steps must be nonnegative")
+    version = base.get("format")
+    if min(args.field_steps, args.code_steps) < 0:
+        raise ValueError("training steps must be nonnegative")
     if args.code_steps and find_spec("zxingcpp") is None:
         raise ImportError("training codes requires uv sync --group ocr --group ocr-symbols")
-    if base.get("format") == 2:
+    if args.field_steps:
+        if version != 5 or not args.code_steps or not args.font_dir:
+            raise ValueError("field training requires format 5, --code-steps and --font-dir")
+    elif version == 2:
         if not args.font_dir:
             raise ValueError("orientation training requires --font-dir")
-    elif base.get("format") != 3 or not args.code_steps:
+    elif version != 3 or not args.code_steps:
         raise ValueError("expected a format 2 checkpoint or format 3 with --code-steps")
     pages, scenes = Corpus(args.documents), Corpus(args.scenes)
     if not set(scenes.recipe["configuration"]["layouts"]).intersection(SCENES):
@@ -335,13 +370,13 @@ def main(args):
         raise ValueError("a training font belongs to the held-out split")
     if args.synth_ocr:
         pages.include(args.synth_ocr, args.reserve or [], held_out=held)
-    fonts = lines.font_data(args.font_dir, scenes.recipe["fonts"]) if base["format"] == 2 else []
+    fonts = lines.font_data(args.font_dir, scenes.recipe["fonts"]) if version == 2 or args.field_steps else []
     args.output_dir.mkdir(parents=True, exist_ok=False)
-    if base["format"] == 2:
+    if version == 2:
         _train_orientation(args, base, pages, scenes, fonts)
     if args.code_steps:
         torch.set_num_threads(args.threads)
-        _train_codes(args, base, pages, scenes)
+        _train_codes(args, base, pages, scenes, fonts)
     base.update(
         external_groups=sorted(set(base["external_groups"]) | pages.sources | scenes.sources),
         held_out=sorted(held),
@@ -349,7 +384,7 @@ def main(args):
         documents_sha256=pages.recipe["pages_sha256"],
         scenes_sha256=scenes.recipe["pages_sha256"],
         configuration=json.loads(json.dumps(vars(args), default=str)),
-        device="cpu",
+        device=str(resolve_device(args.device)) if args.code_steps else "cpu",
         torch=str(torch.__version__),
     )
     torch.save(base, args.output_dir / "ocr.pth")

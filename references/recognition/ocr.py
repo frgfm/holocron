@@ -14,36 +14,60 @@ from references.recognition.runtime import PRINT_ROLES, ROLES, CompactOCR, main
 
 
 class _Correction(torch.nn.Module):
-    def __init__(self, layer, rank):
+    def __init__(self, layer, rank, plate=0):
         super().__init__()
         self.down = torch.nn.Conv2d(layer.in_channels, rank, layer.kernel_size, layer.stride, layer.padding, bias=False)
         self.up = torch.nn.Conv2d(rank, layer.out_channels, 1)
         self.gain = torch.nn.Parameter(torch.zeros(1, layer.out_channels, 1, 1))
         torch.nn.init.zeros_(self.up.weight)
         torch.nn.init.zeros_(self.up.bias)
+        if plate:
+            self.plate = _Correction(layer, plate)
+            self.field = torch.nn.Parameter(torch.zeros_like(self.gain))
 
     def forward(self, x, y, profile):
+        if isinstance(profile, tuple):
+            return self.plate(x, y, 1.0) if profile[2] else y + self.field
+        p = getattr(self, "plate", None)
         if self.down is None:
-            y, low = y.split([self.up.out_channels, self.up.in_channels], 1)
+            widths = [self.up.out_channels, self.up.in_channels]
+            if p is not None:
+                widths.append(p.up.in_channels)
+            y, low, *extra = y.split(widths, 1)
         else:
             low = self.down(x)
-        return y + profile * (self.up(low) + self.gain * y)
+        if p is None:
+            return y + profile * (self.up(low) + self.gain * y)
+        other = extra[0] if self.down is None else p.down(x)
+        a, b, c = profile[0], profile[1], profile[2]
+        if hasattr(self, "joint"):
+            # Gate the low-rank channels before the large projection. Keep the
+            # thermal bias in the convolution for identical FP16 rounding.
+            z = torch.nn.functional.conv2d(torch.cat((a * low, c * other), 1), self.joint, self.up.bias)
+            offset = (a - 1) * self.up.bias + b * self.field.flatten() + c * p.up.bias
+            return y + (z + offset[None, :, None, None] + y * (a * self.gain + c * p.gain))
+        return y + a * (self.up(low) + self.gain * y) + b * self.field + c * (p.up(other) + p.gain * y)
 
 
 class ReceiptReader(torch.nn.Module):
-    """Share the frozen CTC reader across normal print and thermal receipts."""
+    """Share the frozen CTC reader across print, receipts, short fields and plates."""
 
-    def __init__(self, reader):
+    def __init__(self, reader, *, scenes=False):
         super().__init__()
         self.base = reader.eval().requires_grad_(False)
-        self.adjust = torch.nn.ModuleList(
-            _Correction(m, 7 if m is reader.head else 2) for m in reader.modules() if isinstance(m, torch.nn.Conv2d)
-        )
+        self.adjust = torch.nn.ModuleList()
+        for layer in reader.modules():
+            if isinstance(layer, torch.nn.Conv2d):
+                head = layer is reader.head
+                rank = 3 if head else 2 if layer.out_channels <= 64 and layer.kernel_size == (3, 3) else 1
+                self.adjust.append(_Correction(layer, 7 if head else 2, rank if scenes else 0))
 
     def forward(self, images, lengths, profile=1.0, support=None):
         # Apply corrections after normalization so each frozen convolution
         # can still be fused with its batch norm for deployment.
         layers = iter(self.adjust)
+        if isinstance(profile, (float, int)) and hasattr(self.adjust[0], "plate"):
+            profile = images.new_tensor([profile, 0, 0])
 
         def conv(block, i, x):
             return next(layers)(x, block[i + 1](block[i](x)), profile)
@@ -66,24 +90,25 @@ class ReceiptReader(torch.nn.Module):
 class DocumentOCR(CompactOCR):
     """Load one inference checkpoint and infer structure from page pixels."""
 
-    def __init__(self, path, device="cpu", *, scan=False, receipt=False):
+    def __init__(self, path, device="cpu", *, scan=False, receipt=False, field=False):
         checkpoint = torch.load(path, map_location="cpu", weights_only=True)
-        if checkpoint.get("format") not in {2, 3, 4, 5} or tuple(checkpoint["roles"]) not in {ROLES, PRINT_ROLES}:
+        version = checkpoint.get("format")
+        if version not in {2, 3, 4, 5, 6} or tuple(checkpoint["roles"]) not in {ROLES, PRINT_ROLES}:
             raise ValueError("expected a compact document checkpoint")
         self.device = resolve_device(device)
         self.threads = torch.get_num_threads()
         self.scan = scan
         self.receipt = receipt
+        self.field = field
         self.multiple = 4 if self.device.type == "cpu" else 128
-        mixed = checkpoint["format"] >= 3
-        self.detector = MixedDetector(codes=checkpoint["format"] >= 4) if mixed else line_detector()
-        if mixed:
+        self.detector = MixedDetector(codes=version >= 4, scenes=version == 6) if version >= 3 else line_detector()
+        if version >= 3:
             self.direction = direction_classifier()
             self.direction.load_state_dict(checkpoint.pop("direction"))
             self.direction.eval().to(self.device)
         self.reader = ConvCTCRecognizer(len(checkpoint["alphabet"]))
-        if checkpoint["format"] == 5:
-            self.reader = ReceiptReader(self.reader)
+        if version >= 5:
+            self.reader = ReceiptReader(self.reader, scenes=version == 6)
         self.layout = PairwiseLayout(len(checkpoint["roles"]))
         for name, model in (("detector", self.detector), ("reader", self.reader), ("layout", self.layout)):
             model.load_state_dict(checkpoint.pop(name))

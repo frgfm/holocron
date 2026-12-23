@@ -63,7 +63,7 @@ struct ResultPage {
     let image: CGImage
     let lines: [OCR.Line]
     let codes: [Barcode]
-    let dense: Bool
+    let dense, field: Bool
     let ms: Int
 }
 
@@ -72,17 +72,17 @@ actor Reader {
     private var loading: Task<OCR, Error>?
     private lazy var context = CIContext(options: [.cacheIntermediates: false])
 
-    func run(_ data: Data?, receipt: Bool = false) async throws -> ResultPage {
+    func run(_ data: Data?, receipt: Bool = false, field: Bool = false) async throws -> ResultPage {
         guard let data, let source = CGImageSourceCreateWithData(data as CFData, nil),
               let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
                   kCGImageSourceCreateThumbnailFromImageAlways: true,
                   kCGImageSourceCreateThumbnailWithTransform: true,
                   kCGImageSourceThumbnailMaxPixelSize: 2560,
               ] as CFDictionary) else { throw OCR.Failure.image }
-        return try await read(image, receipt: receipt)
+        return try await read(image, receipt: receipt, field: field)
     }
 
-    func live(_ frame: CIImage) async throws -> ResultPage {
+    func live(_ frame: CIImage, field: Bool = false) async throws -> ResultPage {
         let edge = max(frame.extent.width, frame.extent.height)
         let scale = min(1, 1920 / edge)
         let scaled = frame.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
@@ -90,7 +90,7 @@ actor Reader {
                                                 colorSpace: CGColorSpaceCreateDeviceRGB(), deferred: false)
         else { throw OCR.Failure.image }
         // Keep the line coordinates in the same orientation as the preview.
-        return try await read(image, straighten: false)
+        return try await read(image, straighten: false, field: field)
     }
 
     private func models() async throws -> OCR {
@@ -102,17 +102,18 @@ actor Reader {
         catch { loading = nil; throw error }
     }
 
-    func read(_ image: CGImage, straighten: Bool = true, receipt: Bool = false) async throws -> ResultPage {
+    func read(_ image: CGImage, straighten: Bool = true, receipt: Bool = false, field: Bool = false) async throws -> ResultPage {
         try Task.checkCancellation()
         var engine = try await models()
         engine.receipt = receipt
+        engine.field = field
         try Task.checkCancellation()
         let start = CACurrentMediaTime()
         let guide = try engine.enhance(image) ?? image
         let (upright, input) = straighten ? try await engine.straighten(image, guide) : (image, guide)
         let (lines, codes) = try await engine.recognize(input)
         try Task.checkCancellation()
-        return ResultPage(image: upright, lines: lines ?? [], codes: codes, dense: lines == nil,
+        return ResultPage(image: upright, lines: lines ?? [], codes: codes, dense: lines == nil, field: field,
                           ms: Int((CACurrentMediaTime() - start) * 1000))
     }
 }

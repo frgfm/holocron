@@ -13,15 +13,17 @@ from contextlib import suppress
 import holocron_print as native
 import numpy as np
 import torch
+from PIL import Image, ImageDraw
 
 from references.recognition.data import collate_lines, required_frames
 from references.recognition.documents import DOCUMENT_ALPHABET
 from references.recognition.runtime import fit, ink, rectified_strip
-from synthetic.imaging import jpeg, resize
+from synthetic.imaging import jpeg, resize, warp
 
 from .layout import _amount, _paragraph
 from .raster import native_strips
 from .receipts import receipt_text, register_field, thermal
+from .scenes import identifier
 
 # The extra historical and scientific characters also occur in SYNTH-OCR.
 PRINT = DOCUMENT_ALPHABET + r"\^{}~`•±×©áíóúÁÍÓÚñÑß‘§†¥"  # noqa: RUF001
@@ -43,13 +45,17 @@ def font_data(directory, records):
     return [load(record) for record in records]
 
 
-def strip_tensor(a, rng=None, strength=1.0, text="", edges=None, *, worn=False):
+def _blur(a, sigma):
+    return np.frombuffer(native.blur(a.tobytes(), a.shape[::-1], sigma, 2, 1), np.uint8).reshape(a.shape)
+
+
+def strip_tensor(a, rng=None, strength=1.0, text="", edges=None, *, worn=False, scale=1.0, occupancy=0.86):
     """Fit the ink in 32 rows. Only training has labels and advance boundaries.
 
     Returns:
         image with white padding and optional character centers in CTC frames
     """
-    scale, occupancy, shift, slope, margin = 1.0, 0.86, 0.0, 0.0, 4
+    shift, slope, margin = 0.0, 0.0, 4
     if rng:
         scale, occupancy = rng.uniform(0.82, 1.15), rng.uniform(0.69, 0.93)
         shift, margin = rng.uniform(-1.6, 1.6), rng.randint(2, 8)
@@ -59,8 +65,7 @@ def strip_tensor(a, rng=None, strength=1.0, text="", edges=None, *, worn=False):
             tilt = min(10, (1 - occupancy) * 32) if worn else 4
             slope = rng.uniform(-1, 1) * tilt * strength
         if rng.random() < 0.38 * strength:
-            data = native.blur(a.tobytes(), a.shape[::-1], rng.uniform(0.35, 1.02), 2, 1)
-            a = np.frombuffer(data, np.uint8).reshape(a.shape)
+            a = _blur(a, rng.uniform(0.35, 1.02))
         if rng.random() < 0.26 * strength:
             amount = rng.uniform(-0.65, 0.84)
             a = np.frombuffer(native.spread(a.tobytes(), a.shape[::-1], -amount, 1), np.uint8).reshape(a.shape)
@@ -216,11 +221,7 @@ def batches(corpus, fonts, rng, codec, steps, *, stage="reader"):
             historic.append(face)
     windows = corpus.windows(rng)
     if receipts or fine:
-        mono = [
-            f
-            for f, r in zip(fonts, corpus.recipe["fonts"], strict=True)
-            if "Mono" in r["family"] or r["family"] == "Inconsolata"
-        ]
+        _, mono = field_fonts(corpus, fonts)
     for step in range(steps):
         if step % 128 == 0:
             groups, prose = _crops(next(windows))
@@ -279,3 +280,142 @@ def batches(corpus, fonts, rng, codec, steps, *, stage="reader"):
                 targets[i, indices] = [codec.indices[c] for c in text]
             targets = torch.from_numpy(targets)
         yield images, lengths, labels, targets
+
+
+def field_fonts(corpus, fonts):
+    pairs = list(zip(fonts, corpus.recipe["fonts"], strict=True))
+    sans = [f for f, r in pairs if "Italic" not in r["file"] and "Serif" not in r["family"]] or fonts
+    mono = [f for f, r in pairs if "Mono" in r["family"] or r["family"] == "Inconsolata"]
+    return sans, mono
+
+
+def plates(rng, fonts, count):
+    # The country band and registration seals are not part of the number.
+    chars = string.ascii_uppercase + string.digits
+    weight = rng.choice((400, 480, 500, 550, 600, 660, 700))
+    masks = native_strips(rng.choice(fonts), 40, weight, 0, list(chars))
+    glyph = {key: Image.frombytes("L", s, d) for key, (s, d, _) in zip(chars, masks, strict=True)}
+    if rng.random() < 0.5:
+        # Some embossing dies use the same outline for a zero and a capital O.
+        glyph["O"] = glyph["0"] = glyph[rng.choice("O0")]
+    for _ in range(count):
+        ref = identifier(rng, "plate")
+        if rng.random() < 0.32:
+            i = rng.randrange(len(ref))
+            ref = ref[:i] + ("O" if ref[i].isalpha() else "0") + ref[i + 1 :]
+        image = Image.new("L", (216, 48), rng.randint(165, 255))
+        draw = ImageDraw.Draw(image)
+        draw.rounded_rectangle((0, 0, 215, 47), rng.randint(1, 6), outline=rng.randint(0, 115), width=rng.randint(1, 4))
+        left, right = rng.randint(4, 10), rng.randint(206, 212)
+        for side, chance in enumerate((0.89, 0.3)):
+            if rng.random() > chance:
+                continue
+            width = rng.randint(13, 25)
+            x = 216 - width if side else 0
+            if side:
+                right -= width - 3
+            else:
+                left += width - 3
+            shade = rng.choice((rng.randint(2, 106), rng.randint(115, 223)))
+            ink = 238 if shade < 115 else 22
+            if rng.random() < 0.85:
+                draw.rectangle((x, 1, x + width - 1, 46), shade)
+            size = rng.randint(9, 18)
+            for y in (4, 43 - size):
+                if rng.random() < 0.78:
+                    w = min(width - 2, round(size * rng.uniform(0.48, 0.98)))
+                    image.paste(ink, (x + (width - w) // 2, y), glyph[rng.choice(chars)].resize((w, size)))
+                else:
+                    draw.ellipse((x + 3, y, x + width - 3, y + size), outline=ink, width=2)
+        gaps = rng.choice(((2, 5), (2,), (3,), (2,), (2, 5), (3, 5), ()))
+        extra = rng.randint(8, 21)
+        pitch = (right - left - extra * len(gaps)) / len(ref)
+        height = rng.randint(25, 36)
+        y = (48 - height) // 2 + rng.randint(-2, 1)
+        color = rng.randrange(61)
+        scale = rng.uniform(0.67, 0.91)
+        mark = rng.choice((0, 0, 1, 1, 2, 2, 2))
+        x = left
+        for i, key in enumerate(ref):
+            if i in gaps:
+                x1 = round(x)
+                tone = rng.randint(34, 171)
+                if mark == 1:
+                    draw.rectangle((x1, 22, x1 + extra - 1, 25), tone)
+                if mark == 2:
+                    draw.ellipse((x1, 13, x1 + extra - 1, 34), tone)
+                    if rng.random() < 0.55:
+                        draw.rectangle((x1 + 2, 20, x1 + extra - 3, 24), 218)
+                    else:
+                        image.paste(221, (x1 + 2, 16), glyph[rng.choice(chars)].resize((extra - 4, 15)))
+                x += extra
+            g = glyph[key]
+            width = max(1, round(pitch * scale * min(1.0, g.width / g.height * 1.76)))
+            image.paste(color, (round(x + (pitch - width) / 2), y), g.resize((width, height)))
+            x += pitch
+        yield np.asarray(image), ref
+
+
+def _registration(a, rng):
+    # Vary the crop as well as the print. The detector never gives a perfectly
+    # level and centered registration, especially on an approaching vehicle.
+    h, w = a.shape
+    sx = rng.uniform(0.96, 1.18)
+    sy = sx * rng.uniform(0.9, 1.22)
+    slope = rng.uniform(-0.12, 0.12) * rng.random()
+    shear = rng.uniform(-0.34, 0.34) * rng.random()
+    matrix = np.array([[sx, shear], [slope, sy]])
+    center = np.array([w / 2, h / 2])
+    shift = center - matrix @ center + [w * rng.uniform(-0.027, 0.027), h * rng.uniform(-0.09, 0.09)]
+    a = warp(a, np.column_stack((matrix, shift)), (w, h), border=rng.randrange(150), threads=1)
+    if rng.random() < 0.64:
+        a = _blur(a, rng.uniform(0.24, 1.48))
+    if rng.random() < 0.76:
+        height = rng.randint(15, 35)
+        a = resize(a, (round(height * rng.uniform(3.2, 5.1)), height), threads=1)
+        if rng.random() < 0.28:
+            a = np.asarray(jpeg(a, rng.randint(30, 86)))
+    if rng.random() < 0.65:
+        a = np.rint(a * rng.uniform(0.3, 1.2) + rng.randint(0, 85)).clip(0, 255).astype(np.uint8)
+    return resize(a, (160, 32), threads=1)
+
+
+def field_batches(fonts, rng, steps):
+    sans, mono = fonts
+    mono = mono or sans
+    bank = []
+    kinds = ("serial", "terminal", "url", "price", "address") * 2 + ("code",) * 4 + ("body",)
+
+    def render(strip, text):
+        size, raw, edges = strip
+        a = np.frombuffer(raw, np.uint8).reshape(size[::-1])
+        if rng.random() < 0.24:
+            return _fine_strip(a, edges, text, rng, False)[0]
+        return strip_tensor(a, text=text, scale=rng.uniform(0.97, 1.13), occupancy=rng.uniform(0.77, 0.88))[0]
+
+    for step in range(steps):
+        if step % 8 == 0:
+            bank = bank[-600:] + list(plates(rng, sans, 40))
+        if step % 3 != 1:
+            # The fixed plate width needs no per-row padding or tensor copies.
+            panels, labels = zip(*rng.choices(bank, k=32), strict=True)
+            a = np.stack([_registration(image, rng) for image in panels])
+            lo = a.min((1, 2), keepdims=True)
+            span = np.maximum(1, a.max((1, 2), keepdims=True) - lo)
+            images = torch.from_numpy((a - lo) * (2 / span).astype(np.float32) - 1)
+            yield (images[:, None], torch.full((32,), 40), (0.0, 0.0, 1.0)), list(labels)
+            continue
+        kind = rng.choice(kinds)
+        mono_rate = 0.92 if kind in {"code", "terminal"} else 0.2
+        samples = []
+        for _ in range(4):
+            texts = [
+                identifier(rng, kind) if kind != "body" else _text(rng, rng.randint(4, 38), [], True) for _ in range(8)
+            ]
+            if kind == "serial" and rng.random() < 0.65:
+                texts = [rng.choice(("SN-", "ID/", "Ref. ", "P/N: ", "S/N: ", "LOT ", "SN: ")) + t for t in texts]
+            face = rng.choice(mono if rng.random() < mono_rate else sans)
+            batch = native_strips(face, rng.randint(13, 40), rng.choice((380, 400, 400, 400, 500, 630)), 0, texts)
+            samples.extend((render(item, text), text) for item, text in zip(batch, texts, strict=True))
+        images, lengths, labels = collate_lines(samples, multiple=64)
+        yield (images, lengths, (0.0, 1.0, 0.0)), labels

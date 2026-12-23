@@ -69,6 +69,7 @@ options("source",rows.map(r=>r.source_id),id=>{
 })
 function selectLine(index,fromPage) {
   if(el("layer").value==="regions") return
+  if(!row.lines.length) { el("info").textContent="No text"; el("selected").textContent=""; return }
   const items=el("items")
   items.children[active]?.classList.remove("active")
   for(const node of selectedShapes) node.classList.remove("marked")

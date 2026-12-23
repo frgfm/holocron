@@ -12,7 +12,116 @@ import string
 import numpy as np
 from PIL import Image, ImageDraw
 
-from .layout import Face, Plan, Slot, _token, compose
+from .layout import Face, Plan, Slot, _amount, _token, compose
+
+_PLATES = ("LLDDDLL",) * 4 + ("LLLDDDD", "LLDDLLL", "LLLDDD", "LLDDDDD", "DLDDDDD", "LDLDDL", "DDDLLDD")
+_OPS = ["!=", "==", ">=", "<=", "&&", "||", "+=", "-=", ">>", "*=", "+", "=", "!==", "|"]
+
+
+def _mac(rng):
+    return ":".join(f"{rng.randrange(256):02X}" for _ in range(6))
+
+
+def _serial(rng):
+    if rng.random() < 0.15:
+        return _mac(rng)
+    alphabet = rng.choice((
+        "1lI0OS5U2ZB8G6",
+        string.ascii_letters + string.digits,
+        string.ascii_uppercase + string.digits,
+    ))
+    return rng.choice(("-", "/", "", " ")).join(
+        "".join(rng.choices(alphabet, k=rng.randint(2, 6))) for _ in range(rng.randint(2, 4))
+    )
+
+
+def identifier(rng, kind):
+    if kind == "plate":
+        pattern = rng.choice(_PLATES)
+        return "".join(rng.choice(string.ascii_uppercase if c == "L" else string.digits) for c in pattern)
+    if kind == "serial":
+        return _serial(rng)
+    name = "".join(rng.choices(string.ascii_lowercase, k=rng.randint(3, 9)))
+    number = rng.randint(1, 9999)
+    if kind == "price":
+        value = _amount(rng.randint(1, 150000), rng.random() < 0.5)
+        unit = rng.choice(("h", "kg", "kWh", "km", "mois", "item", "V", "pc", "ml", "lot"))
+        symbol = rng.choice(("USD", "CAD", "EUR", "GBP", "$", "€"))
+        amount = rng.choice((f"{symbol} {value}", f"{value} {symbol}", symbol + value))
+        tag = rng.choice(("net", "TTC", "HT", "incl.", "TVA", "Tax"))
+        return f"{amount} {tag} {rng.choice(('/', ':', '-', 'x', '+', '/'))} {rng.randint(1, 40)} {unit}"
+    if kind == "address":
+        place = rng.choice((
+            "de la Gare",
+            "du Marché",
+            "des Érables",
+            "d\u2019Azur",
+            "de l\u2019Est",
+            "Sainte-Croix",
+            "du Parc",
+        ))
+        start = rng.choice((f"{number} rue", f"{number} av.", "Café", "Hôtel", "Institut", "École", "Immeuble"))
+        end = rng.choice(("", "", " - entrée B", " - ét. 2", ", Québec", ", Rennes", ", Montréal"))
+        return f"{start} {place}{end}"
+    if kind == "url":
+        host = f"{name}.{rng.choice(('io', 'fr', 'test', 'example', 'org', 'net', 'com'))}"
+        port = rng.choice(("", f":{number}", f":{10 * rng.randint(3, 500)}"))
+        path = rng.choice((f"v{rng.randrange(15)}", "api", "go", "p"))
+        query = rng.choice((f"?key={name}", "?id=" + _token(rng, 3), "/" + str(number)))
+        return f"{rng.choice(('https://', 'http://', ''))}{host}{port}/{path}{query}"
+    return _command(rng, name, number, kind)
+
+
+def _command(rng, name, number, kind):
+    ext = rng.choice(("json", "py", "toml", "yaml", "txt", "log", "rs", "sh"))
+    quote = rng.choice(('"', "'"))
+    path = f"{rng.choice(['./', '../', '/tmp/', 'src/'])}{name}-{rng.randint(0, 9)}.{ext}"  # noqa: S108
+    quoted = f"{quote}{path}{quote}"
+    if kind == "code":
+        op = rng.choice(_OPS)
+        key = "".join(rng.choices(string.ascii_lowercase, k=rng.randint(3, 7)))
+        rhs = rng.choice((str(number), f"{quote}{key}{quote}", key, f"{key}({number})", "true"))
+        return rng.choice((
+            f"if ({name} {op} {rhs}) {{",
+            f"{name}[{number}] {op} {rhs};",
+            f"{name}.{key}({quoted})",
+            f"{name} --{key} {quoted}",
+            f"{{ {key}: {rhs}, {name}: {number} }}",
+            f"{name} {op} {rhs}",
+            f"{name}.map {{ {key}($0) }}",
+            f"{name} && {key} -i {number}",
+        ))
+    return rng.choice((
+        f"ERR_{number}: {name}({quoted})",
+        f"{path}:{number}: {rng.choice(('missing key', 'invalid type', 'unexpected EOF'))}",
+        f"[{name.upper()}] {path} -> {number}",
+        f"{name}_{number} = [{quoted}]",
+        f"$ {name} --file {path} -n {number}",
+        f"{name}[{number}] = {name}.get({quote}{_token(rng, 4)}{quote})",
+        f"if ({name}[{number}] == 0) return 1;",
+        f"log.warn({quote}status_{number}{quote})",
+        f"var {name} = {quote}{_token(rng, 4)}{quote}",
+    ))
+
+
+def _plate_frame(rng, width, height):
+    image = Image.new("L", (width, height), rng.randint(180, 255))
+    draw = ImageDraw.Draw(image)
+    draw.rounded_rectangle(
+        (0, 0, width - 1, height - 1), height // 10, outline=rng.randrange(90), width=max(1, height // 24)
+    )
+    band = round(rng.uniform(0.055, 0.095) * width)
+    for left in rng.choice(((0,), (0, width - band), (0, width - band), ())):
+        draw.rectangle((left, 1, left + band - 1, height - 2), rng.randint(18, 110))
+        for _ in range(4):
+            x, y = left + rng.randrange(band), rng.randrange(height)
+            draw.ellipse((x - 1, y - 1, x + 1, y + 1), 230)
+    if rng.random() < 0.7:
+        r = max(1, height // 25)
+        for x in (width // 4, 3 * width // 4):
+            y = rng.choice((height // 9, height * 8 // 9))
+            draw.ellipse((x - r, y - r, x + r, y + r), rng.randrange(135))
+    return image
 
 
 def _code(payload, size, kind):
@@ -64,6 +173,42 @@ def _icon(symbol):
     return image
 
 
+def _mark(rng, side):
+    # Procedural silhouettes, cutouts, toolbar controls and emblems.
+    im = Image.new("L", (96, 96), 255)
+    draw = ImageDraw.Draw(im)
+    tone, stroke = rng.randrange(96), rng.randint(4, 12)
+    kind = rng.randrange(10)
+    if kind == 0:
+        draw.ellipse((6, 6, 63, 63), outline=tone, width=stroke)
+        draw.line((55, 55, 90, 90), tone, stroke)
+    elif kind == 1:
+        for y in (18, 46, 74):
+            draw.line((4, y, 92, y), tone, stroke)
+            x = rng.randint(18, 78)
+            draw.ellipse((x - 10, y - 10, x + 10, y + 10), tone)
+    elif kind == 2:
+        draw.rounded_rectangle((5, 5, 90, 90), rng.randint(2, 42), outline=tone, width=stroke)
+        draw.line((22, 48, 42, 66, 74, 28), tone, stroke)
+    elif kind == 3:
+        draw.ellipse((2, 2, 94, 94), tone)
+        draw.polygon(((34, 24), (76, 48), (34, 72)), 255)
+    elif kind == 4:
+        for x in range(7, 90, 14):
+            y = rng.randrange(5, 43)
+            draw.rounded_rectangle((x, y, x + 8, 96 - y), 4, tone)
+    elif kind == 5:
+        for _ in range(rng.randint(2, 6)):
+            draw.polygon([(rng.randrange(96), rng.randrange(96)) for _ in range(4)], tone)
+        draw.ellipse((38, 38, 58, 58), 255)
+    else:
+        sides = rng.randint(3, 10)
+        start = rng.randrange(360)
+        for radius, color in ((46, tone), (rng.randint(12, 35), 255), (rng.randint(1, 20), tone)):
+            draw.regular_polygon((48, 48, radius), sides, start + rng.choice((0, 45)), color)
+    return im.resize((side, side), Image.Resampling.LANCZOS)
+
+
 def scene(records, seed, layout, language):
     rng = random.Random(seed)  # noqa: S311
     plan = Plan(1280, 1536, language, layout)
@@ -82,6 +227,70 @@ def scene(records, seed, layout, language):
         box = [x, y, x + bitmap.width, y + bitmap.height]
         plan.graphics.append((bitmap, {"kind": kind, "source_box": box, **info}))
         return len(plan.graphics) - 1
+
+    if layout in {"screen", "graphics", "equipment", "vehicle"}:
+        plan.width, plan.height = 960, 540
+        sans = [r for r in records if "Italic" not in r.path.name and "Serif" not in r.family] or records
+        body = rng.choice(sans)
+        if layout == "vehicle":
+            # Bodywork, light clusters, grille, trim and a variable plate recess.
+            shade = rng.randint(22, 225)
+            plan.marks += [(0, 0, 960, 540, shade), (0, 410, 960, 540, rng.randrange(82))]
+            for x in (0, 720):
+                plan.marks.extend((x, y, x + 240, y + 8, rng.randrange(256)) for y in range(84, 190, 10))
+            plan.marks.extend((0, y, 960, y + 4, rng.randrange(114)) for y in range(424, 523, 9))
+            graphic("logo", 440, 76, _mark(rng, 80))
+            two = rng.random() < 0.12
+            width = rng.randint(200, 414) if two else rng.randint(170, 580)
+            height = round(width / rng.uniform(1.95, 2.4) if two else width / rng.uniform(3.9, 5.1))
+            x, y = rng.randint(392, 568), rng.randint(286, 301)
+            left, top = x - width // 2, y - height // 2
+            plan.marks.append((left - 12, top - 9, left + width + 12, top + height + 13, rng.randrange(74)))
+            idx = graphic("plate", left, top, _plate_frame(rng, width, height))
+            text = identifier(rng, "plate")
+            rows = (
+                (text[:3], text[3:]) if two else (rng.choice(("", " ", "-")).join((text[:2], text[2:-2], text[-2:])),)
+            )
+            pitch = height / len(rows)
+            font = Face(body, round(pitch * 0.81), rng.choice((400, 500, 600, 700)), rng.random() * pitch * 0.09)
+            for i, value in enumerate(rows):
+                origin = left + width // 10, round(top + pitch * (i + 0.095))
+                plan.slots.append(Slot(value, *origin, round(0.8 * width), font, "plate", i, "center", region=idx))
+            return plan
+        if layout == "equipment":
+            plan.marks += [(0, 0, 960, 540, rng.randrange(150)), (42, 36, 918, 504, rng.randint(185, 255))]
+            graphic("logo", 76, 64, _mark(rng, 80))
+            brand = rng.choice(("AXIAL", "ORBIT", "VECTOR", "PULSE"))
+            label(brand + " " + _token(rng, 4), 458, 104, 550, 48, "title")
+            fields = (
+                "S/N " + identifier(rng, "serial"),
+                "MAC " + _mac(rng),
+                ("Entrée" if fr else "Input") + f" {rng.choice((5, 12, 24, 48))} V DC  /  {rng.randint(1, 8)} A",
+            )
+            for i, text in enumerate(fields):
+                label(text, 414, 206 + i * 71, 635, 35, "field")
+            label(identifier(rng, "url"), 416, 450, 640, 23, "url")
+            for y in (187, 289, 391):
+                graphic("icon", 773, y, _mark(rng, 72))
+        else:
+            mono = rng.choice([f for f in records if "Mono" in f.family or f.family == "Inconsolata"] or sans)
+            if rng.random() < 0.65:
+                plan.marks += [(0, 0, 960, 86, 232), (0, 84, 960, 86, 134)]
+            for x in range(40, 930, rng.randrange(82, 149)):
+                side = rng.randint(22, 58)
+                graphic("icon", x - side // 2, 43 - side // 2, _mark(rng, side))
+            plot, style = _chart(rng)
+            graphic("chart", 590, 142, plot.resize((332, 246)), style=style)
+            if layout == "screen":
+                for i in range(9):
+                    kind = rng.choice(("serial", "terminal", "terminal", "url"))
+                    text = identifier(rng, kind)
+                    font = Face(mono, rng.randint(17, 26), 400)
+                    plan.slots.append(Slot(text, 32, 111 + i * 46, 515, font, kind, i))
+                label("Trafic" if fr else "Traffic", 756, 113, 320, 22, "caption")
+                for j in range(5):
+                    label(f"{8 + j}:00", 610 + j * 72, 408, 64, 15, "tick")
+        return plan
 
     def plate(x, y, face, scale=1, angle=0, mirror=False):
         frame = Image.new("L", (498, 153), 255)

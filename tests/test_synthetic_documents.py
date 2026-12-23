@@ -227,9 +227,10 @@ def _check_mixed(base, train, fonts, held, engine):
     root = base.parents[1]
     scenes, target, bundle = root / "scenes", root / "mixed", root / "cpu"
     render = [f"--font-dir={fonts}", f"--held-out={held}", "--renderers=rust"]
-    args = [*render, "--pages=3", f"--output={scenes}"]
-    exporter.main(exporter.get_parser().parse_args([*args, "--layouts", "labels", "margin", "plates"]))
-    assert audit(scenes / "pages.jsonl")["sources"] == 3
+    layouts = ["labels", "margin", "plates", "screen", "graphics", "vehicle", "equipment"]
+    args = [*render, f"--pages={len(layouts)}", f"--output={scenes}", "--layouts", *layouts]
+    exporter.main(exporter.get_parser().parse_args(args))
+    assert audit(scenes / "pages.jsonl")["sources"] == len(layouts)
     common = [f"--documents={train}", f"--scenes={scenes / 'pages.jsonl'}", "--threads=1"]
     steps = [f"--font-dir={fonts}", "--detector-steps=2", "--direction-steps=2"]
     train_mixed.main(train_mixed.get_parser().parse_args([str(base), *common, *steps, f"--output-dir={target}"]))
@@ -272,16 +273,23 @@ def _check_mixed(base, train, fonts, held, engine):
         assert changed
         assert all(k.startswith(("base.1.decoder", "base.1.bridge", "base.1.classifier")) for k in changed)
         assert isinstance(tuned.reader, ReceiptReader)
-        assert sum(tuned.metadata["parameters"].values()) < 350000
         torch.testing.assert_close(tuned.reader.base.state_dict(), extended.reader.state_dict(), rtol=0, atol=0)
-        cpu = _check_export(tuned, final, root / "cpu-receipt")
+        daily = root / "fields"
+        args = [str(final / "ocr.pth"), *common, f"--font-dir={fonts}", f"--output-dir={daily}"]
+        train_mixed.main(train_mixed.get_parser().parse_args([*args, "--code-steps=1", "--field-steps=2"]))
+        _check_profiles(extended, (tuned, final, 1), (DocumentOCR(daily / "ocr.pth"), daily, 3))
+
+
+def _check_profiles(extended, *models):
+    for tuned, folder, count in models:
+        assert sum(tuned.metadata["parameters"].values()) < 350000
+        cpu = _check_export(tuned, folder, folder / "onnx")
         x = {"images": np.ones((1, 1, 32, 96), np.float32), "lengths": np.array([24], np.int64)}
         (original,) = extended._run("reader", **x)
-        for enabled in (0, 1):
-            profile = np.array([enabled], np.float32)
+        for profile in np.eye(count + 1, dtype=np.float32)[:, :count]:
             (out,) = cpu._run("reader", **x, profile=profile)
             np.testing.assert_allclose(out, tuned._run("reader", **x, profile=profile)[0], atol=1e-4)
-            assert np.allclose(out, original, atol=1e-5) == (not enabled)
+            assert np.allclose(out, original, atol=1e-5) == (not profile.any())
 
 
 def _check_export(mixed, target, bundle):

@@ -136,7 +136,7 @@ def markdown(lines, *, body_only=False):
     return "\n\n".join(blocks)
 
 
-def _skew(pixels, threads):
+def _skew(pixels, threads, field):
     # Collapse the page to narrow strips before searching for the angle. A
     # vertical shear preserves row sums for small angles. Score each half of
     # the page separately so two columns need not share a baseline.
@@ -160,7 +160,7 @@ def _skew(pixels, threads):
 
     center = max(range(-6, 7), key=lambda k: score(k / 2)) * 4
     best, angle = max((score(k / 8), k / 8) for k in range(max(-24, center - 4), min(24, center + 4) + 1))
-    return angle if best > 1.015 * score(0) else 0
+    return angle if best > (1.05 if field else 1.015) * score(0) else 0
 
 
 def _sheet(pixels, threads):
@@ -183,7 +183,7 @@ def _sheet(pixels, threads):
     return perspective((0.02 + 0.96 * corners) * dims, np.float32(points) * dims)
 
 
-def _contrast(image):
+def _contrast(image, *, field=False):
     """Prepare ink for page correction and line detection.
 
     Returns:
@@ -227,7 +227,8 @@ def _contrast(image):
 
     # A narrow slip can have more table than paper in the frame.
     edge = sample[0, 0]
-    if span >= 120 and np.all(abs(sample[[0, 48, 48, 95], [48, 0, 95, 48]] - edge) < 12):
+    uniform = span >= 120 and np.all(abs(sample[[0, 48, 48, 95], [48, 0, 95, 48]] - edge) < 12)
+    if uniform:
         center = sample[32:64, 32:64]
         if np.mean(abs(center - (255 if edge < 128 else 0)) < 6) > 0.8:
             ink, bg = np.percentile(center, [1, 50], method="inverted_cdf")
@@ -237,7 +238,9 @@ def _contrast(image):
 
     faint = span < limit
     light, dark = (peaks(sample), peaks(-sample)) if faint or paper < 130 else (0, 0)
-    inverse = light > 2 * dark + 5 or (flat and light >= dark and high - paper > 2 * (paper - low))
+    inverse = light > 2 * dark + 5 or (
+        ((flat and light >= dark) or (field and uniform)) and high - paper > 2 * (paper - low)
+    )
     if inverse or faint or channel is not None:
         if inverse:
             gray = ImageOps.invert(gray)
@@ -296,13 +299,13 @@ def _local_paper(image):
     return Image.fromarray(pixels)
 
 
-def deskew(image, threads=4):
+def deskew(image, threads=4, *, field=False):
     pixels = np.asarray(image)
-    inverse = _sheet(pixels, threads)
+    inverse = None if field else _sheet(pixels, threads)
     if inverse is not None:
         upright = warp(pixels, inverse, image.size, border=255, cubic=True, threads=threads)
         return Image.fromarray(upright), inverse
-    angle = _skew(pixels, threads)
+    angle = _skew(pixels, threads, field)
     if not angle:
         return image, None
     inverse = invert(rotation(image.size, angle))
@@ -502,11 +505,11 @@ def _runtime():
 class CompactOCR:
     """Read printed pages with ONNX Runtime and no training dependencies."""
 
-    def __init__(self, directory, *, scan=False, threads=1, receipt=False):
+    def __init__(self, directory, *, scan=False, threads=1, receipt=False, field=False):
         ort = _runtime()
         directory = Path(directory)
         self.metadata = json.loads((directory / "metadata.json").read_text(encoding="utf-8"))
-        if self.metadata.get("format") not in {2, 3, 4, 5} or tuple(self.metadata.get("roles", ())) not in {
+        if self.metadata.get("format") not in {2, 3, 4, 5, 6} or tuple(self.metadata.get("roles", ())) not in {
             ROLES,
             PRINT_ROLES,
         }:
@@ -516,6 +519,7 @@ class CompactOCR:
         self.threads = threads
         self.scan = scan
         self.receipt = receipt
+        self.field = field
         self.multiple = 4
         options = ort.SessionOptions()
         options.add_session_config_entry("session.use_env_allocators", "1")
@@ -532,7 +536,7 @@ class CompactOCR:
             if name == "detector" and len(model.get_outputs()) != min(3, self.metadata["format"] - 1):
                 raise ValueError("detector outputs do not match metadata.json")
             if name == "reader" and ("profile" in {i.name for i in model.get_inputs()}) != (
-                self.metadata["format"] == 5
+                self.metadata["format"] >= 5
             ):
                 raise ValueError("reader inputs do not match metadata.json")
             setattr(self, name, model)
@@ -541,6 +545,10 @@ class CompactOCR:
         return getattr(self, name).run(None, inputs)
 
     def recognize(self, image, boxes, batch_size=16, *, quads=None, min_confidence=0):
+        labels = self._recognize(image, boxes, batch_size, quads)
+        return [t if score >= (min_confidence or 0) else "" for t, score in labels]
+
+    def _recognize(self, image, boxes, batch_size=16, quads=None):
         if batch_size <= 0:
             raise ValueError("batch size must be positive")
         if isinstance(image, Image.Image):
@@ -557,12 +565,16 @@ class CompactOCR:
                 raise ValueError("line box must overlap the image")
             return pixels
 
-        crops = [fit(ink(crop(i, b), scan=self.scan))[0] for i, b in enumerate(boxes)]
-        return [text if score >= (min_confidence or 0) else "" for text, score in self._read(crops, batch_size)]
+        crops = [
+            fit(ink(crop(i, b), scan=self.scan), occupancy=0.81 if self.field else 0.86)[0] for i, b in enumerate(boxes)
+        ]
+        return self._read(crops, batch_size)
 
-    def _read(self, crops, batch_size):
+    def _read(self, crops, batch_size, *, plate=False):
         alphabet = self.metadata["alphabet"]
-        options = {"profile": np.array([self.receipt], np.float32)} if self.metadata["format"] == 5 else {}
+        version = self.metadata["format"]
+        profile = [self.receipt, self.field and not plate, plate] if version == 6 else [self.receipt]
+        options = {"profile": np.float32(profile)} if version >= 5 else {}
         order = sorted(range(len(crops)), key=lambda i: crops[i].shape[1])
         texts = [("", 0.0)] * len(crops)
         for start in range(0, len(order), batch_size):
@@ -598,25 +610,82 @@ class CompactOCR:
     def _detect(self, gray, inverse, *, narrow=False, clear=False):
         minimum = 640 if narrow and clear else 704
         edge = min(1152, max(minimum, 448 * max(gray.shape) // min(gray.shape))) if self.receipt else 1536
+        size = gray.shape[::-1]
+        aspect = size[0] / size[1]
+        if self.field:
+            edge = 768 if aspect < 2 else min(768, max(256, size[0])) if 3.7 <= aspect <= 5.5 else 400
         a, (prediction, *other) = self._maps(gray, edge)
+        scenes = len(other) > 1 and other[1].shape[1] == 4
+        if self.field and aspect < 2 and scenes and (other[1][0, 3] > 0).mean() > 0.125:
+            a, (prediction, *other) = self._maps(gray, 400)
         h, w = a.shape
         # Mask the padded fringe so the three planes stay contiguous.
         out = prediction[0]
         out[0, h:] = out[0, :, w:] = -np.inf
-        normal = decode_boxes(out[0], out[1:], gray.shape[::-1], valid=(h, w), receipt=narrow, clear=clear)
+        normal = decode_boxes(out[0], out[1:], size, valid=(h, w), receipt=narrow, clear=clear)
         if not other:
-            return normal, None, []
+            return normal, None, [], None
         extra = other[0][0]
         extra[0, (h + 1) // 2 :] = extra[0, :, (w + 1) // 2 :] = -np.inf
-        scale = np.array(gray.shape[::-1]) / (w, h)
+        scale = np.array(size) / (w, h)
         codes = []
         if len(other) > 1:
-            codes = locate_codes(other[1][0], a, gray.shape[::-1], inverse)
+            codes = locate_codes(other[1][0], a, size, inverse)
             # Upsampling small photos can blur wide bars. Keep the original text maps.
-            if not codes and max(gray.shape) <= 768:
+            if not self.field and not codes and max(gray.shape) <= 768:
                 small, (_, _, symbols) = self._maps(gray, 320)
-                codes = locate_codes(symbols[0], small, gray.shape[::-1], inverse)
-        return normal, (extra, scale), codes
+                codes = locate_codes(symbols[0], small, size, inverse)
+        art = other[1][0, 2:] if scenes and not self.receipt else None
+        return normal, (extra, scale), codes, art
+
+    def _scene(self, lines, gray, art, scale):
+        graphic, plate = art
+        words = [sum(map(str.isalnum, line.text)) >= 3 for line in lines]
+        dense = sum(words) >= 2
+        if lines:
+            boxes = np.asarray([line.box for line in lines], np.float32).reshape(-1, 2, 2)
+            samples = np.mgrid[-1:2, -1:2].reshape(2, 9).T / 3
+            coords = boxes.mean(1, keepdims=True) + samples * np.diff(boxes, axis=1)
+            x, y = np.moveaxis((coords / scale).astype(int).clip(0, np.array(graphic.shape[::-1]) - 1), 2, 0)
+            scores = graphic[y, x].max(1)
+            lines = [
+                line
+                for line, score, word in zip(lines, scores, words, strict=True)
+                if score <= (3.5 if dense else -0.5) or (len(line.text) > 1 or line.text.isalnum() if dense else word)
+            ]
+        if dense or any(sum(map(str.islower, line.text)) >= 4 for line in lines):
+            return lines
+        quads = list(_registration_boxes(plate, scale, gray.shape[::-1], self.field))
+
+        def crop(q):
+            a = rectified_strip(gray, q, (160, 32))
+            lo, hi = float(a.min()), float(a.max())
+            pixels = a - lo if 2 * np.median(a) < lo + hi else hi - a
+            return np.rint(pixels * (255 / max(1, hi - lo))).astype(np.uint8)
+
+        results = self._read([crop(q) for q in quads], 16, plate=True)
+        for q, (text, score) in zip(quads, results, strict=True):
+            valid = text.isascii() and text.isalnum() and text.isupper() and any(map(str.isdigit, text))
+            if valid and 5 <= len(text) <= 9 and score >= 0.84:
+                lines = _outside_codes(lines, [{"quad": q}], None)
+                lines.append(
+                    OrientedLine(text, bounds(q, gray.shape[::-1]), "plate", quad=tuple(map(tuple, q.tolist())))
+                )
+        return lines
+
+    def _single(self, gray, art):
+        if gray.shape[1] <= gray.shape[0] or (art is not None and (art[0] > 0).mean() >= 0.1):
+            return None
+        data, box = native.ink_bounds(gray.tobytes(), gray.shape[::-1], True)
+        w, h = box[2] - box[0], box[3] - box[1]
+        central = box[0] <= gray.shape[1] / 4 and box[2] >= 0.75 * gray.shape[1]
+        if central and w >= 4 * h and abs(box[1] + box[3] - gray.shape[0]) < h < 0.8 * gray.shape[0]:
+            a = np.frombuffer(data, np.uint8).reshape(h, w)
+            if (a[h // 4 : 3 * h // 4] > 85).any(1).all():
+                text, score = self._read([fit(a, occupancy=0.81)[0]], 1)[0]
+                if score > 0.85 and len(text) >= 4 and sum(map(str.isalnum, text)) >= 3:
+                    return text, tuple(box)
+        return None
 
     def _layout(self, features):
         # Bound intermediate feature maps on dense pages. Interleave the
@@ -647,12 +716,15 @@ class CompactOCR:
             Ordered OCR lines and a list of code regions in original image coordinates.
             Earlier checkpoints return an empty region list.
         """
-        image = _contrast(image)
-        source, inverse = deskew(image, self.threads) if self.scan else (image, None)
+        image = _contrast(image, field=self.field)
+        source, inverse = deskew(image, self.threads, field=self.field) if self.scan or self.field else (image, None)
         narrow = self.receipt and bool(self.metadata.get("register"))
         image = _local_paper(source) if narrow else source
         gray = np.asarray(image)
-        boxes, extra, codes = self._detect(gray, inverse, narrow=narrow, clear=image is source)
+        boxes, extra, codes, art = self._detect(gray, inverse, narrow=narrow, clear=image is source)
+        if self.field and not codes and (single := self._single(gray, art)):
+            text, box = single
+            return [Line(text, original_box(box, inverse, image.size) if inverse is not None else box, "body")], []
         boxes = merge_fragments(gray, boxes)
         columns = None if self.receipt else _columns(boxes, image.height)
         split = [part for box in boxes for part in _fields(gray, box)] if narrow else columns
@@ -666,9 +738,13 @@ class CompactOCR:
                 *extra,
                 lambda x: self._run("direction", images=x)[0],
                 lambda pixels: self._read([fit(a)[0] for a in pixels], 16),
+                field=self.field,
             )
-        texts = self.recognize(gray, boxes, min_confidence=0.92 if scene else 0.7)
-        lines = [Line(t, b, "") for b, t in zip(boxes, texts, strict=True) if t]
+        scored = [(Line(t, b, ""), p) for b, (t, p) in zip(boxes, self._recognize(gray, boxes), strict=True) if t]
+        lines = [line for line, p in scored if p >= (0.92 if scene else 0.7)]
+        if codes and self.metadata["format"] == 6:
+            reliable = [line for line, p in scored if p > 0.85 and sum(map(str.isalnum, line.text)) >= 3]
+            codes = [c for c in codes if len(_outside_codes(reliable, [c], inverse)) == len(reliable)]
         rotated = [OrientedLine(t, bounds(q, image.size), "body", quad=tuple(map(tuple, q))) for t, q in additions]
         lines = _outside_codes(lines, codes, inverse)
         rotated = _outside_codes(rotated, codes, inverse)
@@ -677,9 +753,11 @@ class CompactOCR:
             rotated.extend(line for line in lines if sum(map(str.isalnum, line.text)) >= 2)
             lines = []
         ordered = self._order(lines, rotated, image.size, columns=columns is not None and not rotated)
-        if not rotated:
-            if inverse is None:
-                return ordered, codes
+        if art is not None:
+            ordered = self._scene(ordered, gray, art, 8 * extra[1])
+        if inverse is None and (art is not None or not rotated):
+            return ordered, codes
+        if not rotated and art is None:
             return [replace(line, box=original_box(line.box, inverse, image.size)) for line in ordered], codes
         mapped = []
         for line in ordered:
@@ -744,7 +822,30 @@ class CompactOCR:
         return order_lines(labeled, scores) + margin
 
 
-def _code_edges(gray, x, y, qr):
+def _registration_boxes(plane, scale, size, field):
+    if field and 3.7 <= size[0] / size[1] <= 5.5 and plane.max() > 0:
+        yield np.array([[0, 0], [size[0], 0], size, [0, size[1]]])
+        return
+    active = np.flatnonzero(plane >= 0).astype(np.int32)
+    for group in native.components(active, plane.shape[::-1]):
+        if len(group) < 24:
+            continue
+        scores = plane.ravel()[group]
+        close = field and len(group) * 6 > plane.size
+        if scores.max() < (2 if field else 4) or scores.mean() < (1.15 if close else 2.1):
+            continue
+        points = np.column_stack(np.divmod(group, plane.shape[1])[::-1]) + 0.5
+        center = points.mean(0)
+        x, y = (points - center).T
+        slope = (x @ y) / max(0.001, x @ x)
+        w, h = np.sqrt(12 * np.array([x.var(), (y - slope * x).var()]) + 1)
+        if 2.45 <= w / h <= 6.4 and abs(slope) < 0.4 and len(group) > 0.83 * w * h:
+            center[1] -= 0.04 * h
+            u, v = np.array([1, slope]) * (0.51 * w), np.array([0, 0.50 * h])
+            yield (center + np.array([-u - v, u - v, u + v, v - u])) * scale
+
+
+def _code_edges(gray, x, y, qr, side):
     # Double the gradient angle so opposite edges vote together, then
     # double it again to check the two perpendicular axes of a QR grid.
     h, w = gray.shape
@@ -757,13 +858,18 @@ def _code_edges(gray, x, y, qr):
     energy = dx * dx + dy * dy
     total = energy.sum()
     u, v = dx * dx - dy * dy, 2 * dx * dy
-    aligned = np.hypot(u.sum(), v.sum())
+    axis = u.sum() + 1j * v.sum()
+    aligned = abs(axis)
     if not qr:
-        return aligned > 0.75 * total
+        # The gradient across the bars must run along the longer edge.
+        return aligned > 0.75 * total and (side is None or (axis * complex(*side).conjugate() ** 2).real > 0)
     if not total or aligned > 0.45 * total:
         return False
+    grid = abs(((u + 1j * v) ** 2 / (energy + 1)).sum())
+    if side is not None and len(x) < 0.6 * (side @ side):
+        return grid > 0.3 * total + aligned
     # The module grid can be finer than the sampling step on small symbols.
-    return len(x) < 36 or abs(((u + 1j * v) ** 2 / (energy + 1)).sum()) > 0.3 * total
+    return len(x) < 36 or grid > 0.3 * total
 
 
 def locate_codes(maps, gray, size, inverse=None):
@@ -774,32 +880,36 @@ def locate_codes(maps, gray, size, inverse=None):
     normals = np.stack((-axes[1], axes[0]))
     scale = 8 * np.array(size) / gray.shape[::-1]
     codes = []
-    for kind, plane in zip(("barcode", "qr"), maps, strict=True):
+    fine = len(maps) == 4 and max(size) > 768 and max(gray.shape) == 1536
+    cells, peak = (8, 5.5) if fine else (12, 6.5)
+    for kind, plane in zip(("barcode", "qr"), maps[:2], strict=True):
         qr = kind == "qr"
         active = np.flatnonzero(plane >= -1).astype(np.int32)
         for group in native.components(active, plane.shape[::-1]):
-            if len(group) < 12:
+            if len(group) < cells:
                 continue
             scores = plane.ravel()[group]
-            # A few letters can resemble a small symbol. Require stronger evidence.
-            minimum = 4.5 if len(group) < 64 else (2.5 if qr else 3)
-            if scores.max() < 6.5 or scores.mean() < minimum:
-                continue
             # Weak cells bridge damage. Fit the outline to the stronger cells.
             ids = np.asarray(group)[scores >= 0]
-            if len(ids) < 12:
+            if len(ids) < cells or scores.max() < peak:
                 continue
             y, x = np.divmod(ids, plane.shape[1])
-            if not _code_edges(gray, x, y, qr):
-                continue
             points = np.column_stack((x, y)) + 0.5
             u, v = points @ axes, points @ normals
             w, h = np.ptp(u, axis=0) + 1, np.ptp(v, axis=0) + 1
             i = (w * h).argmin()
             width, height = w[i], h[i]
+            compact = fine and (not qr or len(group) <= 16) and len(ids) > 0.8 * width * height
+            if scores.mean() < (4.5 if len(group) < 64 and not compact else 2.5 if qr else 3):
+                continue
+            if len(maps) == 4 and not qr and max(width, height) < 1.4 * min(width, height):
+                continue
             if len(ids) < 0.5 * width * height or max(width, height) > (1.9 if qr else 10) * min(width, height):
                 continue
             a, b = axes[:, i], normals[:, i]
+            side = a * width if width > height else b * height
+            if not _code_edges(gray, x, y, qr, side if len(maps) == 4 else None):
+                continue
             center = a * (u[:, i].min() + u[:, i].max()) / 2 + b * (v[:, i].min() + v[:, i].max()) / 2
             # Include a border of paper around the QR modules.
             if qr:
@@ -820,7 +930,9 @@ def main():
     parser.add_argument("image", type=Path)
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--scan", action="store_true", help="correct paper shading, mild tilt and page perspective")
-    parser.add_argument(
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--field", action="store_true", help="read a selected label or short block at a smaller scale")
+    mode.add_argument(
         "--receipt", action="store_true", help="use receipt scale and thermal print corrections when available"
     )
     parser.add_argument(
@@ -832,17 +944,18 @@ def main():
     args = parser.parse_args()
     if args.threads <= 0:
         parser.error("--threads must be positive")
+    options = {"scan": args.scan, "receipt": args.receipt, "field": args.field}
     if args.checkpoint.is_dir():
         if args.device != "cpu":
             parser.error("the ONNX bundle uses CPU inference")
-        ocr = CompactOCR(args.checkpoint, threads=args.threads, scan=args.scan, receipt=args.receipt)
+        ocr = CompactOCR(args.checkpoint, threads=args.threads, **options)
     else:
         import torch  # noqa: PLC0415
 
         from references.recognition.ocr import DocumentOCR  # noqa: PLC0415
 
         torch.set_num_threads(args.threads)
-        ocr = DocumentOCR(args.checkpoint, args.device, scan=args.scan, receipt=args.receipt)
+        ocr = DocumentOCR(args.checkpoint, args.device, **options)
     if args.codes and ocr.metadata["format"] < 4:
         parser.error("--codes requires a checkpoint with a trained code head (format 4 or later)")
     with Image.open(args.image) as image:

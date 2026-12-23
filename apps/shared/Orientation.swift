@@ -16,8 +16,8 @@ extension OCR {
         var down: Vec { normalize(y) }
         var origin: Vec { center - x - y }
 
-        func sample(_ page: [UInt8], _ stride: Int) -> (data: [UInt8], width: Int) {
-            let w = max(1, Int(width.rounded())), h = max(1, Int(height.rounded()))
+        func sample(_ page: [UInt8], _ stride: Int, size: (Int, Int)? = nil) -> (data: [UInt8], width: Int) {
+            let (w, h) = size ?? (max(1, Int(width.rounded())), max(1, Int(height.rounded())))
             let dx = x * (2 / Double(w)), dy = y * (2 / Double(h))
             let start = origin + (dx + dy - 1) * 0.5
             let rows = page.count / stride
@@ -302,11 +302,11 @@ extension OCR {
         if mixed {
             // Check weak flips against the upright reading before discarding it.
             let weak = lines.indices.filter {
-                lines[$0].flip != 0 && lines[$0].evidence < 1 && (results[$0]?.confidence ?? 0) < 0.92
+                lines[$0].flip != 0 && (field || (lines[$0].evidence < 1 && (results[$0]?.confidence ?? 0) < 0.92))
             }
             let direct = try await read(weak.map { lines[$0].prepared(0) })
             for (i, candidate) in zip(weak, direct) {
-                if let candidate, candidate.text.count > 1, candidate.confidence > (results[i]?.confidence ?? 0) + 0.08 { results[i] = candidate }
+                if let candidate, candidate.text.count > 1, candidate.confidence > (results[i]?.confidence ?? 0) + (field ? 0 : 0.08) { results[i] = candidate }
             }
             extras = results.compactMap { $0 }.filter { $0.confidence >= 0.7 }
         } else if !uncertain.isEmpty {

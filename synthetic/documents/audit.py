@@ -23,7 +23,9 @@ from .corpus import document
 
 def check_geometry(row):
     lines = row["lines"]
-    source = np.array([item["source_box"] for item in lines])
+    if bool(lines) == (row["document_type"] == "graphics"):
+        raise ValueError("expected text on all layouts except graphics")
+    source = np.array([item["source_box"] for item in lines]).reshape(-1, 4)
     # Lines in separate columns may share a baseline but must never share ink.
     x, y, r, b = source.T
     if np.any((r <= x) | (b <= y)):
@@ -42,6 +44,10 @@ def check_geometry(row):
                 raise ValueError("orientation disagrees with source corners")
         if "region" in line and not 0 <= line["region"] < len(row.get("regions", ())):
             raise ValueError("unknown parent region")
+        if row["document_type"] == "vehicle" and (
+            "region" not in line or row["regions"][line["region"]]["kind"] != "plate"
+        ):
+            raise ValueError("vehicle text must belong to a plate")
     if not np.allclose(source, np.hstack([wanted.min(1), wanted.max(1)]), atol=0.01, rtol=0):
         raise ValueError("source boxes disagree with line corners")
     # Oblique parallel labels can have overlapping enclosing boxes.
@@ -51,14 +57,14 @@ def check_geometry(row):
         a, b = p @ axes, q @ axes
         if np.all(np.minimum(a.max(0), b.max(0)) > np.maximum(a.min(0), b.min(0)) + 1e-5):
             raise ValueError("overlapping source lines")
-    quads = np.asarray([item["quad"] for item in lines])
+    quads = np.asarray([item["quad"] for item in lines]).reshape(-1, 4, 2)
     inverse = np.linalg.inv(row["transform"])
     original = project(quads, inverse)
     if not np.allclose(original, wanted, atol=0.01, rtol=0):
         raise ValueError("line corners disagree with page transform")
     if np.any(quads < 0) or np.any(quads > [row["width"], row["height"]]):
         raise ValueError("line outside captured image")
-    boxes = np.array([item["bbox"] for item in lines])
+    boxes = np.array([item["bbox"] for item in lines]).reshape(-1, 4)
     if not np.allclose(boxes, np.hstack([quads.min(1), quads.max(1)]), rtol=0, atol=0.01):
         raise ValueError("line boxes disagree with projected corners")
     for region in row.get("regions", ()):
@@ -130,7 +136,7 @@ def audit(path):
             check_text(row, recipe["configuration"]["detail"])
             stats["pages"] += 1
             # Only the rectified height is needed. Avoid warping every text crop.
-            q = np.asarray(page.quads, np.float32)
+            q = np.asarray(page.quads, np.float32).reshape(-1, 4, 2)
             sides = np.linalg.norm(q[:, :2] - q[:, 3:1:-1], axis=2)
             small = np.rint(sides.mean(1)) <= 18
             for line, tiny in zip(lines, small.tolist(), strict=True):
