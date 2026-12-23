@@ -44,7 +44,7 @@ def pack_reader(reader, threshold):
     """Run compatible base and low-rank projections in one convolution.
 
     Returns:
-        An inference copy with both recognition profiles.
+        An inference copy with all recognition profiles.
     """
     reader = deepcopy(reader)
     base = reader.base
@@ -53,10 +53,17 @@ def pack_reader(reader, threshold):
     def pack(conv):
         correction = next(layers)
         down = correction.down
-        # Core ML quantizes whole tensors. Only join filters if their precision stays unchanged.
+        plate = getattr(correction, "plate", None)
+        if plate and correction.up.weight.numel() + plate.up.weight.numel() < threshold:
+            correction.register_buffer("joint", torch.cat((correction.up.weight, plate.up.weight), 1))
+        # Preserve the quantization decision for the existing print and receipt filters.
         n, m = conv.weight.numel(), down.weight.numel()
         if n + m >= threshold and min(n, m) < threshold:
             return conv
+        if plate:
+            down.weight = torch.nn.Parameter(torch.cat((down.weight, plate.down.weight)))
+            down.out_channels += plate.down.out_channels
+            plate.down = None
         conv.weight = torch.nn.Parameter(torch.cat((conv.weight, down.weight)))
         conv.bias = torch.nn.Parameter(torch.nn.functional.pad(conv.bias, (0, down.out_channels)))
         conv.out_channels += down.out_channels
@@ -92,7 +99,7 @@ def export(checkpoint: Path, output: Path) -> None:
         def convert(name, inputs, outputs, examples):
             model = getattr(net, name)
             threshold = 512
-            deployed = pack_reader(model, threshold) if name == "reader" and version == 5 else model
+            deployed = pack_reader(model, threshold) if name == "reader" and version >= 5 else model
             traced = torch.jit.trace(deployed, examples[0], check_trace=False)
             program = ct.convert(
                 traced,
@@ -137,21 +144,25 @@ def export(checkpoint: Path, output: Path) -> None:
                 ["logits"],
                 [(torch.rand(n, 1, 16, 96, generator=rng),) for n in (16, 1, 53)],
             )
+        profiles = 3 if version == 6 else int(version == 5)
+        lengths = [[128], [93, 80, 40]]
+        if version == 6:
+            lengths += [[40], [46, 31]]
         convert(
             "reader",
             [
                 ct.TensorType("images", shape=(batch, 1, 32, ct.RangeDim(4, 4104, default=512))),
                 ct.TensorType("lengths", shape=(batch,), dtype=np.int32),
-                *([ct.TensorType("profile", shape=(1,), dtype=np.float32)] if version == 5 else []),
+                *([ct.TensorType("profile", shape=(profiles,), dtype=np.float32)] if profiles else []),
             ],
             ["logp"],
             [
                 (
-                    torch.rand(len(lengths), 1, 32, lengths[0] * 4, generator=rng) * 2 - 1,
-                    torch.tensor(lengths, dtype=torch.int32),
-                    *((torch.tensor([float(len(lengths) == 1)]),) if version == 5 else ()),
+                    torch.rand(len(row), 1, 32, row[0] * 4, generator=rng) * 2 - 1,
+                    torch.tensor(row, dtype=torch.int32),
+                    *((torch.eye(profiles + 1)[i, :profiles],) if profiles else ()),
                 )
-                for lengths in [[128], [93, 80, 40]]
+                for i, row in enumerate(lengths)
             ],
         )
         convert(

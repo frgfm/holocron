@@ -17,12 +17,14 @@ from synthetic.imaging import inverse, perspective, warp
 _CORNERS = np.array([[0, 1, 2, 3], [1, 0, 3, 2], [3, 2, 1, 0], [2, 3, 0, 1]])
 
 
-def rectified_strip(image, quad):
+def rectified_strip(image, quad, output=None):
     # Keep array inputs as arrays so many crops can share the same page pixels.
     points = np.array(quad, np.float32)
     sides = np.linalg.norm(points - points[[3, 0, 1, 2]], axis=1)
     w = max(1, round(float((sides[1] + sides[3]) / 2)))
     h = max(1, round(float((sides[0] + sides[2]) / 2)))
+    if output:
+        w, h = output
     # Clip before cropping. Pillow fills out-of-page pixels with black.
     pil = isinstance(image, Image.Image)
     size = image.size if pil else image.shape[::-1]
@@ -230,7 +232,7 @@ def _reconcile(quads, boxes):
     return q[keep]
 
 
-def select(image, boxes, out, scale, model, read):
+def select(image, boxes, out, scale, model, read, *, field=False, with_scores=False):
     quads = _reconcile(join(image, list(regions(out, scale))), boxes)
     lines = orient([strip(image, q, extend=True) for q in quads], model)
     # Vertical rules and paper folds can look like text. Ask the reader to
@@ -266,7 +268,7 @@ def select(image, boxes, out, scale, model, read):
         if small or (n >= max(3, 0.72 * a.shape[1] / a.shape[0]) and len(set(text.replace(" ", ""))) >= 3):
             support.append(q)
             if abs(q[1, 1] - q[0, 1]) > max(0.6 * a.shape[1], 2.5 * a.shape[0]):
-                side.append((text, q))
+                side.append((readings[i], q))
             elif n >= 5 and confidence > 0.92 and scores[:4].argmax():
                 uncertain.append(i)
     # One row of slanted tick labels should not change how the document's
@@ -281,23 +283,25 @@ def select(image, boxes, out, scale, model, read):
         unsure = {
             i: int(s[:4].argmax())
             for i, (_, _, s) in enumerate(lines)
-            if readings[i][1] < 0.92 and 0 < s[:4].max() - s[0] < 1
+            if s[:4].argmax() and (field or (readings[i][1] < 0.92 and 0 < s[:4].max() - s[0] < 1))
         }
         direct = read([_flip(lines[i][0], f) for i, f in unsure.items()]) if unsure else []
         for (i, f), (text, score) in zip(unsure.items(), direct, strict=True):
-            if len(text) > 1 and score > readings[i][1] + 0.08:
+            if len(text) > 1 and score > readings[i][1] + (0 if field else 0.08):
                 readings[i] = text, score
                 lines[i] = lines[i][0], lines[i][1][_CORNERS[f]], lines[i][2]
-        alternate = [(t, lines[i][1]) for i, (t, p) in readings.items() if p >= 0.7]
+        alternate = [(r, lines[i][1]) for i, r in readings.items() if r[1] >= 0.7]
     else:
         # A column of separate amounts can resemble sideways glyphs.
-        alternate = [(t, q) for t, q in side if sum(map(str.isalnum, t)) >= 5 and any(len(w) >= 3 for w in t.split())]
+        alternate = [
+            (r, q) for r, q in side if sum(map(str.isalnum, r[0])) >= 5 and any(len(w) >= 3 for w in r[0].split())
+        ]
     if not scene and uncertain:
         # Reject faint mirrored ink showing through from the back of a page.
         contrast = np.ptp(np.percentile(np.asarray(image)[::8, ::8], [1, 99]))
         original = [_flip(lines[i][0], int(lines[i][2][:4].argmax())) for i in uncertain]
         alternate.extend(
-            (readings[i][0], lines[i][1])
+            (readings[i], lines[i][1])
             for i, (_, score) in zip(uncertain, read(original), strict=True)
             if readings[i][1] > score + 0.08
             and np.ptp(np.percentile(rectified_strip(image, lines[i][1]), [10, 90])) >= 0.5 * contrast
@@ -309,6 +313,8 @@ def select(image, boxes, out, scale, model, read):
         axes = q[[1, 3]] - q[0]
         uv = (centers - q.mean(0)) @ axes.T / (axes * axes).sum(1)
         keep &= (abs(uv) > 0.62).any(1)
+    if not with_scores:
+        alternate = [(t, q) for (t, _), q in alternate]
     return [b for b, k in zip(boxes, keep, strict=True) if k], alternate, scene
 
 

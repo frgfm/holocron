@@ -24,11 +24,9 @@ Omit `--receipt` for ordinary pages. The command prints Markdown and saves order
 
 Pass the original color image. Both CPU readers adjust faint or reversed print before detection and can recover a color channel that grayscale would lose.
 
-In Python, call `CompactOCR(directory, scan=True)` from `references.recognition.runtime` on a Pillow image. To use a PyTorch checkpoint, pass `ocr.pth` to the same command or load `DocumentOCR` from `references.recognition.ocr`. The CPU reader loads formats 2 through 5. For the original format 1 experiments, use the [archived training and inference instructions](https://github.com/frgfm/Holocron/blob/915b003332c382a05b67497c9c6838a96e9ca547/references/recognition/DOCUMENTS.md) with that revision.
+For formats 2–6, pass a Pillow image to `CompactOCR(directory, scan=True)` from `references.recognition.runtime`. For PyTorch use `DocumentOCR` from `references.recognition.ocr` or pass `ocr.pth` to the CLI. [Format 1 instructions](https://github.com/frgfm/Holocron/blob/915b003332c382a05b67497c9c6838a96e9ca547/references/recognition/DOCUMENTS.md) require that revision.
 
 ### Locate barcodes and QR codes
-
-Use the download above or any format 4 or 5 export.
 
 ```sh
 uv run --no-sync python -m references.recognition.runtime "$sample/print/fp32" apps/shared/Codes.png --codes | jq -r '.codes[].kind'
@@ -189,9 +187,25 @@ The format 4 ONNX model matched all 384 codes on those images. On 64 additional 
 
 Small or blurred labels can be missed. Nearby QR codes can merge on patterned backgrounds. Test on representative photos and check the outline before relying on a crop.
 
-## Next steps
+### Fields and plates
 
-Check reading order, code localization and latency on real photos under glare, blur and steep angles. Then add logos, charts and figures, with handwriting later.
+Reuse [`render` and `mix`](#dense-pages-and-narrow-fields). Format 6 freezes the print and receipt weights. For narrow receipt fields, replace the benchmark's thermal checkpoint below with `$mix/page/ocr.pth`.
+
+```sh
+"${render[@]}" --layouts columns catalog contract register receipt invoice statement --pages 168 --seed 5182000 --output "$mix/paper"
+"${render[@]}" --layouts screen equipment vehicle graphics dispatch plates --pages 720 --seed 5180000 --output "$mix/street"
+python -m references.recognition.train_mixed "$mix/receipt/ocr.pth" --device mps --seed 9104 \
+  --documents "$mix/paper/pages.jsonl" --scenes "$mix/street/pages.jsonl" --font-dir "$run/engine/fonts" \
+  --code-steps 28000 --field-steps 42000 --output-dir "$mix/fields"
+```
+
+Evaluate one held-out crop per record. Compare `counts.exact_pages` with `counts.pages`.
+
+```sh
+python -m references.recognition.evaluate_document "$mix/fields/ocr.pth" --field --jsonl crops/pages.jsonl --output results.json
+```
+
+Check plate letters and digits before copying. [iPhone export](../../apps/ios/README.md#export-another-checkpoint)
 
 ## Prepare training data
 

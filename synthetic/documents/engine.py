@@ -69,6 +69,8 @@ def variants(
             modes = captures or (CAPTURES[(index % len(layouts) + cycle) % len(CAPTURES)],)
             for renderer in renderers:
                 clean, positions = paint(plan, renderer, session, advances=detail != "line")
+                if layout in {"screen", "graphics", "equipment"} and index // len(layouts) % 4 in {1, 2}:
+                    clean = clean.point(lambda p: 255 - p)
                 if fields:
                     clean = thermal_print(clean, index, faded=layout == "register")
                 for mode in modes:

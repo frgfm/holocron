@@ -7,6 +7,8 @@ import Foundation
 struct MixedPageTest {
     static func main() async throws {
         let reader = Reader()
+        let field = try await reader.live(CIImage(color: .white).cropped(to: CGRect(x: 0, y: 0, width: 320, height: 80)), field: true)
+        precondition(field.lines.isEmpty && field.codes.isEmpty)
         func sample(_ name: String, receipt: Bool = false) async throws -> ResultPage {
             let url = URL(fileURLWithPath: "apps/shared/\(name).png")
             return try await reader.run(Data(contentsOf: url), receipt: receipt)
@@ -104,6 +106,9 @@ struct MixedPageTest {
 
         let page = try await sample("Sample")
         precondition(page.codes.isEmpty)
+        let crop = page.image.cropping(to: CGRect(x: 668, y: 124, width: 200, height: 64))!
+        let label = try await reader.read(crop, field: true)
+        precondition(label.lines.map(\.text) == ["Bureau 421"])
         let lines = page.lines
         let expected = ["Bureau 421", "Caisse centrale", "Freight office", "Région Sud", "Sortie Nord"]
         precondition(lines.map(\.text) == expected, "Unexpected transcript: \(lines.map(\.text))")

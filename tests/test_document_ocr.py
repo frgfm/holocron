@@ -113,9 +113,29 @@ def test_code_areas_survive_rotation_and_inverse_projection():
     assert np.abs(np.diff(codes[0]["quad"], axis=0)).min() > 60
     assert ocr.locate_codes(maps.clip(max=1), gray, (384, 384)) == []
     assert ocr.locate_codes(maps[::-1], gray, (384, 384)) == []
+    scenes = np.tile(maps, (2, 1, 1))
+    assert ocr.locate_codes(scenes, gray, (384, 384), inverse) == codes
+    assert not ocr.locate_codes(scenes, np.uint8(x // 6 % 2 * 255), (384, 384))
     caption = Line("123", (18, 60, 38, 84), "")
     bars = [Line("-", caption.box, ""), Line("III", (44, 60, 56, 84), "")]
     assert ocr._outside_codes([*bars, caption], codes, inverse) == [caption]
+
+
+def test_field_masks_preserve_words_and_ignore_weak_chart_text():
+    gray = np.full((32, 160), 255, np.uint8)
+    gray[10:22, 16:144:3] = 0
+    art = np.full((2, 4, 20), 8, np.float32)
+    engine = SimpleNamespace(
+        field=True, _read=lambda crops, _, plate=False: [("AB123CD" if plate else "12 € HT", 0.96)] * len(crops)
+    )
+    lines = [Line("ABC", (0, 0, 32, 16), ""), Line("DEF", (96, 0, 144, 16), "")]
+    scores = {(line.text, line.box): 0.75 for line in lines}
+    (plate,) = CompactOCR._scene(engine, lines, gray, art, 8, scores)
+    assert (plate.role, plate.text) == ("plate", "AB123CD")
+    art[0] = -8
+    assert CompactOCR._single(engine, gray, art)[0] == "12 € HT"
+    button = Line("Open", lines[0].box, "")
+    assert CompactOCR._scene(engine, [button], gray, art, 8, {("Open", button.box): 1}) == [button]
 
 
 def test_thumbnail_recovers_codes_without_replacing_text_maps():
@@ -129,9 +149,9 @@ def test_thumbnail_recovers_codes_without_replacing_text_maps():
         codes[0, 0, 1:7, 2:14] = 12 if edge == 320 else -8
         return gray[:64, :128], (regions, oriented, codes)
 
-    engine = SimpleNamespace(_maps=maps, receipt=False)
+    engine = SimpleNamespace(_maps=maps, receipt=False, field=False)
     image = np.tile(np.uint8(np.arange(1024) // 4 % 2 * 255), (256, 1))
-    _, (text, _), found = CompactOCR._detect(engine, image[:, :512], None)
+    _, (text, _), found, _ = CompactOCR._detect(engine, image[:, :512], None)
     assert np.all(text == 1536)
     assert [c["kind"] for c in found] == ["barcode"]
     assert found[0]["box"] == (64, 32, 448, 224)
@@ -156,10 +176,12 @@ def test_crossing_lines_require_polygon_overlap():
         ImageDraw.Draw(image).polygon(q.ravel().tolist(), fill=0)
 
     original = [(37, 12, 113, 30), (40, 62, 114, 84)]
-    boxes, lines, scene = select(image, original, out, 1, _upright, lambda strips: [("ABC", 1)] * len(strips))
+    boxes, lines, scene = select(
+        image, original, out, 1, _upright, lambda strips: [("ABC", 1)] * len(strips), with_scores=True
+    )
     assert boxes == original[1:]
     assert scene
-    assert len(lines) == 2
+    assert [reading for reading, _ in lines] == [("ABC", 1)] * 2
     assert all(max(quad_iou(q, ref) for _, q in lines) > 0.5 for ref in labels)
     # A number on its own can read equally well after a half turn.
     assert select(image, original, out, 1, _upright, lambda strips: [("89", 1)] * len(strips)) == (original, [], False)
@@ -179,7 +201,7 @@ def test_rotated_ticks_do_not_replace_the_page_body():
     boxes, ticks, scene = select(image, body, out, 1, _upright, lambda strips: [("Monday", 1)] * len(strips))
     assert not scene
     assert boxes == body
-    assert len(ticks) == 3
+    assert [text for text, _ in ticks] == ["Monday"] * 3
     assert select(image, body, out, 1, _upright, lambda strips: [("3 2 1 4 5", 1)] * len(strips)) == (body, [], False)
 
 
@@ -201,6 +223,9 @@ def test_reflection_and_spurious_text_are_scored_independently():
     assert direction["exact_line_recall"] == 1
     assert direction["direction_accuracy"] == 0
     assert summary(groups["region/qr"])["exact_region_rate"] == 0
+    blank = Document(page.image, [], "fr", "graphics", [], kinds=[], regions=[symbol])
+    measure(blank, [], [], groups)
+    assert summary(groups["region/qr"])["exact_region_rate"] == 0.5
 
 
 def test_rejoin_a_split_dash_but_preserve_a_column_gap():

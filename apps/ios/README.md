@@ -27,10 +27,13 @@ Allow camera access. In any mode, tap the part of the page you want to focus on.
 - **Photo** opens by default. Press the shutter to capture a still, correct small tilts and run OCR once. Use it for fine print.
 - **Receipt** reads a till slip from the shutter or Photos. Try **Holocron → Try a receipt**.
 - **Live** highlights recognized lines as you aim. The caption shows the line nearest the center. Tap **Pause** to review and copy the last analyzed frame. **Camera** resumes Live.
+- **Field** reads the center strip up to 15 times a second. Pause to level the text and edit it.
 
 **Photos** reads an existing image. **Pages** opens the system document scanner for page correction and multipage capture. Use the arrows to read each page.
 
-On **Page**, tap or drag over a line and use **Copy line**. Tap empty space to clear the selection. **Text** places the recognized words back on a clean page. Pinch or double-tap to zoom. **Copy text** copies the plain transcript in reading order. The menu can hide highlights, filter headers and footers, or run the still-image recognizer again. **Camera** discards the result. The app keeps scans in memory and copies text locally only on request.
+On **Page**, select a line or drag with **Select area** to read a crop. **Whole image** restores the page. **Text** shows the layout until you edit a field, then shows the corrected copy. **Camera** discards the scan.
+
+Copy stays local. **Page options → Copy across devices** shares only text via Handoff for two minutes.
 
 All modes check for faint or reversed print before detecting lines. If grayscale loses contrast, OCR can use a single color channel. The app adjusts only the copy it reads. Glare and very low contrast can still hide characters.
 
@@ -44,7 +47,7 @@ Tap **Holocron → Try barcodes and QR**, choose a photo or freeze a live frame.
 
 **Read code** asks Apple Vision to decode that crop on device. The example contains `LOT-FG8VCVG4X` and `9359076466588`. The app lets you copy a value only when all readable matches agree. It never opens links. Unreadable codes stay outlined.
 
-On images up to 768 pixels on the long side, a miss triggers a 320-pixel retry alongside text recognition. Nearby codes can share an outline.
+Except in Field, a miss on images up to 768 pixels triggers a 320-pixel retry. Nearby codes can share an outline.
 
 ### Timing and layout
 
@@ -66,7 +69,7 @@ uv sync --locked --group ocr --extra coreml --inexact
   checkpoints/ocr/mixed/model/ocr.pth checkpoints/ocr/mixed/coreml
 ```
 
-Receipt mode uses a smaller detection image and extracts fields with formats 2 through 5. [Format 5](../../references/recognition/COMPACT.md#thermal-receipts) also adapts the reader to thermal print. Clean the build folder when switching formats.
+The default model supports Field and [thermal receipts](../../references/recognition/COMPACT.md#thermal-receipts). [Format 6](../../references/recognition/COMPACT.md#fields-and-plates) adds graphics and single-row plates. Clean the build folder when switching formats.
 
 ## Model interface
 
@@ -80,6 +83,8 @@ The reader's batch normalization is folded into the exported convolutions. Paddi
 | direction | `images` [B,1,16,96], B up to 128, normalized ink | `logits` [B,5] for four axis flips or non-text |
 | reader | `images` [B,1,32,W], B up to 16, W a multiple of 4 through 4104, paper +1 and ink −1. `lengths` [B] Int32 in frames. Format 5 adds `profile` [1], 0 for ordinary print or 1 for receipts | `logp` [W/4,B,173] with CTC blank at index 0 |
 | layout | `lines` [N,10], 1–512 lines, normalized boxes and six text statistics | `roles` [N,5] and `scores` [N,N] |
+
+Format 6 appends graphics and plates to `codes`. Its three `profile` flags select receipt, field or plate corrections. Zeros read ordinary print.
 
 The app decodes still images at up to 2,560 pixels on the long side. It returns plain text and does not reconstruct table cells or math markup. For pages with more than 1,500 initial detections, scan a smaller section.
 

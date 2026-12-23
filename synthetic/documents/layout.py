@@ -17,7 +17,7 @@ from references.classification._fonts import FontRecord
 
 LAYOUTS = ("invoice", "statement", "catalog", "directory", "newspaper", "paper", "contract")
 PRINT_LAYOUTS = (*LAYOUTS, "columns", "ledger")
-SCENES = ("labels", "dispatch", "margin", "plates")
+SCENES = ("labels", "dispatch", "margin", "plates", "screen", "graphics", "equipment", "vehicle")
 ALL_LAYOUTS = (*PRINT_LAYOUTS, *SCENES, "receipt", "register")
 
 

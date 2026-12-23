@@ -97,6 +97,8 @@ def _project(matrix, quads):
 def annotations(plan, positions, matrix, detail):
     if detail not in {"line", "word", "character"}:
         raise ValueError("choose line, word or character detail")
+    if not plan.slots:
+        return []
     source = np.asarray([quad for quad, _ in positions])
     quads = _project(matrix, source)
     boxes = np.concatenate((source.min(1), source.max(1)), axis=1)

@@ -43,6 +43,8 @@ Export keeps one PNG write in flight. The capture stage applies blur and noise i
 
 Add `--layouts labels margin dispatch plates` to the [generation command](#fast-browser-free-generation) for rotated and mirrored label pairs, sideways margin text, illustrated shipping sheets and mock plates. The default layouts stay horizontal.
 
+[Field training](../references/recognition/COMPACT.md#fields-and-plates) uses `screen`, text-free `graphics`, `equipment` labels and `vehicle` plates.
+
 Only `dispatch` needs the optional ZXing-C++ encoder (`uv sync --locked --only-group ocr-symbols`). Choose **Graphics and codes** in the viewer to inspect charts, icons, plates and codes. Printed captions stay in the transcript. Encoded values stay in the annotations, even after simulated damage.
 
 For [code localization training](../references/recognition/COMPACT.md#mixed-directions), the trainer streams rotated and reflected crops, including Code 39, Code 128, EAN-8, EAN-13 and QR symbols. It records the target area before it erases bars or finder patterns. Text, charts and ruled tables teach the detector what to ignore. ZXing-C++ generates the symbols. The loss uses only their location and type.

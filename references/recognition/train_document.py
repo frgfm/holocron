@@ -123,13 +123,15 @@ def _layout_features(corpus, rng):
 
     # Take one pass over the repeating stream without retaining decoded pages.
     pages = chain.from_iterable(corpus.windows(rng))
-    return [graph(page) for page in islice(pages, len(corpus.offsets))]
+    return [graph(page) for page in islice(pages, len(corpus.offsets)) if len(page.lines) >= 2]
 
 
 def train_layout(pages, rng, steps):
     # Use CPU for these small variable-size page graphs, including on Apple Silicon.
     model = PairwiseLayout(len(PRINT_ROLES))
     graphs = _layout_features(pages, rng)
+    if not graphs:
+        raise ValueError("layout training needs at least one page with two lines")
 
     def loss_fn(net):
         boxes, labels = rng.choice(graphs)

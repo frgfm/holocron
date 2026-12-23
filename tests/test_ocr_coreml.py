@@ -23,34 +23,38 @@ def test_aligned_decoder_preserves_detector_outputs(version):
         torch.testing.assert_close(detector(image), expected, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("scenes", [False, True])
 @torch.inference_mode()
-def test_packed_reader_preserves_both_profiles():
-    reader = ReceiptReader(ConvCTCRecognizer(len(ALPHABET))).eval()
+def test_packed_reader_preserves_profiles(scenes):
+    reader = ReceiptReader(ConvCTCRecognizer(len(ALPHABET)), scenes=scenes).eval()
     for update in reader.adjust:
         update.up.weight.uniform_(-0.02, 0.02)
         update.gain.uniform_(-0.05, 0.05)
+        if scenes:
+            update.plate.up.weight.uniform_(-0.02, 0.02)
+            update.field.uniform_(-0.1, 0.1)
     packed = pack_reader(reader, 512)
     assert any(layer.down is None for layer in packed.adjust)
     assert all(layer.down is not None for layer in reader.adjust)
     x, lengths = torch.rand(3, 1, 32, 172), torch.tensor([43, 28, 12])
-    for profile in (0.0, 1.0):
+    for profile in [torch.zeros(3), *torch.eye(3)] if scenes else (0.0, 1.0):
         torch.testing.assert_close(packed(x, lengths, profile), reader(x, lengths, profile))
 
 
 @pytest.mark.skipif(platform.system() != "Darwin" or platform.machine() != "arm64", reason="Apple Silicon runtime")
-@pytest.mark.parametrize("version", [2, 3, 4, 5])
+@pytest.mark.parametrize("version", [2, 3, 4, 5, 6])
 def test_coreml_document_export(tmp_path, version):
     ct = pytest.importorskip("coremltools")
     checkpoint, bundle = tmp_path / "ocr.pth", tmp_path / "Models"
     models = {
-        "detector": MixedDetector(codes=version >= 4) if version >= 3 else line_detector(),
+        "detector": MixedDetector(codes=version >= 4, scenes=version == 6) if version >= 3 else line_detector(),
         "reader": ConvCTCRecognizer(len(ALPHABET)),
         "layout": PairwiseLayout(len(PRINT_ROLES)),
     }
     if version >= 3:
         models["direction"] = direction_classifier()
-    if version == 5:
-        models["reader"] = ReceiptReader(models["reader"])
+    if version >= 5:
+        models["reader"] = ReceiptReader(models["reader"], scenes=version == 6)
     meta = {
         "format": version,
         "alphabet": ALPHABET,

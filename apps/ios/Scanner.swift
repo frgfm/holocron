@@ -16,7 +16,7 @@ struct HolocronApp: App {
 enum Source {
     case snap(Data)
     case frozen(ResultPage)
-    case photo(PhotosPickerItem)
+    case photo(PhotosPickerItem, field: Bool)
     case scan(VNDocumentCameraScan)
 }
 
@@ -47,6 +47,9 @@ private struct Review: View {
     @State private var receipt = Receipt([])
     @State private var index = 0
     @State private var page: ResultPage?
+    @State private var choosing = false
+    @State private var crop: CGImage?
+    @State private var edited: String?
     @State private var tab = Tab.page
     @State private var error: String?
     @State private var copied = false
@@ -64,20 +67,28 @@ private struct Review: View {
         let tabs: [Tab] = [.page, .text] + (receiptMode ? [.receipt] : []) + (codes.isEmpty ? [] : [.codes])
         let showCodes = tab == .page && lines.isEmpty && !codes.isEmpty && selectedCode == nil
         let readCode = selectedCode != nil && (decoded ?? "").isEmpty
+        let plate = lines.count == 1 && lines[0].role == "plate"
+        let review = (page?.field == true || plate) && tab == .page && (selection == nil || lines.count == 1) && selectedCode == nil
         let copy: (label: String, value: String) = if tab == .receipt {
             ("Copy expense", receipt.row)
         } else if selectedCode != nil {
             ("Copy code", decoded ?? "")
-        } else if let selection, lines.indices.contains(selection) {
-            ("Copy line", lines[selection].text)
+        } else if !review, let selection, lines.indices.contains(selection) {
+            (lines[selection].role == "plate" ? "Copy plate" : "Copy line", lines[selection].text)
         } else {
-            ("Copy text", lines.map(\.text).joined(separator: "\n"))
+            (plate ? "Copy plate" : "Copy text", edited ?? lines.map(\.text).joined(separator: "\n"))
+        }
+        let paste = { (options: [UIPasteboard.OptionsKey: Any]) in
+            UIPasteboard.general.setItems([["public.utf8-plain-text": copy.value]], options: options)
+            copied = true
         }
         VStack(spacing: 12) {
             HStack {
-                Button(action: close) { Label("Camera", systemImage: "chevron.left").frame(minHeight: 44) }
+                Button { if crop != nil { restart() } else { close() } } label: {
+                    Label(crop == nil ? "Camera" : "Whole image", systemImage: "chevron.left").frame(minHeight: 44)
+                }
                 Spacer()
-                if case let .scan(scan) = source, scan.pageCount > 1 {
+                if case let .scan(scan) = source, scan.pageCount > 1, crop == nil {
                     Button { index -= 1 } label: {
                         Image(systemName: "chevron.left").frame(width: 36, height: 44)
                     }.disabled(index == 0)
@@ -88,16 +99,28 @@ private struct Review: View {
                         height: 44
                     ) }.disabled(index + 1 == scan.pageCount).accessibilityLabel("Next page")
                 }
+                if tab == .page, !receiptMode, page != nil, crop == nil {
+                    Button { choosing.toggle(); selection = nil; selectedCode = nil } label: {
+                        Image(systemName: choosing ? "xmark" : "viewfinder").frame(width: 44, height: 44)
+                    }.accessibilityLabel(choosing ? "Cancel selection" : "Select area")
+                }
                 Menu {
-                    if tab == .page { Toggle("Show highlights", isOn: $boxes) }
-                    if !receiptMode, tab != .codes { Toggle("Hide headers and footers", isOn: $bodyOnly) }
-                    Divider()
-                    Button(receiptMode ? "Read as page" : "Read as receipt", systemImage: receiptMode ? "doc" : "receipt") {
-                        receiptMode.toggle()
-                        bodyOnly = false
-                        restart()
+                    if tab != .codes, !choosing, !copy.value.isEmpty, !showCodes, !readCode {
+                        Button("Copy across devices", systemImage: "laptopcomputer.and.iphone") {
+                            paste([.expirationDate: Date().addingTimeInterval(120)])
+                        }
                     }
-                    Button("Run again", systemImage: "arrow.clockwise") { restart() }
+                    if tab == .page { Toggle("Show highlights", isOn: $boxes) }
+                    if !receiptMode, tab != .codes, edited == nil { Toggle("Hide headers and footers", isOn: $bodyOnly) }
+                    Divider()
+                    if crop == nil {
+                        Button(receiptMode ? "Read as page" : "Read as receipt", systemImage: receiptMode ? "doc" : "receipt") {
+                            receiptMode.toggle()
+                            bodyOnly = false
+                            restart()
+                        }
+                    }
+                    Button("Run again", systemImage: "arrow.clockwise") { restart(crop) }
                 } label: { Image(systemName: "ellipsis").frame(width: 44, height: 44) }
                     .accessibilityLabel("Page options")
             }.font(.headline)
@@ -110,6 +133,8 @@ private struct Review: View {
                         expense(page)
                     } else if tab == .codes {
                         codeList(codes, in: page.image)
+                    } else if tab == .text, let edited {
+                        ScrollView { Text(verbatim: edited).textSelection(.enabled).padding() }
                     } else if tab == .text, lines.isEmpty {
                         Text(page.dense ? OCR.Failure.dense.localizedDescription : "No text found")
                             .foregroundStyle(.secondary)
@@ -117,13 +142,22 @@ private struct Review: View {
                         Reconstruction(image: page.image, lines: lines).id(bodyOnly)
                     } else {
                         Proof(image: page.image, lines: lines, codes: codes, boxes: boxes, decoded: decoded,
-                              selection: $selection, selectedCode: $selectedCode)
+                              selection: $selection, selectedCode: $selectedCode, choosing: choosing) { restart($0) }
                     }
                 } else { ProgressView("Reading on device…").tint(Color.pruneLight) }
             }.clipShape(RoundedRectangle(cornerRadius: 8)).frame(maxWidth: .infinity, maxHeight: .infinity)
+            if review && !choosing && !lines.isEmpty {
+                HStack {
+                    Image(systemName: "pencil").foregroundStyle(.secondary)
+                    TextField("Check text", text: Binding(get: { copy.value }, set: { edited = $0; copied = false }),
+                              axis: .vertical)
+                        .font(.body.monospaced()).autocorrectionDisabled().textInputAutocapitalization(.never)
+                        .lineLimit(1 ... 4).accessibilityLabel("Edit text to copy")
+                }.padding(14).background(Color(white: 0.11), in: RoundedRectangle(cornerRadius: 12))
+            }
             HStack(spacing: 14) {
                 ForEach(tabs, id: \.self) { mode in
-                    Button(mode.rawValue) { tab = mode; selection = nil; selectedCode = nil; copied = false }
+                    Button(mode.rawValue) { tab = mode; choosing = false; selection = nil; selectedCode = nil; copied = false }
                         .font(.body.weight(.medium)).frame(minWidth: 44, minHeight: 44)
                         .foregroundStyle(Color.white.opacity(tab == mode ? 1 : 0.6))
                         .overlay(alignment: .bottom) {
@@ -133,19 +167,21 @@ private struct Review: View {
                 }
                 Spacer(minLength: 0)
                 if let page {
-                    let count = tab == .codes || showCodes || selectedCode != nil
-                        ? (codes.count == 1 ? "1 code" : "\(codes.count) codes") : "\(lines.count) lines"
+                    let symbols = tab == .codes || showCodes || selectedCode != nil
+                    let n = symbols ? codes.count : lines.count
+                    let count = "\(n) \(symbols ? "code" : "line")\(n == 1 ? "" : "s")"
                     Text(receiptMode ? "\(page.ms) ms" : "\(count)  ·  \(page.ms) ms")
                         .font(.system(.caption, design: .monospaced)).foregroundStyle(.secondary)
                         .lineLimit(1).minimumScaleFactor(0.75)
                 }
             }
-            if tab != .codes {
+            if choosing {
+                Text("Drag around the text to read.").frame(height: 54)
+            } else if tab != .codes {
                 Button {
                     if showCodes { tab = .codes; return }
                     if readCode { reading = selectedCode; return }
-                    UIPasteboard.general.setItems([["public.utf8-plain-text": copy.value]], options: [.localOnly: true])
-                    copied = true
+                    paste([.localOnly: true])
                 } label: {
                     Group {
                         if reading != nil { ProgressView() }
@@ -161,7 +197,7 @@ private struct Review: View {
             }
         }
         .padding(.horizontal, 18).padding(.bottom, 10).buttonStyle(.plain)
-        .onChange(of: bodyOnly) { copied = false; selection = nil }
+        .onChange(of: bodyOnly) { copied = false; selection = nil; edited = nil }
         .onChange(of: selection) { copied = false }
         .onChange(of: receipt) { copied = false }
         .onChange(of: selectedCode) { copied = false; reading = nil; decoded = nil }
@@ -178,14 +214,18 @@ private struct Review: View {
         }
         .task(id: revision) {
             do {
-                let result: ResultPage = switch source {
-                case let .frozen(frame):
-                    revision == 0 ? frame : try await reader.read(frame.image, receipt: receiptMode)
-                case let .snap(data): try await reader.run(data, receipt: receiptMode)
-                case let .photo(photo):
-                    try await reader.run(photo.loadTransferable(type: Data.self), receipt: receiptMode)
-                case let .scan(scan):
-                    try await reader.run(scan.imageOfPage(at: index).jpegData(compressionQuality: 0.97), receipt: receiptMode)
+                let result: ResultPage
+                if let crop { result = try await reader.read(crop, field: true) }
+                else {
+                    result = switch source {
+                    case let .frozen(frame):
+                        revision == 0 && !frame.field ? frame : try await reader.read(frame.image, receipt: receiptMode, field: frame.field && !receiptMode)
+                    case let .snap(data): try await reader.run(data, receipt: receiptMode)
+                    case let .photo(photo, field):
+                        try await reader.run(photo.loadTransferable(type: Data.self), receipt: receiptMode, field: field && !receiptMode)
+                    case let .scan(scan):
+                        try await reader.run(scan.imageOfPage(at: index).jpegData(compressionQuality: 0.97), receipt: receiptMode)
+                    }
                 }
                 guard !Task.isCancelled else { return }
                 if receiptMode {
@@ -267,7 +307,11 @@ private struct Review: View {
         }.listStyle(.plain)
     }
 
-    private func restart() {
+    private func restart(_ area: CGImage? = nil) {
+        crop = area
+        if area != nil { bodyOnly = false }
+        edited = nil
+        choosing = false
         if tab == .codes || tab == .receipt { tab = .page }
         receipt = Receipt([])
         error = nil; page = nil; copied = false; selection = nil; selectedCode = nil; revision += 1
@@ -340,6 +384,9 @@ private struct Proof: View {
     let decoded: String?
     @Binding var selection: Int?
     @Binding var selectedCode: Barcode?
+    let choosing: Bool
+    let read: (CGImage) -> Void
+    @GestureState private var area: CGRect?
 
     private var preview: (text: String, box: CGRect)? {
         if let code = selectedCode {
@@ -352,6 +399,7 @@ private struct Proof: View {
 
     var body: some View {
         Image(decorative: image, scale: 1).resizable().aspectRatio(contentMode: .fit)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
             .overlay {
                 GeometryReader { geo in
                     let size = geo.size
@@ -359,9 +407,23 @@ private struct Proof: View {
                                                 selection: selection, boxes: boxes, codes: codes, selectedCode: selectedCode)
                     let transform = highlights.transform(in: size)
                     let s = transform.a
-                    highlights
+                    let drag = DragGesture(minimumDistance: 0)
+                        .updating($area) { value, area, _ in
+                            if choosing { area = CGRect(origin: value.startLocation, size: value.translation).standardized }
+                        }
+                        .onEnded { value in
+                            guard choosing, s > 0 else { return }
+                            let box = CGRect(origin: value.startLocation, size: value.translation).standardized
+                                .intersection(CGRect(origin: .zero, size: highlights.size).applying(transform))
+                            guard box.width > 8, box.height > 6,
+                                  let crop = image.cropping(to: box.applying(transform.inverted()).integral) else { return }
+                            read(crop)
+                        }
+                    highlights.opacity(choosing ? 0 : 1)
+                        .overlay { if let area { Path(area).stroke(Color.pruneLight, lineWidth: 3) } }
                         .contentShape(Rectangle())
-                        .gesture(DragGesture(minimumDistance: 0).onChanged { value in
+                        .gesture(drag.onChanged { value in
+                            guard !choosing, s > 0 else { return }
                             let p = value.location.applying(transform.inverted())
                             if let code = codes.first(where: { $0.path.contains(p) }) {
                                 selection = nil

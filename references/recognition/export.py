@@ -90,8 +90,8 @@ def export(checkpoint, output, corpus=None):
     }
     if net.metadata["format"] >= 3:
         inputs["direction"] = ({"images": torch.zeros(2, 1, 16, 96)}, {"images": {0: "batch"}})
-    if net.metadata["format"] == 5:
-        inputs["reader"][0]["profile"] = torch.ones(1)
+    if net.metadata["format"] >= 5:
+        inputs["reader"][0]["profile"] = torch.ones(3 if net.metadata["format"] == 6 else 1)
     with TemporaryDirectory(dir=output.parent) as tmp:
         bundle = Path(tmp) / "bundle"
         bundle.mkdir()
