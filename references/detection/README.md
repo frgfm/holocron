@@ -15,7 +15,7 @@ It supports this reference script through `--arch yolo26n` and has no pretrained
 
 Follow the [shared installation instructions](../README.md#installation), then run the training commands from `references/detection`.
 
-No need to download the dataset, torchvision will handle [this](https://pytorch.org/docs/stable/torchvision/datasets.html#torchvision.datasets.VOCDetection) for you! From there, you can run your training with the following command
+No need to download the dataset, torchvision will [download it](https://docs.pytorch.org/vision/stable/generated/torchvision.datasets.VOCDetection.html) for you! From there, you can run your training with the following command
 
 ```bash
 uv run --project ../.. --no-sync python train.py VOC2012 --arch yolov2 --lr 1e-5 -b 32 -j 16 --epochs 20 --opt radam --sched onecycle

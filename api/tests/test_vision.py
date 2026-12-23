@@ -3,7 +3,7 @@ import io
 import numpy as np
 from PIL import Image
 
-from app.vision import preprocess_image
+from app.vision import CLF_CFG, classify_image, preprocess_image
 
 
 def test_preprocess_image_reduced_jpeg_decode():
@@ -21,3 +21,10 @@ def test_preprocess_image_reduced_jpeg_decode():
     ref = preprocess_image(full)
     assert out.shape == ref.shape == (1, 3, 224, 224)
     assert np.abs(out - ref).mean() < 0.01
+
+
+def test_classify_image_returns_probabilities():
+    probs = classify_image(Image.new("RGB", (320, 240)))
+    assert probs.shape == (len(CLF_CFG["classes"]),)
+    assert probs.min() >= 0
+    assert np.isclose(probs.sum(), 1, atol=1e-5)

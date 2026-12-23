@@ -281,7 +281,7 @@ The published run used local pages that labeled running heads as `body`. New pag
 
 The compact model uses one channel, 32 rows, 172 output symbols plus the CTC blank and four residual temporal blocks. Each block projects 96 channels down to 40 before applying a horizontal convolution. The layout model compares distances relative to the page and the dimensions of each line. It uses text length, digit and capital fractions, space count, a final hyphen and an initial lowercase character. The model learns from the known reading order. At inference it sees only predicted text and boxes.
 
-We used three synthetic development panels of 36, 27 and 23 pages, 14 simulated PDF scans and 42 simulated photos. The first two panels share one source. Data, training budget, preprocessing and architecture all changed from the [original mixed recipe](DOCUMENTS.md).
+We used three synthetic development panels of 36, 27 and 23 pages, 14 simulated PDF scans and 42 simulated photos. The first two panels share one source. Data, training budget, preprocessing and architecture all changed from the [original mixed recipe](https://github.com/frgfm/Holocron/blob/915b003332c382a05b67497c9c6838a96e9ca547/references/recognition/DOCUMENTS.md).
 
 ## Accuracy
 

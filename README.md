@@ -1,9 +1,11 @@
+# Holocron
+
 <p align="center">
-  <img src="https://github.com/frgfm/Holocron/releases/download/v0.1.3/holocron_logo_text.png" width="40%">
+  <img src="https://github.com/frgfm/Holocron/releases/download/v0.1.3/holocron_logo_text.png" width="40%" alt="Holocron logo">
 </p>
 
 <p align="center">
-  <a href="https://github.com/frgfm/Holocron/actions/workflows/build.yml">
+  <a href="https://github.com/frgfm/Holocron/actions/workflows/package.yml">
     <img alt="CI Status" src="https://img.shields.io/github/actions/workflow/status/frgfm/holocron/package.yml?branch=main&label=CI&logo=github&style=flat-square">
   </a>
   <a href="https://github.com/astral-sh/ruff">
@@ -12,7 +14,7 @@
   <a href="https://github.com/astral-sh/ty">
     <img src="https://img.shields.io/badge/Typecheck-Ty-261230?style=flat-square&logo=astral&logoColor=white" alt="ty">
   </a>
-  <a href="https://www.codacy.com/gh/frgfm/Holocron/dashboard?utm_source=github.com&amp;utm_medium=referral&amp;utm_content=frgfm/Holocron&amp;utm_campaign=Badge_Grade"><img src="https://app.codacy.com/project/badge/Grade/49fc8908c44b45d3b64131e49558f1e9"/></a>
+  <a href="https://app.codacy.com/gh/frgfm/Holocron/dashboard"><img src="https://app.codacy.com/project/badge/Grade/49fc8908c44b45d3b64131e49558f1e9" alt="Codacy code quality grade"/></a>
   <a href="https://codecov.io/gh/frgfm/holocron">
     <img src="https://img.shields.io/codecov/c/github/frgfm/holocron.svg?logo=codecov&style=flat-square" alt="Test coverage percentage">
   </a>
@@ -37,15 +39,19 @@
 </p>
 <p align="center">
   <a href="https://frgfm.github.io/holocron">
-    <img src="https://img.shields.io/github/actions/workflow/status/frgfm/holocron/page-build.yml?branch=main&label=Documentation&logo=read-the-docs&logoColor=white&style=flat-square" alt="Documentation Status">
+    <img src="https://img.shields.io/github/actions/workflow/status/frgfm/holocron/docs.yml?branch=main&label=Documentation&logo=read-the-docs&logoColor=white&style=flat-square" alt="Documentation Status">
   </a>
 </p>
 
-Implementations of recent Deep Learning tricks in Computer Vision, easily paired up with your favorite framework and model zoo.
+Holocron is a PyTorch library of computer vision layers, losses, optimizers and compact models from recent papers.
+Use it to add one of these components to your own training loop, fine-tune a small classifier,
+or train a text reader that runs offline on an iPhone.
 
-> **Holocrons** were information-storage [datacron](https://starwars.fandom.com/wiki/Datacron) devices used by both the [Jedi Order](https://starwars.fandom.com/wiki/Jedi_Order) and the [Sith](https://starwars.fandom.com/wiki/Sith) that contained ancient lessons or valuable information in [holographic](https://starwars.fandom.com/wiki/Hologram) form.
-
-*Source: Wookieepedia*
+- **Status:** image classification has published checkpoints and metrics. Semantic segmentation is not benchmarked.
+  Object detection is experimental. See the [support status](https://frgfm.github.io/holocron/reference/models/models/#support-status).
+- **Alongside timm and torchvision:** use those for a wide choice of ImageNet-pretrained models. Holocron's layers, losses
+  and optimizers are standard PyTorch classes that work with them, but the pretrained weights are not interchangeable.
+- **Versions:** this page describes the `main` branch. The [latest release](https://pypi.org/project/pylocron/) can lack recent features.
 
 ## Quick Tour
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/frgfm/notebooks/blob/main/holocron/quicktour.ipynb)
@@ -53,7 +59,12 @@ Implementations of recent Deep Learning tricks in Computer Vision, easily paired
 With Holocron and PyTorch, you can [train an OCR model for your iPhone](#train-a-specialized-ocr-model-for-your-iphone)
 or start with the pretrained image classifier below. Implementations and training recipes may differ from a paper author's code.
 
-The classification example uses the checkpoint's preprocessing and labels.
+The classification example uses the checkpoint's preprocessing and labels. It needs a version newer than 0.3.0.
+Until the next release, install the development version:
+
+```shell
+pip install "pylocron @ git+https://github.com/frgfm/Holocron.git"
+```
 
 <!-- quickstart-example-start -->
 ```python
@@ -64,18 +75,21 @@ from holocron.models.classification import ResNet18_Checkpoint, resnet18
 checkpoint = ResNet18_Checkpoint.IMAGENETTE.value
 model = resnet18(checkpoint=checkpoint).eval()
 
-image = Image.open(path_to_an_image).convert("RGB")
+image = Image.open("my_photo.jpg").convert("RGB")  # path to your image
 input_tensor = checkpoint.transforms()(image).unsqueeze(0)
 
 with torch.inference_mode():
     probabilities = model(input_tensor).squeeze(0).softmax(dim=0)
 
-class_idx = probabilities.argmax().item()
-label = checkpoint.meta.categories[class_idx]
-confidence = probabilities[class_idx].item()
-print(label, confidence)
+scores, indices = probabilities.topk(3)
+for score, class_idx in zip(scores.tolist(), indices.tolist()):
+    print(f"{checkpoint.meta.categories[class_idx]}: {score:.1%}")
 ```
 <!-- quickstart-example-end -->
+
+This checkpoint only knows the ten [Imagenette](https://github.com/fastai/imagenette) classes: tench,
+English springer, cassette player, chain saw, church, French horn, garbage truck, gas pump, golf ball
+and parachute. Any other photo still gets one of these labels, sometimes with high confidence.
 
 
 ## Pretrained models
@@ -111,6 +125,7 @@ The same detector [locates barcodes and QR codes](references/recognition/COMPACT
 without reading their values. [Receipt mode](apps/ios/README.md#check-a-receipt) links the merchant, date and total to their source lines.
 Xcode fetches the [348,566-parameter reader](https://huggingface.co/frgfm/holocron-ocr/tree/main/print) at build time and bundles 582 KB of Core ML files.
 [Run the same model on CPU](references/recognition/COMPACT.md#read-a-page) to get Markdown and JSON with line positions.
+This needs a clone of the repository, uv and stable Rust, which builds one of its dependencies. `pip install pylocron` does not include it.
 
 ## Loss functions
 
@@ -145,10 +160,10 @@ pip install -e Holocron/.
 ## Paper references
 
 ### PyTorch layers for every need
-- Activation: [HardMish](https://github.com/digantamisra98/H-Mish), [NLReLU](https://arxiv.org/abs/1908.03682), [FReLU](https://arxiv.org/abs/2007.11824)
-- Loss: [Focal Loss](https://arxiv.org/abs/1708.02002), MultiLabelCrossEntropy, [MixupLoss](https://arxiv.org/pdf/1710.09412.pdf), [ClassBalancedWrapper](https://arxiv.org/abs/1901.05555), [ComplementCrossEntropy](https://arxiv.org/abs/2009.02189), [MutualChannelLoss](https://arxiv.org/abs/2002.04264), [DiceLoss](https://arxiv.org/abs/1606.04797), [PolyLoss](https://arxiv.org/abs/2204.12511)
+- Activation: [HardMish](https://github.com/digantamisra98/Mish), [NLReLU](https://arxiv.org/abs/1908.03682), [FReLU](https://arxiv.org/abs/2007.11824)
+- Loss: [Focal Loss](https://arxiv.org/abs/1708.02002), MultiLabelCrossEntropy, [ClassBalancedWrapper](https://arxiv.org/abs/1901.05555), [ComplementCrossEntropy](https://arxiv.org/abs/2009.02189), [MutualChannelLoss](https://arxiv.org/abs/2002.04264), [DiceLoss](https://arxiv.org/abs/1606.04797), [PolyLoss](https://arxiv.org/abs/2204.12511)
 - Convolutions: [NormConv2d](https://arxiv.org/pdf/2005.05274v2.pdf), [Add2d](https://arxiv.org/pdf/1912.13200.pdf), [SlimConv2d](https://arxiv.org/pdf/2003.07469.pdf), [PyConv2d](https://arxiv.org/abs/2006.11538), [Involution](https://arxiv.org/abs/2103.06255)
-- Regularization: [DropBlock](https://arxiv.org/abs/1810.12890)
+- Regularization: [DropBlock](https://arxiv.org/abs/1810.12890), [Mixup](https://arxiv.org/abs/1710.09412)
 - Pooling: [BlurPool2d](https://arxiv.org/abs/1904.11486), [SPP](https://arxiv.org/abs/1406.4729), [ZPool](https://arxiv.org/abs/2010.03045)
 - Attention: [SAM](https://arxiv.org/abs/1807.06521), [LambdaLayer](https://openreview.net/forum?id=xTJEN-ggl1b), [TripletAttention](https://arxiv.org/abs/2010.03045)
 
@@ -170,16 +185,16 @@ pip install -e Holocron/.
 
 ### Documentation
 
-The full package documentation is available [here](https://frgfm.github.io/holocron/) for detailed specifications.
+Read the [full package documentation](https://frgfm.github.io/holocron/) for detailed specifications.
 
 ### Demo app
 
 The project includes a minimal demo app using [Gradio](https://gradio.app/)
 
-![demo_app](https://github.com/frgfm/Holocron/releases/download/v0.1.3/holocron_gradio.png)
+![Demo app: an uploaded photo on the left, and its most likely classes with their scores on the right](https://github.com/frgfm/Holocron/releases/download/v0.1.3/holocron_gradio.png)
 
-You can check the live demo, hosted on :hugs: [HuggingFace Spaces](https://huggingface.co/spaces) :hugs: over here :point_down:
-[![Hugging Face Spaces](https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-Spaces-blue)](https://huggingface.co/spaces/frgfm/Holocron)
+Try the [live demo on Hugging Face Spaces](https://huggingface.co/spaces/frgfm/Holocron). It recognizes the ten Imagenette
+classes listed above and can take a minute to wake up.
 
 
 ### Reference scripts
@@ -229,7 +244,7 @@ uv run --no-sync python scripts/eval_latency.py rexnet1_0x --device cpu
 If you wish to deploy containerized environments, you can use the provided Dockerfile to build a docker image:
 
 ```shell
-make build-api
+make build-backend
 ```
 
 ### Minimal API template
@@ -241,24 +256,30 @@ Looking for a boilerplate to deploy a model from Holocron with a REST API? Thank
 Run your API in a docker container as follows:
 
 ```shell
-make start-api
+make start-backend
 ```
 
-*In order to stop the container, use `make stop-api`*
+Press Ctrl+C to stop the container.
 
 #### What you have deployed
 
-Your API is now running on port 8080, with its documentation http://localhost:8080/redoc and requestable routes:
+Your API is now running on port 8080, with its documentation at http://localhost:8080/redoc. It classifies images into the ten Imagenette classes:
 
 ```python
 import requests
 
 with open("/path/to/your/img.jpeg", "rb") as f:
     data = f.read()
-response = requests.post("http://localhost:8080/classification", files={"file": data}).json()
+print(requests.post("http://localhost:8080/classification", files={"file": data}).json())
 ```
 
 
+
+## Why the name?
+
+> **Holocrons** were information-storage [datacron](https://starwars.fandom.com/wiki/Datacron) devices used by both the [Jedi Order](https://starwars.fandom.com/wiki/Jedi_Order) and the [Sith](https://starwars.fandom.com/wiki/Sith) that contained ancient lessons or valuable information in [holographic](https://starwars.fandom.com/wiki/Hologram) form.
+
+*Source: Wookieepedia*
 
 ## Citation
 

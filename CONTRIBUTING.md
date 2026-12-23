@@ -47,6 +47,20 @@ If you are wondering how to do something with Holocron, or a more general questi
 
 
 
+## Fixing the documentation
+
+A typo or a wording change needs neither Rust nor the full development setup. For a small fix, open the file on GitHub
+and click the pencil icon. To preview larger changes, [fork and clone the repository](#preparing-your-local-branch) (steps 1 to 3), then run:
+
+```shell
+make install-docs
+make serve-docs
+```
+
+Open the address printed in the terminal. The CI build of your pull request fails on broken internal links.
+
+
+
 ## Submitting a Pull Request
 
 ### Preparing your local branch
@@ -65,7 +79,7 @@ git remote add upstream https://github.com/frgfm/Holocron.git
 git checkout -b a-short-description
 ```
 
-4 - Install stable Rust for the OCR tests and sync the development dependencies with [uv](https://docs.astral.sh/uv/getting-started/installation/):
+4 - For code changes, install stable Rust for the OCR tests and sync the development dependencies with [uv](https://docs.astral.sh/uv/getting-started/installation/):
 ```shell
 uv sync --locked --group ocr --extra quality --extra test --extra training --extra docs
 uv run --no-sync prek install

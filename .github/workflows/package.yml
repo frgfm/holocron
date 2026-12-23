@@ -8,6 +8,8 @@ on:
       - '.github/actions/setup-python-uv/**'
       - '.github/workflows/coreml.yml'
       - 'holocron/**'
+      - 'README.md'
+      - 'docs/docs/index.md'
       - 'references/recognition/**.py'
       - 'references/classification/_fonts.py'
       - 'scripts/cleanup.py'
@@ -27,6 +29,8 @@ on:
       - '.github/actions/setup-python-uv/**'
       - '.github/workflows/coreml.yml'
       - 'holocron/**'
+      - 'README.md'
+      - 'docs/docs/index.md'
       - 'references/recognition/**.py'
       - 'references/classification/_fonts.py'
       - 'scripts/cleanup.py'
@@ -160,3 +164,15 @@ jobs:
         run: |
           uv pip install --system pylocron==${{ needs.publish.outputs.package_version }}
           python -c "import holocron; print(holocron.__version__)"
+      - name: Run the README quickstart on the published package
+        working-directory: ${{ runner.temp }}
+        shell: python
+        run: |
+          import os
+          import re
+          from pathlib import Path
+          from PIL import Image
+          readme = Path(os.environ["GITHUB_WORKSPACE"], "README.md").read_text(encoding="utf-8")
+          code = re.search(r"quickstart-example-start -->\s*```python\n(.*?)\n```", readme, re.DOTALL)[1]
+          Image.new("RGB", (320, 240)).save("my_photo.jpg")
+          exec(code)

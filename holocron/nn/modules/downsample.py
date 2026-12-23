@@ -98,7 +98,7 @@ def get_padding(kernel_size: int, stride: int = 1, dilation: int = 1) -> int:
 
 
 class BlurPool2d(nn.Module):
-    """Ross Wightman's [implementation](https://github.com/rwightman/pytorch-image-models/blob/master/timm/models/layers/blur_pool.py) of blur pooling
+    """Ross Wightman's [implementation](https://github.com/huggingface/pytorch-image-models/blob/main/timm/layers/blur_pool.py) of blur pooling
     module as described in ["Making Convolutional Networks Shift-Invariant Again"](https://arxiv.org/pdf/1904.11486.pdf).
 
     ![BlurPool](https://github.com/frgfm/Holocron/releases/download/v0.1.3/blurpool.png)

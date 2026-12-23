@@ -8,6 +8,8 @@ copyright: Copyright &copy; 2019-2025, François-Guillaume Fernandez
 # Repository
 repo_name: frgfm/holocron
 repo_url: https://github.com/frgfm/holocron
+# Fail on warnings such as broken internal links in CI only: local builds also warn when Cairo is missing
+strict: !ENV [CI, false]
 edit_uri: blob/main/docs
 remote_branch: gh-pages
 
@@ -122,6 +124,10 @@ plugins:
           summary:
             attributes: false
           docstring_style: google
+          docstring_options:
+            # Optimizers such as AdaBelief document parameters inherited from torch.optim
+            warn_unknown_params: false
+            warn_missing_types: false
           docstring_section_style: spacy
           merge_init_into_class: true
           show_if_no_docstring: false
@@ -155,6 +161,7 @@ extra_javascript:
   - https://unpkg.com/katex@0/dist/katex.min.js
   - https://unpkg.com/katex@0/dist/contrib/auto-render.min.js
 extra_css:
+  - css/contrast.css
   - https://unpkg.com/katex@0/dist/katex.min.css
 extra:
   analytics:

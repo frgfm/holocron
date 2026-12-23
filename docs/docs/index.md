@@ -11,9 +11,9 @@ Holocron is meant to bridge the gap between [PyTorch](https://pytorch.org/) and 
 
 This project is meant for:
 
-* :zap: **speed**: architectures in this repo are picked for both pure performances and minimal latency
-* :woman_scientist: **research**: train your models easily to SOTA standards
-* :mobile_phone: **on-device inference** — [train a specialized OCR model](reference/models/recognition.md#document-recognition) in PyTorch and optimize it for offline use on your iPhone
+* **speed**: architectures in this repo are picked for both pure performances and minimal latency
+* **research**: train your models easily to SOTA standards
+* **on-device inference**: [train a specialized OCR model](reference/models/recognition.md#document-recognition) in PyTorch and optimize it for offline use on your iPhone
 
 ## Installation
 
@@ -28,7 +28,8 @@ For development and system-wide options, see the
 
 ## Quick start
 
-Load a checkpoint and use its preprocessing and category metadata:
+Load a checkpoint and use its preprocessing and category metadata. This example needs a version
+newer than 0.3.0. Until the next release, [install the development version](getting-started/installation.md).
 
 <!-- quickstart-example-start -->
 ```python
@@ -39,18 +40,21 @@ from holocron.models.classification import ResNet18_Checkpoint, resnet18
 checkpoint = ResNet18_Checkpoint.IMAGENETTE.value
 model = resnet18(checkpoint=checkpoint).eval()
 
-image = Image.open(path_to_an_image).convert("RGB")
+image = Image.open("my_photo.jpg").convert("RGB")  # path to your image
 input_tensor = checkpoint.transforms()(image).unsqueeze(0)
 
 with torch.inference_mode():
     probabilities = model(input_tensor).squeeze(0).softmax(dim=0)
 
-class_idx = probabilities.argmax().item()
-label = checkpoint.meta.categories[class_idx]
-confidence = probabilities[class_idx].item()
-print(label, confidence)
+scores, indices = probabilities.topk(3)
+for score, class_idx in zip(scores.tolist(), indices.tolist()):
+    print(f"{checkpoint.meta.categories[class_idx]}: {score:.1%}")
 ```
 <!-- quickstart-example-end -->
+
+This checkpoint only knows the ten [Imagenette](https://github.com/fastai/imagenette) classes: tench,
+English springer, cassette player, chain saw, church, French horn, garbage truck, gas pump, golf ball
+and parachute. Any other photo still gets one of these labels, sometimes with high confidence.
 
 To adapt this checkpoint to your own classes, follow the
 [classification and transfer-learning guide](getting-started/classification.md).

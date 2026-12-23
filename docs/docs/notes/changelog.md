@@ -6,6 +6,8 @@
 - Add opt-in AdamP Metal kernel fusion with ordinary fallback for unsupported configurations. Leave fusion disabled by default.
 - Support PyTorch 2.16. Built-in and Hugging Face checkpoints saved in the format used before PyTorch 1.6 still load, and only tensors are accepted. The `coreml` extra requires PyTorch older than 2.16, because coremltools needs the removed `torch.jit.trace`.
 - Trainer checkpoints now use the current PyTorch format. PyTorch 2.16 cannot resume from older ones: load them with an earlier version and save them again with `torch.save`.
+- Export `model_from_hf_hub` from `holocron.models`.
+- API template: `confidence` is now a softmax probability instead of an independent sigmoid score. Values are lower for the same image, so review any threshold you set.
 
 ## v0.3.0 (2026-10-03)
 Release note: [v0.3.0](https://github.com/frgfm/Holocron/releases/tag/v0.3.0)

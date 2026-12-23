@@ -10,7 +10,7 @@ from torch import nn
 from torchvision.transforms.v2 import InterpolationMode
 from torchvision.transforms.v2 import functional as F
 
-from holocron.models import get_model, get_model_info, list_checkpoints, list_models, utils
+from holocron.models import get_model, get_model_info, list_checkpoints, list_models, model_from_hf_hub, utils
 from holocron.models.classification import ResNet18_Checkpoint, ReXNet1_0x_Checkpoint
 from holocron.nn import SAM, BlurPool2d, DropBlock2d
 
@@ -151,7 +151,7 @@ def test_remote_checkpoint_loading_is_safe(monkeypatch, tmp_path, legacy):
     monkeypatch.setattr(huggingface_hub, "hf_hub_download", download)
     monkeypatch.setattr(utils.torch, "load", load_checkpoint)
 
-    assert utils.model_from_hf_hub("owner/model", revision="main") is model
+    assert model_from_hf_hub("owner/model", revision="main") is model
     assert downloads == [
         ("config.json", "main", True),
         ("config.json", "resolved-sha", False),

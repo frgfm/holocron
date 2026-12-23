@@ -196,7 +196,7 @@ def fuse_conv_bn(conv: nn.Conv2d, bn: nn.BatchNorm2d) -> tuple[torch.Tensor, tor
 def model_from_hf_hub(repo_id: str, **kwargs: Any) -> nn.Module:
     """Instantiate & load a pretrained model from HF hub.
 
-    from holocron.models.utils import model_from_hf_hub
+    from holocron.models import model_from_hf_hub
     model = model_from_hf_hub("frgfm/rexnet1_0x")
 
     Args:
