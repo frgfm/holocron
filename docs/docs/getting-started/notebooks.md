@@ -1,9 +1,6 @@
-# Holocron Notebooks
+# Notebook
 
-Here are some notebooks compiled for users to better leverage the library capabilities:
+The [quicktour](https://github.com/frgfm/Holocron/blob/main/notebooks/quicktour.ipynb) classifies a photo, speeds up the
+model and loads another one from the Hugging Face Hub.
 
-| Notebook | Description | |
-|:---------|:------------|-:|
-| [Quicktour](https://github.com/frgfm/notebooks/blob/main/holocron/quicktour.ipynb) | A presentation of the main features of Holocron | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/frgfm/notebooks/blob/main/holocron/quicktour.ipynb) |
-| [HuggingFace Hub integration](https://github.com/frgfm/notebooks/blob/main/holocron/hf_hub.ipynb) | Use HuggingFace model hub with Holocron | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/frgfm/notebooks/blob/main/holocron/hf_hub.ipynb) |
-| [Image classification](https://github.com/frgfm/notebooks/blob/main/holocron/classification_training.ipynb) | How to train your own image classifier | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/frgfm/notebooks/blob/main/holocron/classification_training.ipynb) |
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/frgfm/Holocron/blob/main/notebooks/quicktour.ipynb)

@@ -1,3 +1,4 @@
+import json
 import math
 import re
 from doctest import DocTestParser, DocTestRunner
@@ -113,3 +114,12 @@ def test_checkpoint_chart_matches_table():
         positions[checkpoint] for checkpoint in sorted(expected_pareto, key=lambda name: documented[name][1])
     ]
     assert frontier_points == expected_frontier
+
+
+def test_quicktour_notebook(monkeypatch, tmp_path):
+    notebook = json.loads((Path(__file__).parents[1] / "notebooks/quicktour.ipynb").read_text())
+    code = [cell for cell in notebook["cells"] if cell["cell_type"] == "code"]
+    assert not any(cell["outputs"] for cell in code), "clear the notebook outputs before committing"
+    monkeypatch.chdir(tmp_path)
+    source = "\n".join("".join(cell["source"]) for cell in code if not cell["source"][0].startswith("%"))
+    exec(compile(source, "quicktour.ipynb", "exec"), {})  # noqa: S102
