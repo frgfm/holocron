@@ -44,6 +44,8 @@ def test_projection_and_supervision(records, layout):
         check_text(row, "character")
         page = document(image, row)
         assert len(page.lines) > 12
+        quad = page.quads[0]
+        np.testing.assert_array_equal(rectified_strip(np.asarray(image), quad), rectified_strip(image, quad))
         if layout in {"receipt", "register"}:
             with pytest.raises(ValueError, match="receipt fields"):
                 check_text({**row, "fields": {**row["fields"], "total": "wrong"}}, "line")

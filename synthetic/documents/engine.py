@@ -68,7 +68,7 @@ def variants(
             cycle = index // (len(layouts) * len(languages))
             modes = captures or (CAPTURES[(index % len(layouts) + cycle) % len(CAPTURES)],)
             for renderer in renderers:
-                clean, positions = paint(plan, renderer, session)
+                clean, positions = paint(plan, renderer, session, advances=detail != "line")
                 if fields:
                     clean = thermal_print(clean, index, faded=layout == "register")
                 for mode in modes:

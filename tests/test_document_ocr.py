@@ -210,6 +210,12 @@ def test_rejoin_a_split_dash_but_preserve_a_column_gap():
     assert merge_fragments(page, boxes) == boxes
     page[14:17, 77:89] = 0
     assert merge_fragments(page, boxes) == [(0, 0, 158, 31)]
+    # Overlapping boxes on different baselines must merge independently.
+    shifted = [(x, y + 6, r, b + 6) for x, y, r, b in boxes]
+    assert merge_fragments(np.pad(page, ((0, 6), (0, 0)), constant_values=255), boxes + shifted) == [
+        (0, 0, 158, 31),
+        (0, 6, 158, 37),
+    ]
 
 
 def test_table_cells_and_reading_order():

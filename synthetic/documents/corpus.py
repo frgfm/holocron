@@ -6,6 +6,7 @@
 """Load a generated corpus and read the original perspective-correct line crops."""
 
 import json
+from math import ceil
 
 import numpy as np
 
@@ -93,16 +94,16 @@ class Corpus:
 def document(image, row):
     if image.size != (row["width"], row["height"]):
         raise ValueError("page dimensions disagree with generated labels")
-    lines = []
-    quads = []
-    for index, item in enumerate(row["lines"]):
-        if item["order"] != index:
-            raise ValueError("generated line order changed")
-        left, top, right, bottom = item["bbox"]
-        box = (int(left), int(top), int(np.ceil(right)), int(np.ceil(bottom)))
-        lines.append(Line(item["text"], box, item["role"], item.get("row", -1), item.get("column", -1)))
-        quads.append(item["quad"])
-    kinds = [line["kind"] for line in row["lines"]] if row["document_type"] in SCENES else None
+    items = row["lines"]
+    if any(item["order"] != i for i, item in enumerate(items)):
+        raise ValueError("generated line order changed")
+
+    def box(x, y, r, b):
+        return int(x), int(y), ceil(r), ceil(b)
+
+    lines = [Line(t["text"], box(*t["bbox"]), t["role"], t.get("row", -1), t.get("column", -1)) for t in items]
+    quads = [t["quad"] for t in items]
+    kinds = [t["kind"] for t in items] if row["document_type"] in SCENES else None
     return Document(
         image, lines, row["language"], row["document_type"], quads, row["renderer"], kinds, row.get("regions")
     )

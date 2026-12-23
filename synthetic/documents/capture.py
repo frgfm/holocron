@@ -6,7 +6,6 @@
 """Apply a single acquisition transform to page pixels and all levels of supervision."""
 
 import re
-from itertools import pairwise
 
 import holocron_print as native
 import numpy as np
@@ -104,8 +103,16 @@ def annotations(plan, positions, matrix, detail):
     bounds = np.concatenate((quads.min(1), quads.max(1)), axis=1)
     cells = [_corners(slot.cell_box) for slot in plan.slots if slot.cell_box is not None]
     cell_quads = iter(_project(matrix, cells)) if cells else iter(())
-    lines = []
-    for index, (slot, (_, stops)) in enumerate(zip(plan.slots, positions, strict=True)):
+    if detail != "line":
+        # Project shared character boundaries once per page, including spaces.
+        lengths = [len(s) for _, s in positions]
+        starts = np.cumsum([0, *lengths])
+        stops = np.concatenate([s for _, s in positions])[:, None]
+        a, b, c, d = np.repeat(source, lengths, axis=0).transpose(1, 0, 2)
+        edges = _project(matrix, np.stack((a + stops * (b - a), d + stops * (c - d)), axis=1))
+        del a, b, c, d, stops
+
+    def annotation(index, slot, advances):
         kind = slot.kind
         role = "cell" if slot.row >= 0 else _ROLES.get(kind, "body")
         face = slot.face
@@ -138,21 +145,18 @@ def annotations(plan, positions, matrix, detail):
         elif slot.column >= 0:
             line["column"] = slot.column
         if detail != "line":
-            a, b, c, d = source[index]
-            top = a + stops[:, None] * (b - a)
-            bottom = d + stops[:, None] * (c - d)
-            spans = [m.span() for m in re.finditer(r"\S+", slot.text)]
-            words = _project(matrix, [[top[i], top[j], bottom[j], bottom[i]] for i, j in spans])
-            line["words"] = [
-                {"text": slot.text[a:b], "start": a, "end": b, "quad": q.tolist()}
-                for (a, b), q in zip(spans, words, strict=True)
-            ]
+            points = edges[starts[index] : starts[index + 1]]
+
+            def word(i, j):
+                a, d = points[i].tolist()
+                b, c = points[j].tolist()
+                return {"text": slot.text[i:j], "start": i, "end": j, "quad": [a, b, c, d]}
+
+            line["words"] = [word(*m.span()) for m in re.finditer(r"\S+", slot.text)]
             if detail == "character":
-                # Code point i owns the strip between edges i and i+1. Store the
-                # shared edges once, including spaces, rather than duplicate quads.
-                if any(a >= b for a, b in pairwise(stops)):
+                if np.any(advances[1:] <= advances[:-1]):
                     raise ValueError("nonpositive character advance")
-                edges = np.stack([top, bottom], axis=1)
-                line["char_edges"] = _project(matrix, edges).tolist()
-        lines.append(line)
-    return lines
+                line["char_edges"] = points.tolist()
+        return line
+
+    return [annotation(i, slot, stops) for i, (slot, (_, stops)) in enumerate(zip(plan.slots, positions, strict=True))]

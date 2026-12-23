@@ -12,7 +12,7 @@ import random
 import time
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
-from itertools import repeat
+from itertools import chain, islice, repeat
 from pathlib import Path
 
 import numpy as np
@@ -115,17 +115,15 @@ def train_detector(pages, rng, device, steps, initial=None, slips=None, *, weigh
 
 
 def _layout_features(corpus, rng):
-    # Keep only the small graph for each page after decoding its window.
-    graphs = []
-    for batch in corpus.windows(rng):
-        for page in batch:
-            _, boxes = upright(page.image.size, page.quads)
-            features = layout_inputs(boxes, [line.text for line in page.lines], page.image.size)
-            labels = torch.tensor([PRINT_ROLES.index(line.role) for line in page.lines])
-            graphs.append((torch.from_numpy(features), labels))
-        if len(graphs) == len(corpus.offsets):
-            break
-    return graphs
+    def graph(page):
+        _, boxes = upright(page.image.size, page.quads)
+        features = layout_inputs(boxes, [line.text for line in page.lines], page.image.size)
+        labels = torch.tensor([PRINT_ROLES.index(line.role) for line in page.lines])
+        return torch.from_numpy(features), labels
+
+    # Take one pass over the repeating stream without retaining decoded pages.
+    pages = chain.from_iterable(corpus.windows(rng))
+    return [graph(page) for page in islice(pages, len(corpus.offsets))]
 
 
 def train_layout(pages, rng, steps):

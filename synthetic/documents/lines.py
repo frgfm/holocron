@@ -30,8 +30,7 @@ ALPHABET = PRINT + LONG_S + "¹²³≤≥µμ✓✗"
 
 
 def font_data(directory, records):
-    fonts = []
-    for record in records:
+    def load(record):
         path = directory / record["file"]
         if path.parent != directory:
             raise ValueError("expected a font filename")
@@ -39,8 +38,9 @@ def font_data(directory, records):
         if hashlib.sha256(data).hexdigest() != record["sha256"]:
             raise ValueError(f"font checksum mismatch: {path}")
         native_strips(data, 24, 400, 0, [PRINT])
-        fonts.append(data)
-    return fonts
+        return data
+
+    return [load(record) for record in records]
 
 
 def strip_tensor(a, rng=None, strength=1.0, text="", edges=None, *, worn=False):
@@ -122,12 +122,14 @@ def _text(rng, n, prose, fine=False):
 def _crops(pages):
     groups = defaultdict(list)
     prose = []
+    alphabet, printable = set(ALPHABET), set(PRINT)
     for page in pages:
+        gray = np.asarray(page.image if page.image.mode == "L" else page.image.convert("L"))
         for line, points in zip(page.lines, page.quads, strict=True):
             text = line.text.strip()
-            if not text or len(text) > 112 or not set(text).issubset(ALPHABET):
+            if not text or len(text) > 112 or not (chars := set(text)).issubset(alphabet):
                 continue
-            if len(text) >= 20 and set(text).issubset(PRINT):
+            if len(text) >= 20 and chars <= printable:
                 prose.append(text)
             quad = np.asarray(points, np.float32)
             if text.endswith("-") and page.renderer is None:
@@ -135,7 +137,7 @@ def _crops(pages):
                 quad = quad.copy()
                 dx, dy = quad[3] - quad[0]
                 quad[1:3] += np.array([dy, -dx]) * 0.32
-            a = ink(rectified_strip(page.image, quad))
+            a = ink(rectified_strip(gray, quad))
             h, w = a.shape
             if h and 2 <= w < 82 * h:
                 groups[round(w / h / 7)].append((a, text))

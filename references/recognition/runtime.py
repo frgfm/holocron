@@ -7,7 +7,7 @@
 
 import argparse
 import json
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from dataclasses import asdict, replace
 from functools import cache
 from itertools import combinations, groupby, pairwise, product
@@ -29,12 +29,13 @@ PRINT_ROLES = (*ROLES, "header")
 
 
 def _clusters(items, position, tolerance):
-    groups = []
-    for item in sorted(items, key=position):
-        if not groups or position(item) - position(groups[-1][0]) > tolerance:
-            groups.append([])
-        groups[-1].append(item)
-    return groups
+    ordered = sorted(items, key=position)
+    keys = list(map(position, ordered))
+    start = 0
+    while start < len(keys):
+        end = bisect_right(keys, keys[start] + tolerance, start + 1)
+        yield ordered[start:end]
+        start = end
 
 
 def _rows(cells):
@@ -359,11 +360,11 @@ def decode_boxes(probability, offsets, size, *, valid=None, receipt=False, clear
     scores = probability.ravel()[active].astype(np.float32, copy=False)
     edges = np.asarray([plane.ravel()[active] for plane in offsets], np.float32)
     votes = native.regions(active, scores, edges, probability.shape[::-1], receipt)
-    boxes = []
-    for x, right, top, bottom in votes:
+
+    def decode(x, right, top, bottom):
         width, height = right - x, bottom - top
         if width < (0.18 if receipt else 0.4) * height:
-            continue
+            return None
         pad = height * 0.12
         dy = height * 0.08 if receipt and clear and height >= 0.025 * h and width < 5 * height else 0
         box = (
@@ -372,9 +373,9 @@ def decode_boxes(probability, offsets, size, *, valid=None, receipt=False, clear
             min(size[0], round((right + pad) * sx)),
             min(size[1], round((bottom + dy) * sy)),
         )
-        if box[2] > box[0] and box[3] > box[1]:
-            boxes.append(box)
-    return boxes
+        return box if box[2] > box[0] and box[3] > box[1] else None
+
+    return [box for vote in votes if (box := decode(*vote)) is not None]
 
 
 def _fields(gray, box):
@@ -398,16 +399,24 @@ def merge_fragments(gray, boxes):
     # only if the underlying pixels show no column-sized gap between them.
     if len(boxes) < 2:
         return boxes
-    left, top, right, bottom = np.asarray(boxes).T
-    height = bottom - top
-    mid = (top + bottom) * 0.5
-    gap = left - right[:, None]
-    wide = right - left > 2 * height
-    adjacent = (gap >= -0.25 * height) & (gap <= height) & wide & wide[:, None]
-    adjacent &= abs(mid[:, None] - mid) < 0.18 * height
-    adjacent &= abs(height[:, None] - height) < 0.35 * height
+    left, top, right, bottom = zip(*boxes, strict=True)
+    height = [b - y for y, b in zip(top, bottom, strict=True)]
+    # Search a narrow band of baselines instead of allocating page-sized pair matrices.
+    rows = sorted(((y + b) / 2, i) for i, (x, y, r, b) in enumerate(boxes) if r - x > 2 * height[i])
+
+    def neighbors(mid, h):
+        lo = bisect_right(rows, (mid - 0.18 * h, len(boxes)))
+        hi = bisect_left(rows, (mid + 0.18 * h,))
+        return rows[lo:hi]
+
+    pairs = [
+        (i, j)
+        for mid, j in rows
+        for _, i in neighbors(mid, height[j])
+        if -0.25 * height[j] <= left[j] - right[i] <= height[j] and abs(height[i] - height[j]) < 0.35 * height[j]
+    ]
     merged = dict(enumerate(boxes))
-    for i, j in sorted(zip(*np.where(adjacent), strict=True), key=lambda pair: -left[pair[0]]):
+    for i, j in sorted(pairs, key=lambda pair: (-left[pair[0]], *pair)):
         if j not in merged:
             continue
         x, pad = (right[i] + left[j]) // 2, round(0.77 * height[j])
@@ -452,8 +461,8 @@ def layout_inputs(boxes, texts, size):
     features = [
         [
             len(t) / 40,
-            sum(c.isdigit() for c in t) / max(1, len(t)),
-            sum(c.isupper() for c in t) / max(1, len(t)),
+            sum(map(str.isdigit, t)) / max(1, len(t)),
+            sum(map(str.isupper, t)) / max(1, len(t)),
             min(10, t.count(" ")) * 0.2,
             t.endswith("-"),
             t[:1].islower(),
@@ -534,21 +543,21 @@ class CompactOCR:
     def recognize(self, image, boxes, batch_size=16, *, quads=None, min_confidence=0):
         if batch_size <= 0:
             raise ValueError("batch size must be positive")
-        crops = []
         if isinstance(image, Image.Image):
             image = _contrast(image)
-        if quads is None:
-            gray = np.asarray(image)
-        for i, box in enumerate(boxes):
+        gray = np.asarray(image)
+
+        def crop(i, box):
             if quads is not None:
-                crop = rectified_strip(image, quads[i])
-            else:
-                left, top, right, bottom = map(round, box)
-                pad = round((bottom - top) * 0.06)
-                crop = gray[max(0, top) : max(0, bottom), max(0, left - pad) : max(0, right + pad)]
-                if not crop.size:
-                    raise ValueError("line box must overlap the image")
-            crops.append(fit(ink(crop, scan=self.scan))[0])
+                return rectified_strip(gray, quads[i])
+            left, top, right, bottom = map(round, box)
+            pad = round((bottom - top) * 0.06)
+            pixels = gray[max(0, top) : max(0, bottom), max(0, left - pad) : max(0, right + pad)]
+            if not pixels.size:
+                raise ValueError("line box must overlap the image")
+            return pixels
+
+        crops = [fit(ink(crop(i, b), scan=self.scan))[0] for i, b in enumerate(boxes)]
         return [text if score >= (min_confidence or 0) else "" for text, score in self._read(crops, batch_size)]
 
     def _read(self, crops, batch_size):
@@ -652,7 +661,7 @@ class CompactOCR:
         additions, scene = [], False
         if extra is not None:
             boxes, additions, scene = select(
-                image,
+                gray,
                 boxes,
                 *extra,
                 lambda x: self._run("direction", images=x)[0],
@@ -712,24 +721,25 @@ class CompactOCR:
                 for i, row in enumerate(_rows(lines))
                 for j, c in enumerate(row)
             ] + margin
-        # Anchor vertical headings at the bottom of their row.
-        boxes = []
-        for line in lines:
-            x, y, r, b = line.box
-            if isinstance(line, OrientedLine):
-                y = max(y, b - (r - x))
-            boxes.append((x, y, r, b))
-        features = layout_inputs(boxes, [line.text for line in lines], size)
+
+        def features(items):
+            # Anchor vertical headings at the bottom of their row.
+            def box(line):
+                x, y, r, b = line.box
+                return (x, max(y, b - (r - x)), r, b) if isinstance(line, OrientedLine) else line.box
+
+            return layout_inputs([box(line) for line in items], [line.text for line in items], size)
+
         names = self.metadata["roles"]
         if columns:
             n = len(lines)
             ids = [i for i in range(n) if i < 8 or i >= n - 8 or i % max(1, n // 24) == 0]
-            roles, _ = self._layout(features[ids])
+            roles, _ = self._layout(features([lines[i] for i in ids]))
             labels = [names[r] for r in roles.argmax(1)]
             if 2 * labels.count("cell") < len(ids):
                 edges = {i: r for i, r in zip(ids, labels, strict=True) if r != "cell" and (i < 8 or i >= n - 8)}
                 return [replace(line, role=edges.get(i, "body")) for i, line in enumerate(lines)]
-        roles, scores = self._layout(features)
+        roles, scores = self._layout(features(lines))
         labeled = [replace(line, role=names[r]) for line, r in zip(lines, roles.argmax(1), strict=True)]
         return order_lines(labeled, scores) + margin
 

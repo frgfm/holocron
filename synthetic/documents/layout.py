@@ -146,6 +146,7 @@ def _wrap(text, face, width):
     # Keep wrapping independent of the rasterizer. The final image uses measured ink widths.
     line = ""
     length = 0
+    space = _width(face, " ") + face.tracking
     for word in text.split():
         span = _width(face, word) + len(word) * face.tracking
         if line and length + span > width * 0.97:
@@ -153,7 +154,7 @@ def _wrap(text, face, width):
             line = ""
             length = 0
         line = f"{line} {word}" if line else word
-        length += span + _width(face, " ") + face.tracking
+        length += span + space
     if line:
         yield line
 
