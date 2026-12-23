@@ -15,7 +15,6 @@ import numpy as np
 
 from references.classification._fonts import _sha256
 from references.recognition.documents import DOCUMENT_ALPHABET
-from references.recognition.runtime import rectified_strip
 from references.recognition.synth_ocr import read_page
 from synthetic.imaging import project
 
@@ -26,9 +25,10 @@ def check_geometry(row):
     lines = row["lines"]
     source = np.array([item["source_box"] for item in lines])
     # Lines in separate columns may share a baseline but must never share ink.
-    overlap = np.minimum(source[:, None, 2:], source[None, :, 2:]) - np.maximum(
-        source[:, None, :2], source[None, :, :2]
-    )
+    x, y, r, b = source.T
+    if np.any((r <= x) | (b <= y)):
+        raise ValueError("empty source box")
+    overlap = (x[:, None] < r) & (y[:, None] < b)
     wanted = source[:, [0, 1, 2, 1, 2, 3, 0, 3]].reshape(-1, 4, 2).astype(float)
     for i, line in enumerate(lines):
         if "source_quad" in line:
@@ -45,7 +45,7 @@ def check_geometry(row):
     if not np.allclose(source, np.hstack([wanted.min(1), wanted.max(1)]), atol=0.01, rtol=0):
         raise ValueError("source boxes disagree with line corners")
     # Oblique parallel labels can have overlapping enclosing boxes.
-    for i, j in zip(*np.triu((overlap > 1e-5).all(2), 1).nonzero(), strict=True):
+    for i, j in zip(*np.triu(overlap & overlap.T, 1).nonzero(), strict=True):
         p, q = wanted[i], wanted[j]
         axes = np.vstack((p[[1, 3]] - p[0], q[[1, 3]] - q[0])).T
         a, b = p @ axes, q @ axes
@@ -68,7 +68,7 @@ def check_geometry(row):
 
 
 def check_text(row, detail):
-    if row.get("document_type") == "receipt":
+    if row.get("document_type") in {"receipt", "register"}:
         fields = row.get("fields", {})
         if set(fields) != {"company", "date", "total"} or any(
             [line["text"] for line in row["lines"] if line["kind"] == key] != [text] for key, text in fields.items()
@@ -129,9 +129,12 @@ def audit(path):
             check_geometry(row)
             check_text(row, recipe["configuration"]["detail"])
             stats["pages"] += 1
-            for line, quad in zip(lines, page.quads, strict=True):
+            # Only the rectified height is needed. Avoid warping every text crop.
+            q = np.asarray(page.quads, np.float32)
+            sides = np.linalg.norm(q[:, :2] - q[:, 3:1:-1], axis=2)
+            small = np.rint(sides.mean(1)) <= 18
+            for line, tiny in zip(lines, small.tolist(), strict=True):
                 fonts.add(line["font"])
-                strip = rectified_strip(page.image, quad)
                 # Thin strokes can fill the entire strip. Include surrounding
                 # paper when checking for erased characters.
                 left, top, right, bottom = page.lines[line["order"]].box
@@ -148,7 +151,7 @@ def audit(path):
                 stats["lines"] += 1
                 stats["characters"] += len(line["text"])
                 stats["cells"] += int(line["role"] == "cell")
-                stats["small_print"] += int(strip.height <= 18)
+                stats["small_print"] += tiny
                 stats["words"] += len(line["text"].split())
     if any(stats[name] != value for name, value in recipe["counts"].items()):
         raise ValueError("corpus totals disagree with recipe")

@@ -52,6 +52,12 @@ struct MixedPageTest {
         precondition(slip("TOTAL HT 7,00").amount.value.isEmpty && slip("À payer 8,40").amount.value == "8,40")
         precondition(slip("TOTAL CASH 10.00", "CHANGE 1.80").amount.value.isEmpty)
         precondition(slip("TOTAL|CASH|10.00").amount.value.isEmpty)
+        precondition(slip("TOTAL|4|7.00").amount.value.isEmpty)
+        precondition(slip("Total 6% supplies|12.00", "Item total|8.00").amount.value.isEmpty)
+        precondition(slip("TOTAL|a1.50").amount.value.isEmpty && slip("PAYABLE|RM12.50").amount.value == "12.50")
+        let grouped = slip("TOTAL Rp|25.000")
+        precondition(grouped.amount.value == "25.000" && grouped.amount.inferred && slip("TOTAL|25.000").amount.value.isEmpty)
+        precondition(slip("GST payable (6%)|3.40", "GST Summary", "TOTAL|3.40").amount.value.isEmpty)
         precondition(slip("TOTAL", "TOTAL PAID 10.00", "Amount due 0.00").amount.value.isEmpty)
         precondition(slip("TOTAL|8.20", "Rounding|0.00", "Cash|10.00").amount.value == "8.20")
         precondition(slip("TOTAL 8.19", "Rounding 0.01", "Net tax 0.83").amount.value.isEmpty)
@@ -68,6 +74,13 @@ struct MixedPageTest {
         precondition(ambiguous.totals.map(\.value) == ["9.00", "10.00"])
         let taxed = slip("GRAND TOTAL 54.20 TAX 4.20")
         precondition(taxed.amount.line == 0 && taxed.amount.value.isEmpty && taxed.totals.map(\.value) == ["54.20", "4.20"])
+
+        let body = [10, 110].flatMap { x in
+            stride(from: 40, to: 340, by: 15).map { CGRect(x: x, y: $0, width: 92, height: 12) }
+        }
+        var boxes = body
+        boxes[4] = boxes[4].union(boxes.remove(at: 24))
+        precondition(OCR.columns(boxes.reversed(), height: 380) == body)
 
         let sheet = try await sample("Codes")
         precondition(sheet.lines.contains { $0.text == "9359076466588" })

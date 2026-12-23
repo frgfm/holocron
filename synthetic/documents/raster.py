@@ -34,7 +34,7 @@ def _rust(slots):
         for i, result in zip(indices, batch, strict=True):
             ordered[i] = result
     for size, data, edges in ordered:
-        yield Image.frombytes("L", size, data), np.asarray(edges)
+        yield Image.frombuffer("L", size, data), edges
 
 
 @lru_cache(maxsize=16384)
@@ -166,7 +166,7 @@ def browser():
         yield _Browser(page)
 
 
-def paint(plan, renderer="pillow", session=None):
+def paint(plan, renderer="pillow", session=None, *, advances=True):
     if renderer not in RENDERERS or (renderer in BROWSER_RENDERERS and session is None):
         raise ValueError("select pillow, rust or supply a browser session for chromium or pdf")
     if renderer in BROWSER_RENDERERS:
@@ -187,8 +187,10 @@ def paint(plan, renderer="pillow", session=None):
         mask = strip.crop(bounds)
         # Character positions describe advance intervals on the line. In a
         # ligature some characters share ink. They are not segmentation masks.
-        stops = np.clip((starts - bounds[0]) / mask.width, 0, 1)
-        stops[0], stops[-1] = 0, 1
+        stops = None
+        if advances:
+            stops = ((np.asarray(starts) - bounds[0]) / mask.width).clip(0, 1)
+            stops[0], stops[-1] = 0, 1
         width = min(slot.width, mask.width)
         height = min(round(slot.face.size * 1.14), mask.height)
         if mask.size != (width, height):

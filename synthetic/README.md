@@ -51,9 +51,12 @@ For [code localization training](../references/recognition/COMPACT.md#mixed-dire
 
 Use `--layouts receipt` for English and French thermal receipts. Each page records `fields.company`, `fields.date` and `fields.total` with matching line `kind` tags. Prices mix whole units, tenths and smaller increments. The generator calculates discounts, tax and change in integer cents. Some cash slips show a pre-rounding total, an adjustment and a final amount rounded to five cents. Only the final amount gets the `total` tag. See the [training recipe](../references/recognition/COMPACT.md#thermal-receipts).
 
+Use `--layouts register` for faded print, separate quantities and grouped whole-unit prices.
+
 ## Control the data distribution
 
 - **Layout** cycles through invoices, account statements, technical catalogs, directories, newspapers, scientific papers and contracts. Use `--layouts directory catalog` to focus on dense small print. Use `--languages fr` to generate French only.
+- **Reading order** runs down two to eight columns in `columns` (zero-based `column` labels) and across rows in `ledger`. Try [training on both](../references/recognition/COMPACT.md#dense-pages-and-narrow-fields).
 - **Type** samples a family before a face. It varies font size, tracking and weight across headings and body text. The renderer requests the weight in each line's metadata. A fixed face retains its own weight. Variable fonts clamp to their supported range. The page grammar produces references, names, prices, balances, quantities, units, dates and synthetic prose.
 - **Rendering** supports Pillow, Rust, Chromium and PDF. The optional Chromium backend shapes text in the browser with local fonts, kerning and ligatures. The PDF path prints the same text strips to vector PDF and rasterizes them with PDFium. All paths place measured ink in the same page slots. The PDF is an intermediate representation. The output contains raster images.
 - **Capture** cycles through clean, scan, copy and photo, one per source by default. Explicit `--captures clean scan copy photo` generates all four. Scans add ink spread or thinning, skew, resampling, blur, contrast shifts, uneven lighting, noise and JPEG compression. Copies add thresholding. Photos add projective distortion and a shadow. These are grayscale simulations. They do not model arbitrary folds or occlusion.

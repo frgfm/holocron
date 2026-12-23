@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+import Accelerate
 import CoreGraphics
 import CoreImage
 import CoreML
@@ -20,6 +21,7 @@ struct OCR {
 
     private struct Metadata: Decodable {
         let format: Int?
+        let register: Bool?
         let alphabet: String
         let roles: [String]
         let scene_order: [Double]?
@@ -41,7 +43,8 @@ struct OCR {
     var receipt = false
     private let detectors: [MLModel]
     private let detectorOutputs: [String]
-    private let hasProfile: Bool
+    private let hasProfile, hasRegister: Bool
+    private var narrowFields: Bool { receipt && hasRegister }
     private let reader, layout: MLModel
     let direction: MLModel?
     let sceneOrder: [Double]
@@ -63,6 +66,7 @@ struct OCR {
         guard (2 ... 5).contains(format), !info.alphabet.isEmpty, !info.roles.isEmpty else { throw Failure.model }
         alphabet = Array(info.alphabet)
         roles = info.roles
+        hasRegister = info.register == true
         sceneOrder = info.scene_order ?? []
         guard sceneOrder.isEmpty || sceneOrder.count == 16 else { throw Failure.model }
         detectorOutputs = Array(["regions", "oriented", "codes"].prefix(format - 1))
@@ -180,9 +184,7 @@ struct OCR {
         let uniform = span >= 120 && [48, 48 * 96, 49 * 96 - 1, 95 * 96 + 48].allSatisfy {
             abs(Int(sample[$0]) - edge) < 12
         }
-        let center: [UInt8] = uniform ? (32 ..< 64).flatMap { y -> ArraySlice<UInt8> in
-            sample[(y * 96 + 32) ..< (y * 96 + 64)]
-        } : []
+        let center = uniform ? Self.center(sample, inset: 32) : []
         if solid(center, edge < 128 ? 255 : 0) {
             let (ink, bg, _) = Ink.levels(center, 1)
             if bg > edge && (ink < 136 || bg - ink < 10) { return nil }
@@ -234,8 +236,17 @@ struct OCR {
                 } else { for i in area { bytes[i] = 255 - bytes[i] } }
             }
         }
-        guard !bytes.isEmpty, let provider = CGDataProvider(data: Data(bytes) as CFData) else { return nil }
-        return CGImage(width: w, height: h, bitsPerComponent: 8, bitsPerPixel: 8, bytesPerRow: w,
+        return bytes.isEmpty ? nil : try? grayImage(bytes, w)
+    }
+
+    private static func center(_ sample: [UInt8], inset: Int) -> [UInt8] {
+        let span = inset ..< 96 - inset
+        return span.flatMap { y in sample[(y * 96 + inset) ..< ((y + 1) * 96 - inset)] }
+    }
+
+    private func grayImage(_ bytes: [UInt8], _ w: Int) throws -> CGImage? {
+        guard let provider = CGDataProvider(data: Data(bytes) as CFData) else { throw Failure.image }
+        return CGImage(width: w, height: bytes.count / w, bitsPerComponent: 8, bitsPerPixel: 8, bytesPerRow: w,
                        space: CGColorSpaceCreateDeviceGray(), bitmapInfo: [], provider: provider,
                        decode: nil, shouldInterpolate: false, intent: .defaultIntent)
     }
@@ -441,11 +452,49 @@ struct OCR {
         return (w, h, width, ratio, assemble(0, 1, 3), direction == nil ? [] : assemble(1, 2, 4), codes)
     }
 
-    func recognize(_ image: CGImage) async throws -> ([Line]?, [Barcode]) {
+    private func localPaper(_ image: CGImage) throws -> CGImage {
+        guard narrowFields else { return image }
+        let w = image.width, h = image.height
+        let sample = try pixels(image, width: 96, height: 96, sample: true)
+        let (lo, paper, _) = Ink.levels(Self.center(sample, inset: 16), 1)
+        guard (6 ..< 176).contains(paper - lo), paper < 248 else { return image }
+
+        // Subtract the local paper level. Limit the gain in shadows and on blank paper.
+        func mean(_ input: [UInt8], _ divisor: Double) -> [UInt8]? {
+            let k = 1 + 2 * UInt32((Double(min(w, h)) / divisor).rounded())
+            var out = [UInt8](repeating: 0, count: input.count)
+            let err = input.withUnsafeBytes { src in
+                out.withUnsafeMutableBytes { dst in
+                    var a = vImage_Buffer(data: UnsafeMutableRawPointer(mutating: src.baseAddress!), height: UInt(h), width: UInt(w), rowBytes: w)
+                    var b = a
+                    b.data = dst.baseAddress!
+                    return vImageBoxConvolve_Planar8(&a, &b, nil, 0, 0, k, k, 0, vImage_Flags(kvImageEdgeExtend))
+                }
+            }
+            return err == kvImageNoError ? out : nil
+        }
+        let gray = try pixels(image, width: w, height: h)
+        guard let bg = mean(gray, 38) else { return image }
+        var ink = [UInt8](repeating: 0, count: gray.count)
+        for i in gray.indices {
+            ink[i] = UInt8(clamping: Int(bg[i]) - Int(gray[i]))
+        }
+        guard let depth = mean(ink, 24) else { return image }
+        let gain = min(3, max(1, 80 / Float(paper - lo)))
+        let gains = (0 ... 255).map { min(4.5 * gain, max(1.25, 40 * gain / (6 + Float($0)))) }
+        for i in ink.indices {
+            ink[i] = UInt8(clamping: 240 + Int(Float(Int(gray[i]) - Int(bg[i])) * gains[Int(depth[i])]))
+        }
+        return try grayImage(ink, w) ?? image
+    }
+
+    func recognize(_ sourceImage: CGImage) async throws -> ([Line]?, [Barcode]) {
+        let image = try localPaper(sourceImage)
         async let source = pixels(image, width: image.width, height: image.height)
         // Upscaling a short slip fragments dots and ruled lines. Give longer
         // receipts more rows while keeping a similar number of pixels per glyph.
-        let edge = receipt ? min(1152, max(704, 448 * max(image.width, image.height) / min(image.width, image.height))) : Self.edge
+        let clear = narrowFields && image === sourceImage
+        let edge = receipt ? min(1152, max(clear ? 640 : 704, 448 * max(image.width, image.height) / min(image.width, image.height))) : Self.edge
         var maps = try await detect(image, edge: edge)
         let w = maps.w, h = maps.h, width = maps.stride, scale = maps.scale
         // Upsampling small photos can blur wide bars. Check a thumbnail
@@ -455,7 +504,7 @@ struct OCR {
         async let codes = retry ? detect(image, edge: 320).codes : found
         do {
             let horizontal = try components(&maps.normal, stride: width, width: w, height: h,
-                                            threshold: -1.1, peak: 2.2, minimum: 9)
+                                            threshold: -1.1, peak: narrowFields ? 1.35 : 2.2, minimum: narrowFields ? 5 : 9)
             let others: [Component]
             do {
                 others = maps.angled.isEmpty ? [] : try components(
@@ -468,7 +517,8 @@ struct OCR {
             }
             let geometry = maps.angled
             async let candidates = angled(others, data: geometry, stride: width / 2, scale: scale)
-            let normal = try await boxes(horizontal, maps.normal, stride: width, sx: scale.x, sy: scale.y, image: image)
+            let normal = try await boxes(horizontal, maps.normal, stride: width, sx: scale.x, sy: scale.y,
+                                         image: image, clear: clear)
             let text = try await transcribe(image, source, normal, candidates)
             let symbols = try await codes
             return try await (arrange(text, image, symbols), symbols)
@@ -608,7 +658,7 @@ struct OCR {
     }
 
     private func boxes(_ components: [Component], _ data: [Float], stride width: Int, sx: Double, sy: Double,
-                       image: CGImage) async throws -> [CGRect]
+                       image: CGImage, clear: Bool) async throws -> [CGRect]
     {
         let size = data.count / 3
         return try await Self.concurrent(components) { item -> CGRect? in
@@ -620,13 +670,16 @@ struct OCR {
                 top.append(cy - 8 * log1p(exp(data[size + k])))
                 bottom.append(cy + 8 * log1p(exp(data[2 * size + k])))
             }
-            let t = Self.median(&top), b = Self.median(&bottom), pad = (b - t) * 0.12
-            guard t.isFinite, b.isFinite, b > t, Double(right - left) >= 0.4 * (b - t) else { return nil }
+            let t = Self.median(&top), b = Self.median(&bottom), h = b - t, w = Double(right - left)
+            guard h.isFinite, h > 0, w >= (narrowFields ? 0.18 : 0.4) * h else { return nil }
+            let pad = h * 0.12
             let x0 = max(0, ((Double(left) - pad) * sx).rounded()), x1 = min(
                 Double(image.width),
                 ((Double(right) + pad) * sx).rounded()
             )
-            let y0 = max(0, (t * sy).rounded()), y1 = min(Double(image.height), (b * sy).rounded())
+            // Keep descenders and decimal commas on large, short price lines.
+            let dy = clear && h * sy >= 0.025 * Double(image.height) && w < 5 * h ? 0.08 * h : 0
+            let y0 = max(0, ((t - dy) * sy).rounded()), y1 = min(Double(image.height), ((b + dy) * sy).rounded())
             return y1 > y0 && x1 > x0 ? CGRect(x: x0, y: y0, width: x1 - x0, height: y1 - y0) : nil
         }.compactMap { $0 }
     }
@@ -684,6 +737,32 @@ struct OCR {
             } else { result.append(box) }
         }
         return result.sorted { $0.minY < $1.minY }
+    }
+
+    // A till row can contain a quantity, a label and a price separated by blank paper.
+    private func fields(_ box: CGRect, _ page: [UInt8], _ stride: Int) -> [CGRect] {
+        let w = Int(box.width), h = Int(box.height)
+        guard w >= 2 * h, h >= 5 else { return [box] }
+        let x = Int(box.minX), y = Int(box.minY)
+        var ink = [UInt8](repeating: 255, count: w), paper: UInt8 = 0
+        for j in y ..< y + h {
+            for i in 0 ..< w {
+                let v = page[j * stride + x + i]
+                ink[i] = min(ink[i], v)
+                paper = max(paper, v)
+            }
+        }
+        let low = ink.min()!, limit = low + UInt8(Int(paper - low) * 55 / 100)
+        var start = 0, last = 0, parts = [CGRect]()
+        for i in 0 ..< w where ink[i] < limit {
+            if i - last > h, last - start > h / 4, w - i > h / 4 {
+                parts.append(CGRect(x: x + start, y: y, width: last + 2 - start, height: h))
+                start = i - 1
+            }
+            last = i
+        }
+        parts.append(CGRect(x: x + start, y: y, width: w - start, height: h))
+        return parts
     }
 
     struct Strip {
@@ -897,22 +976,67 @@ struct OCR {
         return lines
     }
 
-    private func order(_ lines: [Line], _ size: CGSize) async throws -> [Line] {
-        let n = lines.count
-        guard n > 0 else { return [] }
-        if receipt {
-            // A slip has one list of rows. Skip document layout and keep prices beside their labels.
-            var heights = lines.map { Float($0.box.height) }
-            let tolerance = 0.65 * Self.median(&heights)
-            var rows = [[Line]]()
-            for line in lines.sorted(by: { $0.box.maxY < $1.box.maxY }) {
-                if let first = rows.last?.first, line.box.maxY - first.box.maxY <= tolerance {
-                    rows[rows.count - 1].append(line)
-                } else { rows.append([line]) }
-            }
-            return rows.flatMap { $0.sorted { $0.box.minX < $1.box.minX } }
+    private static func clusters<T>(_ items: [T], _ tolerance: CGFloat, _ axis: (T) -> CGFloat) -> [[T]] {
+        var rows = [[T]]()
+        for item in items.sorted(by: { axis($0) < axis($1) }) {
+            if let first = rows.last?.first, axis(item) - axis(first) <= tolerance {
+                rows[rows.count - 1].append(item)
+            } else { rows.append([item]) }
         }
-        let features = lines.map { line -> [Float] in
+        return rows
+    }
+
+    // Long, aligned paragraphs can share baselines across a narrow gutter.
+    // Split crossings before recognition, leaving irregular blocks and tables to layout.
+    static func columns(_ boxes: [CGRect], height: Int) -> [CGRect]? {
+        guard boxes.count >= 32 else { return nil }
+        var heights = boxes.map { Float($0.height) }
+        let h = median(&heights)
+        let body = boxes.filter { $0.width > 4 * h && (0.55 * h ... 1.6 * h).contains($0.height) }
+        let groups = clusters(body, h, \.minX).filter { $0.count >= 10 && 22 * $0.count >= boxes.count }
+        guard groups.count >= 2, groups.reduce(0, { $0 + $1.count }) >= Int(Double(boxes.count) * 0.87) else { return nil }
+        let starts = groups.map { $0[$0.count / 2].minX }
+        let pitch = zip(starts.dropFirst(), starts).map { $0 - $1 }
+        guard pitch.min()! > 5 * h, pitch.max()! <= 1.25 * pitch.min()! else { return nil }
+        // Exclude isolated page headers and footers aligned with the body.
+        let ys = groups.map { $0.map(\.midY).sorted() }
+        let first = ys.map { $0[1] - h * 1.85 }
+        let last = ys.map { $0[$0.count - 2] + h * 1.85 }
+        guard last.min()! - first.max()! >= Double(height) * 0.42 else { return nil }
+        let top = first.min()!, bottom = last.max()!
+        var parts = [[CGRect]](repeating: [], count: starts.count + 2)
+        for b in boxes {
+            if b.midY < top { parts[0].append(b); continue }
+            if b.midY > bottom { parts[starts.count + 1].append(b); continue }
+            var i = starts.lastIndex { $0 - h <= b.minX } ?? 0
+            var l = b.minX
+            while i + 1 < starts.count, starts[i + 1] + 2 * h < b.maxX {
+                guard b.height <= h * 1.65 else { return nil }
+                let x = starts[i + 1]
+                parts[i + 1].append(CGRect(x: l, y: b.minY, width: (x - 0.65 * h).rounded() - l, height: b.height))
+                l = x
+                i += 1
+            }
+            parts[i + 1].append(CGRect(x: l, y: b.minY, width: b.maxX - l, height: b.height))
+        }
+        guard parts.reduce(0, { $0 + $1.count }) <= 1500 else { return nil }
+        return parts.flatMap { clusters($0, 0.5 * h, \.midY) }.flatMap { $0.sorted { $0.minX < $1.minX } }
+    }
+
+    private func order(_ lines: [Line], _ size: CGSize, columns: Bool) async throws -> [Line] {
+        guard !lines.isEmpty else { return [] }
+        if receipt {
+            var heights = lines.map { Float($0.box.height) }
+            return Self.clusters(lines, 0.65 * Self.median(&heights), \.box.maxY)
+                .flatMap { $0.sorted { $0.box.minX < $1.box.minX } }
+        }
+        // Once column order is known, only classify the margins with a sample of body context.
+        let sample = columns ? lines.indices.filter {
+            $0 < 8 || $0 >= lines.count - 8 || $0.isMultiple(of: max(1, lines.count / 24))
+        } : Array(lines.indices)
+        let n = sample.count
+        let features = sample.map { i -> [Float] in
+            let line = lines[i]
             var b = line.box
             if !line.transform.isIdentity, b.height > b.width { b.origin.y = b.maxY - b.width; b.size.height = b.width }
             let t = line.text, count = Float(t.count)
@@ -935,7 +1059,7 @@ struct OCR {
         for i in 0 ..< (groups - 1) {
             for j in (i + 1) ..< groups {
                 try Task.checkCancellation()
-                let ids = lines.indices.filter { $0 % groups == i || $0 % groups == j }
+                let ids = features.indices.filter { $0 % groups == i || $0 % groups == j }
                 let x = try tensor(ids.flatMap { features[$0] }, [ids.count, 10])
                 let output = try await predict(layout, ["lines": x], ["roles", "scores"])
                 guard output[0].count == ids.count * roles.count,
@@ -951,12 +1075,15 @@ struct OCR {
                 }
             }
         }
-        let labelled = lines.enumerated().map { k, value in
-            var line = value
-            line.role = roles[roles.indices.max { votes[k * roles.count + $0] < votes[k * roles.count + $1] }!]
-            return line
+        var labelled = lines, cells = 0
+        for (k, i) in sample.enumerated() {
+            let role = roles[roles.indices.max { votes[k * roles.count + $0] < votes[k * roles.count + $1] }!]
+            if role == "cell" { cells += 1 }
+            if !columns || i < 8 || i >= lines.count - 8 { labelled[i].role = role }
         }
-        return ranked(labelled, &cost)
+        // A regular grid of text cells can have the same margins as prose.
+        if columns, cells * 2 >= n { return try await order(lines, size, columns: false) }
+        return columns ? labelled : ranked(labelled, &cost)
     }
 
     func ranked(_ lines: [Line], _ cost: inout [Float]) -> [Line] {
@@ -982,10 +1109,14 @@ struct OCR {
     }
 
     private func transcribe(_ image: CGImage, _ page: [UInt8], _ boxes: [CGRect], _ regions: [Region]) async throws
-        -> ([Line], [Line], Bool)
+        -> ([Line], [Line], Bool, Bool)
     {
-        let initial = joined(boxes, image)
-        let overlap = (receipt || initial.count >= 48) && regions.allSatisfy { abs($0.x.y) <= 2 * $0.height }
+        let merged = joined(boxes, image)
+        let columns = receipt ? nil : Self.columns(merged, height: image.height)
+        let split = narrowFields ? merged.flatMap { fields($0, page, image.width) } : columns ?? merged
+        let initial = split.count <= 1500 ? split : merged
+        // A single slanted proposal need not stall the upright reader. Recheck the box count after selection.
+        let overlap = receipt || initial.count >= 48
         async let direct = overlap ? upright(initial, page, image.width) : []
         var normal = initial
         let mixed: Bool
@@ -993,12 +1124,12 @@ struct OCR {
         (extras, mixed) = try await select(&normal, regions, page, image.width)
         guard normal.count + extras.count <= 1500 else { throw Failure.dense }
         let lines = try await (overlap && initial.count == normal.count ? direct : upright(normal, page, image.width))
-        return (lines, extras, mixed)
+        return (lines, extras, mixed, columns != nil)
     }
 
     // Code regions matter only when filtering the finished lines. Keep their retry off the reading path.
-    private func arrange(_ text: ([Line], [Line], Bool), _ image: CGImage, _ codes: [Barcode]) async throws -> [Line] {
-        var (lines, extras, mixed) = text
+    private func arrange(_ text: ([Line], [Line], Bool, Bool), _ image: CGImage, _ codes: [Barcode]) async throws -> [Line] {
+        var (lines, extras, mixed, columns) = text
         let size = CGSize(width: image.width, height: image.height)
         for code in codes {
             lines.removeAll(where: code.covers)
@@ -1016,6 +1147,6 @@ struct OCR {
                 lines.append(line)
             } else { margin.append(line) }
         }
-        return try await order(lines, size) + margin
+        return try await order(lines, size, columns: columns && extras.isEmpty) + margin
     }
 }

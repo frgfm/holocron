@@ -18,19 +18,23 @@ _CORNERS = np.array([[0, 1, 2, 3], [1, 0, 3, 2], [3, 2, 1, 0], [2, 3, 0, 1]])
 
 
 def rectified_strip(image, quad):
+    # Keep array inputs as arrays so many crops can share the same page pixels.
     points = np.array(quad, np.float32)
-    sides = np.linalg.norm(points - np.roll(points, 1, axis=0), axis=1)
+    sides = np.linalg.norm(points - points[[3, 0, 1, 2]], axis=1)
     w = max(1, round(float((sides[1] + sides[3]) / 2)))
     h = max(1, round(float((sides[0] + sides[2]) / 2)))
     # Clip before cropping. Pillow fills out-of-page pixels with black.
-    lo = np.clip(np.floor(points.min(0)).astype(int) - 2, 0, np.subtract(image.size, 1))
-    hi = np.clip(np.ceil(points.max(0)).astype(int) + 2, lo + 1, image.size)
-    crop = np.asarray(image.crop((*lo, *hi)).convert("L"))
+    pil = isinstance(image, Image.Image)
+    size = image.size if pil else image.shape[::-1]
+    lo = np.clip(np.floor(points.min(0)).astype(int) - 2, 0, np.subtract(size, 1))
+    hi = np.clip(np.ceil(points.max(0)).astype(int) + 2, lo + 1, size)
+    crop = np.asarray(image.crop((*lo, *hi)).convert("L")) if pil else image[lo[1] : hi[1], lo[0] : hi[0]]
     points -= lo
     target = np.array([[0, 0], [w, 0], [w, h], [0, h]], np.float32)
     # Quads describe pixel edges. The sampler maps integer pixel centers.
     # Without the half-pixel translation a reflection loses the last column.
-    return Image.fromarray(warp(crop, perspective(target - 0.5, points - 0.5), (w, h), border=255, cubic=True))
+    pixels = warp(crop, perspective(target - 0.5, points - 0.5), (w, h), border=255, cubic=True)
+    return Image.fromarray(pixels) if pil else pixels
 
 
 def thumbnail(coverage, rng=None):
@@ -177,19 +181,20 @@ def join(image, quads):
         for j in np.flatnonzero(ok & (groups != groups[i])):
             if gap[j] <= 1.1 * height[i] or _connected(image, center, u[i], normal[i], width[i], height[i], gap[j]):
                 groups[groups == groups[j]] = groups[i]
-    out = []
-    for group in np.unique(groups):
-        idx = np.flatnonzero(groups == group)
+
+    def combine(idx):
         if len(idx) == 1:
-            out.append(q[idx[0]])
-        else:
-            k = idx[width[idx].argmax()]
-            axes = np.array([u[k], normal[k]])
-            z = q[idx].reshape(-1, 2) @ axes.T
-            a, b = z.min(0)
-            c, d = z.max(0)
-            out.append(np.array([[a, b], [c, b], [c, d], [a, d]]) @ axes)
-    return out
+            return q[idx[0]]
+        k = idx[width[idx].argmax()]
+        axes = np.array([u[k], normal[k]])
+        z = q[idx].reshape(-1, 2) @ axes.T
+        a, b = z.min(0)
+        c, d = z.max(0)
+        return np.array([[a, b], [c, b], [c, d], [a, d]]) @ axes
+
+    order = groups.argsort(kind="stable")
+    cuts = np.flatnonzero(np.diff(groups[order])) + 1
+    return [combine(idx) for idx in np.split(order, cuts)]
 
 
 def _reconcile(quads, boxes):

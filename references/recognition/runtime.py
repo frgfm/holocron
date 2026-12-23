@@ -7,15 +7,17 @@
 
 import argparse
 import json
+from bisect import bisect_left, bisect_right
 from dataclasses import asdict, replace
 from functools import cache
-from itertools import combinations, groupby, product
+from itertools import combinations, groupby, pairwise, product
+from operator import itemgetter
 from pathlib import Path
 from statistics import median
 
 import holocron_print as native
 import numpy as np
-from PIL import Image, ImageOps
+from PIL import Image, ImageChops, ImageFilter, ImageOps
 
 from references.recognition.documents import ROLES, Line, OrientedLine
 from references.recognition.orientation import order_features, rectified_strip, select
@@ -26,14 +28,62 @@ UNIT = 8.0
 PRINT_ROLES = (*ROLES, "header")
 
 
+def _clusters(items, position, tolerance):
+    ordered = sorted(items, key=position)
+    keys = list(map(position, ordered))
+    start = 0
+    while start < len(keys):
+        end = bisect_right(keys, keys[start] + tolerance, start + 1)
+        yield ordered[start:end]
+        start = end
+
+
 def _rows(cells):
     scale = median(c.box[3] - c.box[1] for c in cells)
-    rows = []
-    for cell in sorted(cells, key=lambda c: c.box[3]):
-        if not rows or cell.box[3] - rows[-1][0].box[3] > scale * 0.65:
-            rows.append([])
-        rows[-1].append(cell)
+    rows = _clusters(cells, lambda c: c.box[3], 0.65 * scale)
     return [sorted(row, key=lambda c: c.box[0]) for row in rows]
+
+
+def _columns(boxes, height):
+    # Look for repeated margins with a shared vertical span.
+    if len(boxes) < 32:
+        return None
+    h = median(b - y for _, y, _, b in boxes)
+    body = (p for p in boxes if p[2] - p[0] > 4 * h and 0.55 * h <= p[3] - p[1] <= 1.6 * h)
+    minimum = max(10, len(boxes) / 22)
+    groups = [g for g in _clusters(body, itemgetter(0), h) if len(g) >= minimum]
+    starts = [g[len(g) // 2][0] for g in groups]
+    pitch = [b - a for a, b in pairwise(starts)]
+    enough = sum(map(len, groups)) >= int(0.87 * len(boxes))
+    if not enough or not pitch or min(pitch) <= 5 * h or max(pitch) > 1.25 * min(pitch):
+        return None
+
+    def center(p):
+        return (p[1] + p[3]) / 2
+
+    ys = [sorted(map(center, g)) for g in groups]
+    first, last = [y[1] - 1.85 * h for y in ys], [y[-2] + 1.85 * h for y in ys]
+    if min(last) - max(first) < 0.42 * height:
+        return None
+    top, bottom = min(first), max(last)
+    parts = [[] for _ in range(len(starts) + 2)]
+    for box in boxes:
+        mid = center(box)
+        if not top <= mid <= bottom:
+            parts[0 if mid < top else -1].append(box)
+            continue
+        x, y, r, b = box
+        i = max(1, bisect_right(starts, x + h))
+        while i < len(starts) and starts[i] + 2 * h < r:
+            if b - y > 1.65 * h:
+                return None
+            parts[i].append((x, y, round(starts[i] - 0.65 * h), b))
+            x = starts[i]
+            i += 1
+        parts[i].append((x, y, r, b))
+    if sum(map(len, parts)) > 1500:
+        return None
+    return [p for part in parts for row in _clusters(part, center, 0.5 * h) for p in sorted(row, key=itemgetter(0))]
 
 
 def table_cells(cells):
@@ -227,6 +277,25 @@ def _contrast(image):
     return gray
 
 
+def _local_paper(image):
+    sample = np.asarray(image.resize((96, 96), Image.Resampling.NEAREST))[16:80, 16:80]
+    lo, paper = map(int, np.percentile(sample, [1, 50], method="inverted_cdf"))
+    if not 6 <= paper - lo < 176 or paper >= 248:
+        return image
+    # A shadow changes more slowly than a stroke. Avoid amplifying blank paper.
+    size = min(image.size)
+    background = image.filter(ImageFilter.BoxBlur(round(size / 38)))
+    depth = ImageChops.subtract(background, image).filter(ImageFilter.BoxBlur(round(size / 24)))
+    boost = min(3, max(1, 80 / (paper - lo)))
+    gain = np.clip(40 * boost / (6 + np.arange(256, dtype=np.float32)), 1.25, 4.5 * boost)
+    pixels, bg, ink = np.array(image), np.asarray(background), np.asarray(depth)
+    for y in range(0, len(pixels), 128):
+        tile = slice(y, y + 128)
+        delta = (pixels[tile].astype(np.float32) - bg[tile]) * gain[ink[tile]]
+        pixels[tile] = (240 + np.trunc(delta)).clip(0, 255)
+    return Image.fromarray(pixels)
+
+
 def deskew(image, threads=4):
     pixels = np.asarray(image)
     inverse = _sheet(pixels, threads)
@@ -283,29 +352,46 @@ def bounds(points, size):
     return (*start.tolist(), *end.tolist())
 
 
-def decode_boxes(probability, offsets, size, *, valid=None):
+def decode_boxes(probability, offsets, size, *, valid=None, receipt=False, clear=True):
     h, w = valid or probability.shape
     sx, sy = size[0] / w, size[1] / h
     # Transfer only the sparse center pixels that vote for a line.
     active = np.flatnonzero(probability >= -1.1).astype(np.int32)
     scores = probability.ravel()[active].astype(np.float32, copy=False)
     edges = np.asarray([plane.ravel()[active] for plane in offsets], np.float32)
-    votes = native.regions(active, scores, edges, probability.shape[::-1])
-    boxes = []
-    for x, right, top, bottom in votes:
-        width = right - x
-        if width < 0.4 * (bottom - top):
-            continue
-        pad = (bottom - top) * 0.12
+    votes = native.regions(active, scores, edges, probability.shape[::-1], receipt)
+
+    def decode(x, right, top, bottom):
+        width, height = right - x, bottom - top
+        if width < (0.18 if receipt else 0.4) * height:
+            return None
+        pad = height * 0.12
+        dy = height * 0.08 if receipt and clear and height >= 0.025 * h and width < 5 * height else 0
         box = (
             max(0, round((x - pad) * sx)),
-            max(0, round(top * sy)),
-            min(size[0], round((x + width + pad) * sx)),
-            min(size[1], round(bottom * sy)),
+            max(0, round((top - dy) * sy)),
+            min(size[0], round((right + pad) * sx)),
+            min(size[1], round((bottom + dy) * sy)),
         )
-        if box[2] > box[0] and box[3] > box[1]:
-            boxes.append(box)
-    return boxes
+        return box if box[2] > box[0] and box[3] > box[1] else None
+
+    return [box for vote in votes if (box := decode(*vote)) is not None]
+
+
+def _fields(gray, box):
+    x, y, r, b = box
+    h, w = b - y, r - x
+    if w >= 2 * h and h >= 5:
+        crop = gray[y:b, x:r]
+        ink = crop.min(0)
+        low = int(ink.min())
+        active = x + np.flatnonzero(ink < low + (int(crop.max()) - low) * 55 // 100)
+        for i in np.flatnonzero(np.diff(active) > h):
+            last, start = map(int, active[i : i + 2])
+            if last - x > h // 4 and r - start > h // 4:
+                yield x, y, last + 2, b
+                x = start - 1
+    yield x, y, r, b
 
 
 def merge_fragments(gray, boxes):
@@ -313,16 +399,24 @@ def merge_fragments(gray, boxes):
     # only if the underlying pixels show no column-sized gap between them.
     if len(boxes) < 2:
         return boxes
-    left, top, right, bottom = np.asarray(boxes).T
-    height = bottom - top
-    mid = (top + bottom) * 0.5
-    gap = left - right[:, None]
-    wide = right - left > 2 * height
-    adjacent = (gap >= -0.25 * height) & (gap <= height) & wide & wide[:, None]
-    adjacent &= abs(mid[:, None] - mid) < 0.18 * height
-    adjacent &= abs(height[:, None] - height) < 0.35 * height
+    left, top, right, bottom = zip(*boxes, strict=True)
+    height = [b - y for y, b in zip(top, bottom, strict=True)]
+    # Search a narrow band of baselines instead of allocating page-sized pair matrices.
+    rows = sorted(((y + b) / 2, i) for i, (x, y, r, b) in enumerate(boxes) if r - x > 2 * height[i])
+
+    def neighbors(mid, h):
+        lo = bisect_right(rows, (mid - 0.18 * h, len(boxes)))
+        hi = bisect_left(rows, (mid + 0.18 * h,))
+        return rows[lo:hi]
+
+    pairs = [
+        (i, j)
+        for mid, j in rows
+        for _, i in neighbors(mid, height[j])
+        if -0.25 * height[j] <= left[j] - right[i] <= height[j] and abs(height[i] - height[j]) < 0.35 * height[j]
+    ]
     merged = dict(enumerate(boxes))
-    for i, j in sorted(zip(*np.where(adjacent), strict=True), key=lambda pair: -left[pair[0]]):
+    for i, j in sorted(pairs, key=lambda pair: (-left[pair[0]], *pair)):
         if j not in merged:
             continue
         x, pad = (right[i] + left[j]) // 2, round(0.77 * height[j])
@@ -367,8 +461,8 @@ def layout_inputs(boxes, texts, size):
     features = [
         [
             len(t) / 40,
-            sum(c.isdigit() for c in t) / max(1, len(t)),
-            sum(c.isupper() for c in t) / max(1, len(t)),
+            sum(map(str.isdigit, t)) / max(1, len(t)),
+            sum(map(str.isupper, t)) / max(1, len(t)),
             min(10, t.count(" ")) * 0.2,
             t.endswith("-"),
             t[:1].islower(),
@@ -449,21 +543,21 @@ class CompactOCR:
     def recognize(self, image, boxes, batch_size=16, *, quads=None, min_confidence=0):
         if batch_size <= 0:
             raise ValueError("batch size must be positive")
-        crops = []
         if isinstance(image, Image.Image):
             image = _contrast(image)
-        if quads is None:
-            gray = np.asarray(image)
-        for i, box in enumerate(boxes):
+        gray = np.asarray(image)
+
+        def crop(i, box):
             if quads is not None:
-                crop = rectified_strip(image, quads[i])
-            else:
-                left, top, right, bottom = map(round, box)
-                pad = round((bottom - top) * 0.06)
-                crop = gray[max(0, top) : max(0, bottom), max(0, left - pad) : max(0, right + pad)]
-                if not crop.size:
-                    raise ValueError("line box must overlap the image")
-            crops.append(fit(ink(crop, scan=self.scan))[0])
+                return rectified_strip(gray, quads[i])
+            left, top, right, bottom = map(round, box)
+            pad = round((bottom - top) * 0.06)
+            pixels = gray[max(0, top) : max(0, bottom), max(0, left - pad) : max(0, right + pad)]
+            if not pixels.size:
+                raise ValueError("line box must overlap the image")
+            return pixels
+
+        crops = [fit(ink(crop(i, b), scan=self.scan))[0] for i, b in enumerate(boxes)]
         return [text if score >= (min_confidence or 0) else "" for text, score in self._read(crops, batch_size)]
 
     def _read(self, crops, batch_size):
@@ -501,14 +595,15 @@ class CompactOCR:
         pixels += 1
         return a, self._run("detector", images=pixels[None, None])
 
-    def _detect(self, gray, inverse):
-        edge = min(1152, max(704, 448 * max(gray.shape) // min(gray.shape))) if self.receipt else 1536
+    def _detect(self, gray, inverse, *, narrow=False, clear=False):
+        minimum = 640 if narrow and clear else 704
+        edge = min(1152, max(minimum, 448 * max(gray.shape) // min(gray.shape))) if self.receipt else 1536
         a, (prediction, *other) = self._maps(gray, edge)
         h, w = a.shape
         # Mask the padded fringe so the three planes stay contiguous.
         out = prediction[0]
         out[0, h:] = out[0, :, w:] = -np.inf
-        normal = decode_boxes(out[0], out[1:], gray.shape[::-1], valid=(h, w))
+        normal = decode_boxes(out[0], out[1:], gray.shape[::-1], valid=(h, w), receipt=narrow, clear=clear)
         if not other:
             return normal, None, []
         extra = other[0][0]
@@ -553,14 +648,20 @@ class CompactOCR:
             Earlier checkpoints return an empty region list.
         """
         image = _contrast(image)
-        image, inverse = deskew(image, self.threads) if self.scan else (image, None)
+        source, inverse = deskew(image, self.threads) if self.scan else (image, None)
+        narrow = self.receipt and bool(self.metadata.get("register"))
+        image = _local_paper(source) if narrow else source
         gray = np.asarray(image)
-        boxes, extra, codes = self._detect(gray, inverse)
+        boxes, extra, codes = self._detect(gray, inverse, narrow=narrow, clear=image is source)
         boxes = merge_fragments(gray, boxes)
+        columns = None if self.receipt else _columns(boxes, image.height)
+        split = [part for box in boxes for part in _fields(gray, box)] if narrow else columns
+        if split and len(split) <= 1500:
+            boxes = split
         additions, scene = [], False
         if extra is not None:
             boxes, additions, scene = select(
-                image,
+                gray,
                 boxes,
                 *extra,
                 lambda x: self._run("direction", images=x)[0],
@@ -575,7 +676,7 @@ class CompactOCR:
             # Uncovered upright boxes also pick up isolated bars and punctuation.
             rotated.extend(line for line in lines if sum(map(str.isalnum, line.text)) >= 2)
             lines = []
-        ordered = self._order(lines, rotated, image.size)
+        ordered = self._order(lines, rotated, image.size, columns=columns is not None and not rotated)
         if not rotated:
             if inverse is None:
                 return ordered, codes
@@ -597,7 +698,7 @@ class CompactOCR:
             )
         return mapped, codes
 
-    def _order(self, lines, rotated, size):
+    def _order(self, lines, rotated, size, *, columns=False):
         if not lines:
             weights = self.metadata.get("scene_order")
             if weights and 1 < len(rotated) <= 512:
@@ -620,15 +721,25 @@ class CompactOCR:
                 for i, row in enumerate(_rows(lines))
                 for j, c in enumerate(row)
             ] + margin
-        # Anchor vertical headings at the bottom of their row.
-        boxes = []
-        for line in lines:
-            x, y, r, b = line.box
-            if isinstance(line, OrientedLine):
-                y = max(y, b - (r - x))
-            boxes.append((x, y, r, b))
-        roles, scores = self._layout(layout_inputs(boxes, [line.text for line in lines], size))
+
+        def features(items):
+            # Anchor vertical headings at the bottom of their row.
+            def box(line):
+                x, y, r, b = line.box
+                return (x, max(y, b - (r - x)), r, b) if isinstance(line, OrientedLine) else line.box
+
+            return layout_inputs([box(line) for line in items], [line.text for line in items], size)
+
         names = self.metadata["roles"]
+        if columns:
+            n = len(lines)
+            ids = [i for i in range(n) if i < 8 or i >= n - 8 or i % max(1, n // 24) == 0]
+            roles, _ = self._layout(features([lines[i] for i in ids]))
+            labels = [names[r] for r in roles.argmax(1)]
+            if 2 * labels.count("cell") < len(ids):
+                edges = {i: r for i, r in zip(ids, labels, strict=True) if r != "cell" and (i < 8 or i >= n - 8)}
+                return [replace(line, role=edges.get(i, "body")) for i, line in enumerate(lines)]
+        roles, scores = self._layout(features(lines))
         labeled = [replace(line, role=names[r]) for line, r in zip(lines, roles.argmax(1), strict=True)]
         return order_lines(labeled, scores) + margin
 

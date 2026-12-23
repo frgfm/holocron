@@ -55,11 +55,11 @@ def variants(
         for index in range(seed, seed + count):
             layout = layouts[index % len(layouts)]
             lang = languages[index // len(layouts) % len(languages)]
-            planner = receipt if layout == "receipt" else scene if layout in SCENES else compose
+            planner = receipt if layout in {"receipt", "register"} else scene if layout in SCENES else compose
             plan = planner(records, index, layout, lang)
             fields = (
                 {s.kind: s.text for s in plan.slots if s.kind in {"company", "date", "total"}}
-                if layout == "receipt"
+                if planner is receipt
                 else {}
             )
             source = f"print-v1-{index}-{lang}-{layout}"
@@ -68,9 +68,9 @@ def variants(
             cycle = index // (len(layouts) * len(languages))
             modes = captures or (CAPTURES[(index % len(layouts) + cycle) % len(CAPTURES)],)
             for renderer in renderers:
-                clean, positions = paint(plan, renderer, session)
+                clean, positions = paint(plan, renderer, session, advances=detail != "line")
                 if fields:
-                    clean = thermal_print(clean, index)
+                    clean = thermal_print(clean, index, faded=layout == "register")
                 for mode in modes:
                     capture_seed = int.from_bytes(hashlib.sha256(f"{source}-{mode}".encode()).digest()[:8], "big")
                     image, matrix, settings = capture(clean, mode, capture_seed, threads=threads)

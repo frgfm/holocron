@@ -21,8 +21,8 @@ from synthetic.documents import __main__ as exporter
 from synthetic.documents.audit import audit, check_geometry, check_text
 from synthetic.documents.capture import annotations, capture
 from synthetic.documents.corpus import Corpus, document
-from synthetic.documents.engine import CAPTURES, LAYOUTS, variants
-from synthetic.documents.layout import Face, Plan, Slot
+from synthetic.documents.engine import CAPTURES, variants
+from synthetic.documents.layout import PRINT_LAYOUTS, Face, Plan, Slot
 from synthetic.documents.raster import paint
 from synthetic.documents.receipts import receipt_text
 from synthetic.documents.review import build_review
@@ -34,7 +34,7 @@ def records():
     return inspect_fonts([root / "DejaVuSans.ttf", root / "DejaVuSerif.ttf"], DOCUMENT_ALPHABET)
 
 
-@pytest.mark.parametrize("layout", [*LAYOUTS, "receipt"])
+@pytest.mark.parametrize("layout", [*PRINT_LAYOUTS, "receipt", "register"])
 def test_projection_and_supervision(records, layout):
     text = None
     for image, row in variants(
@@ -44,7 +44,9 @@ def test_projection_and_supervision(records, layout):
         check_text(row, "character")
         page = document(image, row)
         assert len(page.lines) > 12
-        if layout == "receipt":
+        quad = page.quads[0]
+        np.testing.assert_array_equal(rectified_strip(np.asarray(image), quad), rectified_strip(image, quad))
+        if layout in {"receipt", "register"}:
             with pytest.raises(ValueError, match="receipt fields"):
                 check_text({**row, "fields": {**row["fields"], "total": "wrong"}}, "line")
         if text is not None:
@@ -59,7 +61,7 @@ def test_projection_and_supervision(records, layout):
                 assert len(item["cell_quad"]) == 4
             if row["capture"] == "clean":
                 np.testing.assert_array_equal(rectified_strip(image, quad), image.crop(item["source_box"]))
-        if layout == "directory":
+        if layout in {"directory", "columns"}:
             assert any(a.box[1] > b.box[1] + image.height / 2 for a, b in zip(page.lines, page.lines[1:], strict=False))
     row["lines"][0]["quad"][0][0] += 3
     with pytest.raises(ValueError, match="corners"):
@@ -255,11 +257,15 @@ def _check_mixed(base, train, fonts, held, engine):
         exporter.main(exporter.get_parser().parse_args(args))
         assert json.loads(slips.read_text())["fields"]["total"] == "384,75"
         args = [f"--font-dir={fonts}", "--device=cpu", "--threads=1", "--reader-steps=2", "--detector-steps=2"]
-        for stage, src, dest, pages in (("print", coded, refined, train), ("receipts", refined, adapted, slips)):
+        for stage, src, dest, pages in (
+            ("print", coded, refined, train),
+            ("receipts", refined, adapted, slips),
+            ("receipts", adapted, root / "reg", slips),
+        ):
             tune = [f"--tune-{stage}={src / 'ocr.pth'}", f"--corpus={pages}", f"--output-dir={dest}"]
             train_document.main(train_document.get_parser().parse_args(args + tune))
-        tune = ["--tune-lines", str(adapted / "ocr.pth"), str(slips), f"--corpus={train}", f"--output-dir={final}"]
-        train_document.main(train_document.get_parser().parse_args(args + tune))
+        tune = ["--tune-lines", str(root / "reg/ocr.pth"), str(slips), f"--corpus={train}", f"--output-dir={final}"]
+        train_document.main(train_document.get_parser().parse_args([*args, *tune, "--line-weight=1"]))
         extended = DocumentOCR(refined / "ocr.pth")
         tuned = DocumentOCR(final / "ocr.pth")
         changed = {k for k, v in tuned.detector.state_dict().items() if not torch.equal(v, state[k])}
@@ -281,6 +287,7 @@ def _check_mixed(base, train, fonts, held, engine):
 def _check_export(mixed, target, bundle):
     export.export(target / "ocr.pth", bundle)
     cpu = CompactOCR(bundle)
+    assert cpu.metadata.get("register", False) == ("register" in mixed.metadata)
     for name, shape in (("detector", (1, 1, 80, 112)), ("direction", (7, 1, 16, 96))):
         x = np.random.default_rng(42).random(shape, dtype=np.float32)
         for a, b in zip(mixed._run(name, images=x), cpu._run(name, images=x), strict=True):

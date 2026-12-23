@@ -16,8 +16,9 @@ from PIL import Image, ImageFont
 from references.classification._fonts import FontRecord
 
 LAYOUTS = ("invoice", "statement", "catalog", "directory", "newspaper", "paper", "contract")
+PRINT_LAYOUTS = (*LAYOUTS, "columns", "ledger")
 SCENES = ("labels", "dispatch", "margin", "plates")
-ALL_LAYOUTS = (*LAYOUTS, *SCENES, "receipt")
+ALL_LAYOUTS = (*PRINT_LAYOUTS, *SCENES, "receipt", "register")
 
 
 @dataclass(frozen=True)
@@ -145,6 +146,7 @@ def _wrap(text, face, width):
     # Keep wrapping independent of the rasterizer. The final image uses measured ink widths.
     line = ""
     length = 0
+    space = _width(face, " ") + face.tracking
     for word in text.split():
         span = _width(face, word) + len(word) * face.tracking
         if line and length + span > width * 0.97:
@@ -152,7 +154,7 @@ def _wrap(text, face, width):
             line = ""
             length = 0
         line = f"{line} {word}" if line else word
-        length += span + _width(face, " ") + face.tracking
+        length += span + space
     if line:
         yield line
 
@@ -168,8 +170,10 @@ class _Composer:
         def pick():
             return rng.choice(rng.choice(list(families.values())))
 
-        dense = plan.layout in {"statement", "catalog", "directory", "newspaper"}
+        dense = plan.layout in {"statement", "catalog", "directory", "newspaper", "columns"}
         size = rng.randint(14, 21) if dense else rng.randint(19, 30)
+        if plan.layout == "ledger":
+            size = rng.randint(10, 16)
         self.body = Face(pick(), size, rng.choice((350, 400, 400, 450, 500)), rng.choice((0, 0, 0, 0, 0.5)))
         self.small = Face(pick(), max(12, round(0.8 * size)), 400)
         self.heading = Face(pick(), round(1.25 * size), rng.choice((550, 650, 750)), rng.choice((0, 0.5, 1)))
@@ -195,6 +199,8 @@ class _Composer:
             "catalog": ("Catalogue technique", "Parts catalogue"),
             "directory": ("Annuaire régional", "Regional directory"),
             "newspaper": ("Le Courrier du matin", "The Morning Gazette"),
+            "columns": ("Bulletin des séances", "Record of proceedings"),
+            "ledger": ("Effectifs par service", "Staffing by department"),
             "paper": ("Analyse des variations saisonnières", "Analysis of seasonal variations"),
             "contract": ("Convention de services", "Service agreement"),
         }[layout][0 if self.fr else 1]
@@ -218,8 +224,10 @@ class _Composer:
         y += round(1.42 * self.title.size)
         if layout == "directory":
             self.directory(y)
-        elif layout in {"statement", "catalog", "invoice"}:
+        elif layout in {"statement", "catalog", "invoice", "ledger"}:
             self.table(y)
+        elif layout == "columns":
+            self.columns(y)
         else:
             self.article(y)
         self.block += 1
@@ -227,6 +235,29 @@ class _Composer:
         self.put(
             f"Page {rng.randint(1, 95)}", x, self.bottom + 25, w, self.small, "footer", rng.choice(("center", "right"))
         )
+
+    def columns(self, y):
+        # Align baselines across columns to mimic table rows.
+        rng = self.rng
+        count = rng.randint(2, 8)
+        gap = round(self.body.size * rng.uniform(0.55, 1.65))
+        width = (self.width + gap) // count - gap
+        step = round(self.body.size * rng.uniform(1.2, 1.5))
+        ruled = rng.random() < 0.7
+        for col in range(count):
+            x = self.margin + col * (width + gap)
+            if col and ruled:
+                self.mark(x - gap // 2, y, rng.choice((1, 1, 2)), self.bottom - y, rng.randint(5, 170))
+            top = y
+            while top + 3 * step < self.bottom:
+                self.block += 1
+                text = " ".join(_paragraph(rng, self.fr) for _ in range(rng.randint(1, 4)))
+                for line in _wrap(text, self.body, width):
+                    if top + step > self.bottom:
+                        break
+                    self.put(line, x, top, width, self.body, column=col)
+                    top += step
+                top += rng.choice((0, 0, step // 2))
 
     def directory(self, y):
         rng = self.rng
@@ -261,6 +292,7 @@ class _Composer:
         kind = self.plan.layout
         invoice = kind == "invoice"
         statement = kind == "statement"
+        ledger = kind == "ledger"
         x, w = self.margin, self.width
         self.block += 1
         ref = _token(rng, 3) + "-" + _token(rng, 9)
@@ -279,7 +311,11 @@ class _Composer:
                 "field",
             )
             y += self.leading * 2
-        if statement:
+        if ledger:
+            years = rng.randint(2, 7)
+            titles = ("Service" if fr else "Department", *(str(2025 - i) for i in range(years)))
+            widths = [0.35] + [0.65 / years] * years
+        elif statement:
             titles = (
                 ("Date", "Opération", "Débit", "Crédit", "Solde")
                 if fr
@@ -308,7 +344,8 @@ class _Composer:
         currency = "EUR" if fr else "GBP"
         self.block += 1
         top = y
-        grouped = not invoice and rng.random() < 0.65
+        grouped = not invoice and not ledger and rng.random() < 0.65
+        stroke = rng.choice((1, 2, 3)) if ledger else 1
         if grouped:
             headings = (
                 ("Opérations", "Montants")
@@ -341,6 +378,12 @@ class _Composer:
         for row in range(count + 1):
             if row == 0:
                 values = titles
+            elif ledger:
+                unit = rng.choice(
+                    ("Ventes", "Gestion", "Achats", "Support") if fr else ("Sales", "Finance", "IT", "Services")
+                )
+                limit = rng.choice((9, 15, 99, 9000))
+                values = (f"{row}. {unit} {_token(rng, 3)}", *(str(rng.randint(0, limit)) for _ in range(years)))
             elif statement:
                 amount = rng.randint(500, 350000) * rng.choice((1, -1))
                 balance += amount
@@ -386,7 +429,7 @@ class _Composer:
             if row == 0 or (row % 2 == 0 and ruled == "banded"):
                 self.mark(x, y, w, step, 199 if row == 0 else 233)
             if row == 0 or ruled == "grid":
-                self.mark(x, y, w, 1, 102)
+                self.mark(x, y, w, stroke, 102)
             for column, value in enumerate(values):
                 align = "right" if column >= 2 else "left"
                 face = Face(self.body.record, self.body.size, 700) if row == 0 else self.body
@@ -405,7 +448,7 @@ class _Composer:
             y += step
         if ruled == "grid":
             for edge in edges:
-                self.mark(edge, top, 1, y - top, 126)
+                self.mark(edge, top, stroke, y - top, 126)
         self.mark(x, y, w, 2, 65)
         if invoice:
             caption = ("Total à régler" if fr else "Amount due") + "   " + _amount(total, fr) + " " + currency
@@ -533,7 +576,7 @@ class _Composer:
 
 
 def compose(records, seed, layout, language):
-    if not records or layout not in LAYOUTS or language not in {"en", "fr"}:
+    if not records or layout not in PRINT_LAYOUTS or language not in {"en", "fr"}:
         raise ValueError("expected fonts, an en/fr language and a known layout")
     rng = random.Random(seed)  # noqa: S311
     width = rng.choice((1248, 1344, 1504, 1632))

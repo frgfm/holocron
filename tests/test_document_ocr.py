@@ -71,6 +71,29 @@ def test_narrow_detector_crop_keeps_padding_empty():
     assert not target[:, :, 120:].any()
 
 
+def test_split_columns_below_heading():
+    body = [(x, y, x + 92, y + 12) for x in (10, 110, 210) for y in range(40, 340, 15)]
+    header = (10, 4, 300, 28)
+    boxes = [header, *body]
+    boxes[5] = (10, 100, 202, 112)
+    del boxes[25]
+    assert ocr._columns(boxes[::-1], 380) == [header, *body]
+    assert ocr._columns([*boxes, (10, 130, 300, 155)], 380) is None
+
+
+def test_faint_receipt_fields():
+    logits = np.full((16, 16), -4, np.float32)
+    logits[6:9, 6:8] = 2
+    offsets = np.full((2, 16, 16), -0.15, np.float32)
+    assert not decode_boxes(logits, offsets, (16, 16))
+    assert len(decode_boxes(logits, offsets, logits.shape, receipt=True)) == 1
+    a = np.full((128, 128), 170, np.uint8)
+    a[:, 16::12] = 125
+    assert np.ptp(ocr._local_paper(Image.fromarray(a))) > 100
+    a[:, 17:52] = 170
+    assert list(ocr._fields(a, (0, 0, 76, 20))) == [(0, 0, 18, 20), (51, 0, 76, 20)]
+
+
 def test_code_areas_survive_rotation_and_inverse_projection():
     maps = np.full((2, 48, 48), -8, np.float32)
     maps[0, 5:25, 4:12] = 16
@@ -187,6 +210,12 @@ def test_rejoin_a_split_dash_but_preserve_a_column_gap():
     assert merge_fragments(page, boxes) == boxes
     page[14:17, 77:89] = 0
     assert merge_fragments(page, boxes) == [(0, 0, 158, 31)]
+    # Overlapping boxes on different baselines must merge independently.
+    shifted = [(x, y + 6, r, b + 6) for x, y, r, b in boxes]
+    assert merge_fragments(np.pad(page, ((0, 6), (0, 0)), constant_values=255), boxes + shifted) == [
+        (0, 0, 158, 31),
+        (0, 6, 158, 37),
+    ]
 
 
 def test_table_cells_and_reading_order():

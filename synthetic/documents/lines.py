@@ -30,8 +30,7 @@ ALPHABET = PRINT + LONG_S + "¹²³≤≥µμ✓✗"
 
 
 def font_data(directory, records):
-    fonts = []
-    for record in records:
+    def load(record):
         path = directory / record["file"]
         if path.parent != directory:
             raise ValueError("expected a font filename")
@@ -39,8 +38,9 @@ def font_data(directory, records):
         if hashlib.sha256(data).hexdigest() != record["sha256"]:
             raise ValueError(f"font checksum mismatch: {path}")
         native_strips(data, 24, 400, 0, [PRINT])
-        fonts.append(data)
-    return fonts
+        return data
+
+    return [load(record) for record in records]
 
 
 def strip_tensor(a, rng=None, strength=1.0, text="", edges=None, *, worn=False):
@@ -122,12 +122,14 @@ def _text(rng, n, prose, fine=False):
 def _crops(pages):
     groups = defaultdict(list)
     prose = []
+    alphabet, printable = set(ALPHABET), set(PRINT)
     for page in pages:
+        gray = np.asarray(page.image if page.image.mode == "L" else page.image.convert("L"))
         for line, points in zip(page.lines, page.quads, strict=True):
             text = line.text.strip()
-            if not text or len(text) > 112 or not set(text).issubset(ALPHABET):
+            if not text or len(text) > 112 or not (chars := set(text)).issubset(alphabet):
                 continue
-            if len(text) >= 20 and set(text).issubset(PRINT):
+            if len(text) >= 20 and chars <= printable:
                 prose.append(text)
             quad = np.asarray(points, np.float32)
             if text.endswith("-") and page.renderer is None:
@@ -135,19 +137,20 @@ def _crops(pages):
                 quad = quad.copy()
                 dx, dy = quad[3] - quad[0]
                 quad[1:3] += np.array([dy, -dx]) * 0.32
-            a = ink(rectified_strip(page.image, quad))
+            a = ink(rectified_strip(gray, quad))
             h, w = a.shape
             if h and 2 <= w < 82 * h:
                 groups[round(w / h / 7)].append((a, text))
     return list(groups.values()), prose
 
 
-def _till(fonts, mono, rng):
+def _till(fonts, mono, rng, *, register=False):
     # Keep one field type per batch so short prices often reach the right edge.
     kind = rng.choice((*range(17), 0, 1, 4, 6, 6, 6, 6, 12, 14, 14, 15, 16))
-    draw = receipt_text if kind < 12 else register_field
     for _ in range(4):
-        texts = [draw(rng, kind) for _ in range(8)]
+        texts = [
+            receipt_text(rng, kind) if kind < 12 else register_field(rng, kind, amounts=register) for _ in range(8)
+        ]
         size = rng.randint(12, 36)
         face = rng.choice(mono if mono and rng.random() < 0.52 else fonts)
         weight = rng.choice((350, 400, 400, 400, 450, 500, 600, 700))
@@ -204,7 +207,7 @@ def batches(corpus, fonts, rng, codec, steps, *, stage="reader"):
     Yields:
         images, frame lengths, labels and optional frame targets
     """
-    worn, receipts, fine = stage != "reader", stage == "receipts", stage == "print_tuning"
+    worn, receipts, fine = stage != "reader", stage in {"receipts", "register"}, stage == "print_tuning"
     historic = []
     for face in fonts if worn else ():
         # Only some fonts can render a long s.
@@ -229,7 +232,7 @@ def batches(corpus, fonts, rng, codec, steps, *, stage="reader"):
         # Mix live fields with crops that have already passed through a camera simulation.
         crop_rate = 0.78 if receipts else 0.2 if fraction < 0.45 else 0.36
         if receipts and step % 5:
-            samples, hints = zip(*_till(fonts, mono, rng), strict=True)
+            samples, hints = zip(*_till(fonts, mono, rng, register=stage == "register"), strict=True)
         elif groups and fraction > 0.12 and rng.random() < crop_rate:
             group = rng.choices(groups, weights=list(map(len, groups)))[0]
             for a, text in rng.choices(group, k=32):
