@@ -66,7 +66,7 @@ Until the next release, install the development version:
 pip install "pylocron @ git+https://github.com/frgfm/Holocron.git"
 ```
 
-<!-- quickstart-example-start -->
+<!-- --8<-- [start:quickstart] -->
 ```python
 import torch
 from PIL import Image
@@ -85,11 +85,10 @@ scores, indices = probabilities.topk(3)
 for score, class_idx in zip(scores.tolist(), indices.tolist()):
     print(f"{checkpoint.meta.categories[class_idx]}: {score:.1%}")
 ```
-<!-- quickstart-example-end -->
 
-This checkpoint only knows the ten [Imagenette](https://github.com/fastai/imagenette) classes: tench,
-English springer, cassette player, chain saw, church, French horn, garbage truck, gas pump, golf ball
-and parachute. Any other photo still gets one of these labels, sometimes with high confidence.
+This checkpoint only knows the ten [Imagenette](https://github.com/fastai/imagenette) classes, such as
+French horn and golf ball. Any other photo still gets one of these labels, sometimes with high confidence.
+<!-- --8<-- [end:quickstart] -->
 
 
 ## Pretrained models
@@ -194,7 +193,7 @@ The project includes a minimal demo app using [Gradio](https://gradio.app/)
 ![Demo app: an uploaded photo on the left, and its most likely classes with their scores on the right](https://github.com/frgfm/Holocron/releases/download/v0.1.3/holocron_gradio.png)
 
 Try the [live demo on Hugging Face Spaces](https://huggingface.co/spaces/frgfm/Holocron). It recognizes the ten Imagenette
-classes listed above and can take a minute to wake up.
+classes and can take a minute to wake up.
 
 
 ### Reference scripts

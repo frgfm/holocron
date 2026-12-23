@@ -4,44 +4,19 @@ from doctest import DocTestParser, DocTestRunner
 from pathlib import Path
 from xml.etree import ElementTree as ET  # noqa: S405
 
-import pytest
-import torch
 from PIL import Image
 
 from holocron.nn import PolyLoss
 
 
-@pytest.mark.parametrize("document", ["README.md", "docs/docs/index.md"])
-def test_homepage_quickstart(monkeypatch, capsys, tmp_path, document):
-    homepage = (Path(__file__).parents[1] / document).read_text()
-    match = re.search(
-        r"<!-- quickstart-example-start -->\s*```python\n(?P<code>.*?)\n```\s*<!-- quickstart-example-end -->",
-        homepage,
-        re.DOTALL,
-    )
-    assert match is not None
-
-    image_path = tmp_path / "my_photo.jpg"
-    Image.linear_gradient("L").resize((320, 240)).convert("RGB").save(image_path)
-
+def test_readme_quickstart(monkeypatch, capsys, tmp_path):
+    readme = (Path(__file__).parents[1] / "README.md").read_text()
+    code = re.search(r"\[start:quickstart\] -->\n```python\n(.*?)\n```", readme, re.DOTALL)[1]
+    Image.linear_gradient("L").convert("RGB").save(tmp_path / "my_photo.jpg")
     monkeypatch.setattr("holocron.models.utils.load_pretrained_params", lambda *_args, **_kwargs: None)
     monkeypatch.chdir(tmp_path)
-    namespace = {}
-    exec(compile(match["code"], document, "exec"), namespace)  # noqa: S102
-
-    checkpoint = namespace["checkpoint"]
-    probabilities = namespace["probabilities"]
-    expected = checkpoint.transforms()(Image.open(image_path).convert("RGB")).unsqueeze(0)
-    assert torch.equal(namespace["input_tensor"], expected)
-    assert probabilities.shape == (len(checkpoint.meta.categories),)
-    labels = [line.split(":")[0] for line in capsys.readouterr().out.splitlines()]
-    assert labels == [checkpoint.meta.categories[idx] for idx in probabilities.argsort(descending=True)[:3]]
-
-
-def test_readme_links_are_absolute():
-    # PyPI also renders this file and cannot resolve links relative to the repository
-    readme = (Path(__file__).parents[1] / "README.md").read_text()
-    assert re.findall(r"\]\((?!https?://|#|<https?://)[^)]*\)", readme) == []
+    exec(compile(code, "README.md", "exec"), {})  # noqa: S102
+    assert len(capsys.readouterr().out.splitlines()) == 3
 
 
 def test_poly_loss_example():

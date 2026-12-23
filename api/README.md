@@ -51,5 +51,4 @@ should yield
 {"value": "French horn", "confidence": 0.8754863142967224}
 ```
 
-`confidence` is a softmax probability: the scores of all classes add up to 1. The default model only knows
-the ten [Imagenette](https://github.com/fastai/imagenette) classes, so any other photo still gets one of those labels.
+`confidence` is a softmax probability over the ten [Imagenette](https://github.com/fastai/imagenette) classes.

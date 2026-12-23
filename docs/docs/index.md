@@ -31,30 +31,7 @@ For development and system-wide options, see the
 Load a checkpoint and use its preprocessing and category metadata. This example needs a version
 newer than 0.3.0. Until the next release, [install the development version](getting-started/installation.md).
 
-<!-- quickstart-example-start -->
-```python
-import torch
-from PIL import Image
-from holocron.models.classification import ResNet18_Checkpoint, resnet18
-
-checkpoint = ResNet18_Checkpoint.IMAGENETTE.value
-model = resnet18(checkpoint=checkpoint).eval()
-
-image = Image.open("my_photo.jpg").convert("RGB")  # path to your image
-input_tensor = checkpoint.transforms()(image).unsqueeze(0)
-
-with torch.inference_mode():
-    probabilities = model(input_tensor).squeeze(0).softmax(dim=0)
-
-scores, indices = probabilities.topk(3)
-for score, class_idx in zip(scores.tolist(), indices.tolist()):
-    print(f"{checkpoint.meta.categories[class_idx]}: {score:.1%}")
-```
-<!-- quickstart-example-end -->
-
-This checkpoint only knows the ten [Imagenette](https://github.com/fastai/imagenette) classes: tench,
-English springer, cassette player, chain saw, church, French horn, garbage truck, gas pump, golf ball
-and parachute. Any other photo still gets one of these labels, sometimes with high confidence.
+--8<-- "README.md:quickstart"
 
 To adapt this checkpoint to your own classes, follow the
 [classification and transfer-learning guide](getting-started/classification.md).
