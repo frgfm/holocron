@@ -580,7 +580,7 @@ struct OCR {
                 lines.removeAll { (line: Line) -> Bool in
                     if words < 2 {
                         if word(line) { return false }
-                    } else if line.text.count > 1 || line.text.contains(where: { $0.isLetter || $0.isNumber }) || line.confidence >= 0.91 { return false }
+                    } else if line.text.count > 1 || line.text.contains(where: { $0.isLetter || $0.isNumber }) { return false }
                     let box = line.box
                     let span = Vec(box.width, box.height) / (24 * scale)
                     let center = Vec(box.midX, box.midY) / (8 * scale)
@@ -595,7 +595,9 @@ struct OCR {
                     return false
                 }
                 // A plate-only reader can turn an ordinary button label into a number.
-                guard words < 2, !lines.contains(where: { $0.text.filter(\.isLowercase).count >= 4 }) else { return (lines, symbols) }
+                guard words < 2, !lines.contains(where: {
+                    $0.text.filter(\.isLowercase).count >= ($0.confidence >= 0.91 ? 3 : 4)
+                }) else { return (lines, symbols) }
                 let plates = try await registrations(Array(maps.art.suffix(area)), width / 8, 8 * scale, source, image.width)
                 for plate in plates {
                     let bounds = plate.box

@@ -20,7 +20,7 @@ from torchvision.ops import box_iou
 from references.classification._fonts import _sha256
 from references.recognition.documents import Document, Line
 from references.recognition.ocr import DocumentOCR
-from references.recognition.runtime import CompactOCR, corners, inside_quad, markdown
+from references.recognition.runtime import CompactOCR, add_modes, corners, inside_quad, markdown
 from references.recognition.synth_ocr import read_page, source_group
 from synthetic.documents.corpus import document
 
@@ -114,7 +114,7 @@ def measure(page, predicted, oracle_texts, groups=None, codes=None):
             found = [np.asarray(c["quad"]) for c in codes if c["kind"] == kind]
             hits = _matches((quad_iou(a, b), i, j) for i, a in enumerate(truth) for j, b in enumerate(found))
             groups["code/" + kind].update(symbols=len(truth), predictions=len(found), matches=len(hits))
-    if groups is not None and page.kinds:
+    if groups is not None and page.kinds is not None:
         lookup = dict(matches)
         for i, (kind, quad) in enumerate(zip(page.kinds, page.quads, strict=True)):
             u, v = np.asarray(quad)[[1, 3]] - quad[0]
@@ -216,8 +216,8 @@ def evaluate(engine, pages, examples=None):
                     counts["small_errors"] += errors
                     counts["small_characters"] += len(ref.text)
             counts["rectified_characters"] = counts["oracle_characters"]
-            if page.renderer:
-                keys.extend(["renderer/" + page.renderer, page.renderer + "/" + condition])
+        if page.renderer:
+            keys.extend(["renderer/" + page.renderer, page.renderer + "/" + condition])
         for key in keys:
             groups[key].update(counts)
         if examples:
@@ -247,19 +247,20 @@ def main():
     parser.add_argument("--jsonl", required=True, type=Path, help="held-out generated or SYNTH-OCR pages")
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--scan", action="store_true", help="normalize and deskew before page detection")
-    parser.add_argument("--receipt", action="store_true", help="use the receipt profile")
+    add_modes(parser)
     parser.add_argument("--threads", type=int, default=3)
     parser.add_argument("--examples", type=Path)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     torch.set_num_threads(args.threads)
+    options = {"scan": args.scan, "receipt": args.receipt, "field": args.field}
     if args.checkpoint.is_dir():
         if args.device != "cpu":
             parser.error("evaluate ONNX bundles on CPU with --jsonl")
-        engine = CompactOCR(args.checkpoint, threads=args.threads, scan=args.scan, receipt=args.receipt)
+        engine = CompactOCR(args.checkpoint, threads=args.threads, **options)
         hashes = {p.name: _sha256(p) for p in args.checkpoint.glob("*.onnx")}
     else:
-        engine = DocumentOCR(args.checkpoint, args.device, scan=args.scan, receipt=args.receipt)
+        engine = DocumentOCR(args.checkpoint, args.device, **options)
         hashes = None
     pages = external_pages(args.jsonl, engine.metadata.get("external_groups", ()))
     results = evaluate(engine, pages, args.examples)
@@ -268,8 +269,7 @@ def main():
         "onnx_sha256": hashes,
         "parameters": engine.metadata["parameters"],
         "source": {"jsonl_sha256": _sha256(args.jsonl)},
-        "scan": args.scan,
-        "receipt": args.receipt,
+        **options,
         "results": results,
     }
     args.output.parent.mkdir(exist_ok=True, parents=True)

@@ -124,7 +124,6 @@ def _stamp(sample, symbol, qr, rng, channels=2):
     width = math.exp(rng.uniform(math.log(40 if qr else 80), math.log(1200)))
     height = width if qr else width * rng.uniform(0.14, 0.58)
     matrix = _place([w / 2, h / 2], [width / w, height / h], rng)
-    _paint(target, qr, project(corners, matrix))
 
     # Erase bars or finder patterns without changing the region label.
     card = np.pad(raw, 1, constant_values=255)
@@ -142,11 +141,14 @@ def _stamp(sample, symbol, qr, rng, channels=2):
     window[:, 2] += 1
     window *= 3
     label = warp(card, window, pixels.shape, border=255, cubic=True)
-    mask = warp(np.full_like(card, 255), window, pixels.shape)
+    mask = warp(np.full_like(card, 255), window, pixels.shape) > 127
+    if sample[2]:
+        target[:, mask[4::8, 4::8]] = False
+    _paint(target, qr, project(corners, matrix))
     low, high = rng.randint(0, 95), rng.randint(155, 255)
     if rng.random() < 0.12:
         low, high = high, low
-    image = np.where(mask > 127, np.linspace(low, high, 256, dtype=np.uint8)[label], pixels)
+    image = np.where(mask, np.linspace(low, high, 256, dtype=np.uint8)[label], pixels)
     if rng.random() < 0.8:
         image = _blur(image, rng.uniform(0.15, min(1.1, 0.004 * width + 0.24)))
     if rng.random() < 0.2:

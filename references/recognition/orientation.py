@@ -232,7 +232,7 @@ def _reconcile(quads, boxes):
     return q[keep]
 
 
-def select(image, boxes, out, scale, model, read, *, field=False):
+def select(image, boxes, out, scale, model, read, *, field=False, with_scores=False):
     quads = _reconcile(join(image, list(regions(out, scale))), boxes)
     lines = orient([strip(image, q, extend=True) for q in quads], model)
     # Vertical rules and paper folds can look like text. Ask the reader to
@@ -268,7 +268,7 @@ def select(image, boxes, out, scale, model, read, *, field=False):
         if small or (n >= max(3, 0.72 * a.shape[1] / a.shape[0]) and len(set(text.replace(" ", ""))) >= 3):
             support.append(q)
             if abs(q[1, 1] - q[0, 1]) > max(0.6 * a.shape[1], 2.5 * a.shape[0]):
-                side.append((text, q))
+                side.append((readings[i], q))
             elif n >= 5 and confidence > 0.92 and scores[:4].argmax():
                 uncertain.append(i)
     # One row of slanted tick labels should not change how the document's
@@ -290,16 +290,18 @@ def select(image, boxes, out, scale, model, read, *, field=False):
             if len(text) > 1 and score > readings[i][1] + (0 if field else 0.08):
                 readings[i] = text, score
                 lines[i] = lines[i][0], lines[i][1][_CORNERS[f]], lines[i][2]
-        alternate = [(t, lines[i][1]) for i, (t, p) in readings.items() if p >= 0.7]
+        alternate = [(r, lines[i][1]) for i, r in readings.items() if r[1] >= 0.7]
     else:
         # A column of separate amounts can resemble sideways glyphs.
-        alternate = [(t, q) for t, q in side if sum(map(str.isalnum, t)) >= 5 and any(len(w) >= 3 for w in t.split())]
+        alternate = [
+            (r, q) for r, q in side if sum(map(str.isalnum, r[0])) >= 5 and any(len(w) >= 3 for w in r[0].split())
+        ]
     if not scene and uncertain:
         # Reject faint mirrored ink showing through from the back of a page.
         contrast = np.ptp(np.percentile(np.asarray(image)[::8, ::8], [1, 99]))
         original = [_flip(lines[i][0], int(lines[i][2][:4].argmax())) for i in uncertain]
         alternate.extend(
-            (readings[i][0], lines[i][1])
+            (readings[i], lines[i][1])
             for i, (_, score) in zip(uncertain, read(original), strict=True)
             if readings[i][1] > score + 0.08
             and np.ptp(np.percentile(rectified_strip(image, lines[i][1]), [10, 90])) >= 0.5 * contrast
@@ -311,6 +313,8 @@ def select(image, boxes, out, scale, model, read, *, field=False):
         axes = q[[1, 3]] - q[0]
         uv = (centers - q.mean(0)) @ axes.T / (axes * axes).sum(1)
         keep &= (abs(uv) > 0.62).any(1)
+    if not with_scores:
+        alternate = [(t, q) for (t, _), q in alternate]
     return [b for b, k in zip(boxes, keep, strict=True) if k], alternate, scene
 
 

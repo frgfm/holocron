@@ -31,7 +31,7 @@ Allow camera access. In any mode, tap the part of the page you want to focus on.
 
 **Photos** reads an existing image. **Pages** opens the system document scanner for page correction and multipage capture. Use the arrows to read each page.
 
-On **Page**, select a line or drag with **Select area** to read a crop. Edit before copying. **Whole image** restores the page. Pinch **Text** to zoom. **Camera** discards the scan.
+On **Page**, select a line or drag with **Select area** to read a crop. **Whole image** restores the page. **Text** shows the layout until you edit a field, then shows the corrected copy. **Camera** discards the scan.
 
 Copy stays local. **Page options → Copy across devices** shares only text via Handoff for two minutes.
 

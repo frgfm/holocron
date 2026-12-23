@@ -68,15 +68,15 @@ private struct Review: View {
         let showCodes = tab == .page && lines.isEmpty && !codes.isEmpty && selectedCode == nil
         let readCode = selectedCode != nil && (decoded ?? "").isEmpty
         let plate = lines.count == 1 && lines[0].role == "plate"
-        let review = (page?.field == true || plate) && tab == .page && selection == nil && selectedCode == nil
+        let review = (page?.field == true || plate) && tab == .page && (selection == nil || lines.count == 1) && selectedCode == nil
         let copy: (label: String, value: String) = if tab == .receipt {
             ("Copy expense", receipt.row)
         } else if selectedCode != nil {
             ("Copy code", decoded ?? "")
-        } else if let selection, lines.indices.contains(selection) {
+        } else if !review, let selection, lines.indices.contains(selection) {
             (lines[selection].role == "plate" ? "Copy plate" : "Copy line", lines[selection].text)
         } else {
-            (plate ? "Copy plate" : "Copy text", (review ? edited : nil) ?? lines.map(\.text).joined(separator: "\n"))
+            (plate ? "Copy plate" : "Copy text", edited ?? lines.map(\.text).joined(separator: "\n"))
         }
         let paste = { (options: [UIPasteboard.OptionsKey: Any]) in
             UIPasteboard.general.setItems([["public.utf8-plain-text": copy.value]], options: options)
@@ -111,7 +111,7 @@ private struct Review: View {
                         }
                     }
                     if tab == .page { Toggle("Show highlights", isOn: $boxes) }
-                    if !receiptMode, tab != .codes { Toggle("Hide headers and footers", isOn: $bodyOnly) }
+                    if !receiptMode, tab != .codes, edited == nil { Toggle("Hide headers and footers", isOn: $bodyOnly) }
                     Divider()
                     if crop == nil {
                         Button(receiptMode ? "Read as page" : "Read as receipt", systemImage: receiptMode ? "doc" : "receipt") {
@@ -133,6 +133,8 @@ private struct Review: View {
                         expense(page)
                     } else if tab == .codes {
                         codeList(codes, in: page.image)
+                    } else if tab == .text, let edited {
+                        ScrollView { Text(verbatim: edited).textSelection(.enabled).padding() }
                     } else if tab == .text, lines.isEmpty {
                         Text(page.dense ? OCR.Failure.dense.localizedDescription : "No text found")
                             .foregroundStyle(.secondary)

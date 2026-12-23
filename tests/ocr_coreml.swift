@@ -106,6 +106,9 @@ struct MixedPageTest {
 
         let page = try await sample("Sample")
         precondition(page.codes.isEmpty)
+        let crop = page.image.cropping(to: CGRect(x: 668, y: 124, width: 200, height: 64))!
+        let label = try await reader.read(crop, field: true)
+        precondition(label.lines.map(\.text) == ["Bureau 421"])
         let lines = page.lines
         let expected = ["Bureau 421", "Caisse centrale", "Freight office", "Région Sud", "Sortie Nord"]
         precondition(lines.map(\.text) == expected, "Unexpected transcript: \(lines.map(\.text))")

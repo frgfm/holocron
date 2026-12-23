@@ -189,7 +189,7 @@ Small or blurred labels can be missed. Nearby QR codes can merge on patterned ba
 
 ### Fields and plates
 
-Reuse [`render` and `mix`](#dense-pages-and-narrow-fields). Format 6 keeps the print and receipt weights frozen.
+Reuse [`render` and `mix`](#dense-pages-and-narrow-fields). Format 6 freezes the print and receipt weights. For narrow receipt fields, replace the benchmark's thermal checkpoint below with `$mix/page/ocr.pth`.
 
 ```sh
 "${render[@]}" --layouts columns catalog contract register receipt invoice statement --pages 168 --seed 5182000 --output "$mix/paper"
@@ -199,7 +199,13 @@ python -m references.recognition.train_mixed "$mix/receipt/ocr.pth" --device mps
   --code-steps 28000 --field-steps 42000 --output-dir "$mix/fields"
 ```
 
-Use `--field` on a crop. Check plate letters and digits before copying. [iPhone export](../../apps/ios/README.md#export-another-checkpoint)
+Evaluate one held-out crop per record. Compare `counts.exact_pages` with `counts.pages`.
+
+```sh
+python -m references.recognition.evaluate_document "$mix/fields/ocr.pth" --field --jsonl crops/pages.jsonl --output results.json
+```
+
+Check plate letters and digits before copying. [iPhone export](../../apps/ios/README.md#export-another-checkpoint)
 
 ## Prepare training data
 

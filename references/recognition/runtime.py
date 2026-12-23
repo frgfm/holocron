@@ -327,6 +327,10 @@ def inside_quad(points, q):
     return (cross >= 0).all(1) | (cross <= 0).all(1)
 
 
+def _word(text, score):
+    return score > 0.85 and sum(map(str.isalnum, text)) >= 3
+
+
 def _outside_codes(lines, codes, inverse):
     if not codes or not lines:
         return lines
@@ -638,9 +642,9 @@ class CompactOCR:
         art = other[1][0, 2:] if scenes and not self.receipt else None
         return normal, (extra, scale), codes, art
 
-    def _scene(self, lines, gray, art, scale):
+    def _scene(self, lines, gray, art, scale, confidence):
         graphic, plate = art
-        words = [sum(map(str.isalnum, line.text)) >= 3 for line in lines]
+        words = [_word(line.text, confidence[line.text, line.box]) for line in lines]
         dense = sum(words) >= 2
         if lines:
             boxes = np.asarray([line.box for line in lines], np.float32).reshape(-1, 2, 2)
@@ -653,7 +657,9 @@ class CompactOCR:
                 for line, score, word in zip(lines, scores, words, strict=True)
                 if score <= (3.5 if dense else -0.5) or (len(line.text) > 1 or line.text.isalnum() if dense else word)
             ]
-        if dense or any(sum(map(str.islower, line.text)) >= 4 for line in lines):
+        if dense or any(
+            sum(map(str.islower, line.text)) >= (3 if confidence[line.text, line.box] >= 0.91 else 4) for line in lines
+        ):
             return lines
         quads = list(_registration_boxes(plate, scale, gray.shape[::-1], self.field))
 
@@ -683,7 +689,7 @@ class CompactOCR:
             a = np.frombuffer(data, np.uint8).reshape(h, w)
             if (a[h // 4 : 3 * h // 4] > 85).any(1).all():
                 text, score = self._read([fit(a, occupancy=0.81)[0]], 1)[0]
-                if score > 0.85 and len(text) >= 4 and sum(map(str.isalnum, text)) >= 3:
+                if len(text) >= 4 and _word(text, score):
                     return text, tuple(box)
         return None
 
@@ -739,22 +745,26 @@ class CompactOCR:
                 lambda x: self._run("direction", images=x)[0],
                 lambda pixels: self._read([fit(a)[0] for a in pixels], 16),
                 field=self.field,
+                with_scores=True,
             )
         scored = [(Line(t, b, ""), p) for b, (t, p) in zip(boxes, self._recognize(gray, boxes), strict=True) if t]
         lines = [line for line, p in scored if p >= (0.92 if scene else 0.7)]
+        tilted = [
+            (OrientedLine(t, bounds(q, image.size), "body", quad=tuple(map(tuple, q))), p) for (t, p), q in additions
+        ]
         if codes and self.metadata["format"] == 6:
-            reliable = [line for line, p in scored if p > 0.85 and sum(map(str.isalnum, line.text)) >= 3]
+            reliable = [line for line, p in scored + tilted if _word(line.text, p)]
             codes = [c for c in codes if len(_outside_codes(reliable, [c], inverse)) == len(reliable)]
-        rotated = [OrientedLine(t, bounds(q, image.size), "body", quad=tuple(map(tuple, q))) for t, q in additions]
         lines = _outside_codes(lines, codes, inverse)
-        rotated = _outside_codes(rotated, codes, inverse)
+        rotated = _outside_codes([line for line, _ in tilted], codes, inverse)
         if scene:
             # Uncovered upright boxes also pick up isolated bars and punctuation.
             rotated.extend(line for line in lines if sum(map(str.isalnum, line.text)) >= 2)
             lines = []
         ordered = self._order(lines, rotated, image.size, columns=columns is not None and not rotated)
         if art is not None:
-            ordered = self._scene(ordered, gray, art, 8 * extra[1])
+            confidence = {(line.text, line.box): p for line, p in scored + tilted}
+            ordered = self._scene(ordered, gray, art, 8 * extra[1], confidence)
         if inverse is None and (art is not None or not rotated):
             return ordered, codes
         if not rotated and art is None:
@@ -924,17 +934,21 @@ def locate_codes(maps, gray, size, inverse=None):
     return sorted(codes, key=lambda item: (item["box"][1], item["box"][0]))
 
 
+def add_modes(parser):
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--field", action="store_true", help="read a selected label or short block at a smaller scale")
+    mode.add_argument(
+        "--receipt", action="store_true", help="use receipt scale and thermal print corrections when available"
+    )
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("checkpoint", type=Path)
     parser.add_argument("image", type=Path)
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--scan", action="store_true", help="correct paper shading, mild tilt and page perspective")
-    mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--field", action="store_true", help="read a selected label or short block at a smaller scale")
-    mode.add_argument(
-        "--receipt", action="store_true", help="use receipt scale and thermal print corrections when available"
-    )
+    add_modes(parser)
     parser.add_argument(
         "--codes", action="store_true", help="require code localization and print JSON without --output"
     )
