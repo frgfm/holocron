@@ -18,20 +18,23 @@ __all__ = ["LARS"]
 class LARS(SGD):
     r"""Implements the LARS optimizer from ["Large batch training of convolutional networks"](https://arxiv.org/pdf/1708.03888.pdf).
 
-    Scale the gradient $g_t$ before momentum. With trust coefficient $c$, decay
-    $\lambda$, momentum $\mu$, zero dampening and no Nesterov acceleration,
+    LARS scales the gradient before accumulating momentum. With zero dampening
+    and no Nesterov acceleration, the update at step $t\ge 1$ is
 
     $$
     \begin{aligned}
-    r_t &= \frac{c\,\operatorname{clip}(\lVert\theta_{t-1}\rVert_2)}
+    r_t &\leftarrow \frac{c\,\operatorname{clip}(\lVert\theta_{t-1}\rVert_2)}
     {\lVert g_t\rVert_2+\lambda\lVert\theta_{t-1}\rVert_2} \\
-    v_t &= \mu v_{t-1}+r_t(g_t+\lambda\theta_{t-1}) \\
-    \theta_t &= \theta_{t-1}-\eta_t v_t .
+    v_t &\leftarrow \mu v_{t-1}+r_t(g_t+\lambda\theta_{t-1}) \\
+    \theta_t &\leftarrow \theta_{t-1}-\eta_t v_t .
     \end{aligned}
     $$
 
-    Here $v_0=0$ and $\eta_t$ is the current learning rate. Use $r_t=1$ if the
-    weight norm or denominator is zero, or if the group sets `lars=False`.
+    Here $g_t$ is the loss gradient at $\theta_{t-1}$, $\theta_0$ is the initial
+    parameter value and $v_0=0$. The trust coefficient $c$ scales the weight
+    norm after clipping. Here $\mu$ is momentum, $\lambda\ge 0$ is weight decay
+    and $\eta_t$ is the current learning rate. Use $r_t=1$ if the weight norm
+    or denominator is zero, or if the group sets `lars=False`.
 
     Args:
         params: parameters or parameter groups

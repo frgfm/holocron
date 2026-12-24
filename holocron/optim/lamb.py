@@ -17,20 +17,23 @@ __all__ = ["LAMB"]
 class LAMB(_Adaptive):
     r"""Implements the Lamb optimizer from ["Large batch optimization for deep learning: training BERT in 76 minutes"](https://arxiv.org/pdf/1904.00962v3.pdf).
 
-    Algorithm 2 in version 3 uses uncorrected moments initialized at zero.
-    For gradient $g_t$, learning rate $\eta$ and weight decay $\lambda$,
+    Algorithm 2 in version 3 uses uncorrected moments. At step $t\ge 1$,
 
     $$
     \begin{aligned}
-    m_t &= \beta_1 m_{t-1}+(1-\beta_1)g_t \\
-    v_t &= \beta_2 v_{t-1}+(1-\beta_2)g_t^2 \\
-    u_t &= m_t/(\sqrt{v_t}+\epsilon)+\lambda\theta_{t-1} \\
-    r_t &= \frac{\operatorname{clip}(\lVert\theta_{t-1}\rVert_2)}{\lVert u_t\rVert_2} \\
-    \theta_t &= \theta_{t-1}-\eta r_t u_t .
+    m_t &\leftarrow \beta_1 m_{t-1}+(1-\beta_1)g_t \\
+    v_t &\leftarrow \beta_2 v_{t-1}+(1-\beta_2)g_t^2 \\
+    u_t &\leftarrow m_t/(\sqrt{v_t}+\epsilon)+\lambda\theta_{t-1} \\
+    r_t &\leftarrow \frac{\operatorname{clip}(\lVert\theta_{t-1}\rVert_2)}{\lVert u_t\rVert_2} \\
+    \theta_t &\leftarrow \theta_{t-1}-\eta r_t u_t .
     \end{aligned}
     $$
 
-    Use $r_t=1$ if either norm is zero.
+    Here $g_t$ is the loss gradient at $\theta_{t-1}$, $\theta_0$ is the initial
+    parameter value and $m_0=v_0=0$. The exponential smoothing coefficients
+    satisfy $(\beta_1,\beta_2)\in[0,1)^2$. The learning rate is $\eta$,
+    weight decay is $\lambda\ge 0$ and $\epsilon>0$ stabilizes the denominator.
+    Clip the weight norm to the bounds in `scale_clip`. Use $r_t=1$ if either norm is zero.
 
     Args:
         params: parameters or parameter groups

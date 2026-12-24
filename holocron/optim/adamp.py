@@ -23,29 +23,35 @@ class AdamP(Adam):
     r"""Implements the AdamP optimizer from ["AdamP: Slowing Down the Slowdown for Momentum Optimizers on
     Scale-invariant Weights"](https://arxiv.org/pdf/2006.08217.pdf).
 
-    For gradient $g_t$, start both moments at zero and compute the Adam direction
+    At step $t \ge 1$, compute the Adam direction
 
     $$
     \begin{aligned}
-    m_t &= \beta_1 m_{t-1}+(1-\beta_1)g_t \\
-    v_t &= \beta_2 v_{t-1}+(1-\beta_2)g_t^2 \\
-    u_t &= \frac{m_t/(1-\beta_1^t)}{\sqrt{v_t/(1-\beta_2^t)}+\epsilon}.
+    m_t &\leftarrow \beta_1 m_{t-1}+(1-\beta_1)g_t \\
+    v_t &\leftarrow \beta_2 v_{t-1}+(1-\beta_2)g_t^2 \\
+    u_t &\leftarrow \frac{m_t/(1-\beta_1^t)}{\sqrt{v_t/(1-\beta_2^t)}+\epsilon},
     \end{aligned}
     $$
+
+    where $g_t$ is the loss gradient at the current weights,
+    $(\beta_1,\beta_2)\in[0,1)^2$ are the exponential smoothing coefficients,
+    $m_0=v_0=0$ and $\epsilon>0$ stabilizes the denominators.
 
     View the weights as rows $w_i$ of length $d$, first by output channel,
     then as one layer. Use the first view satisfying
-    $\max_i |\cos(w_i,g_{t,i})| < \delta/\sqrt d$. For each matching row,
+    $\max_i |\cos(w_i,g_{t,i})| < \delta/\sqrt d$. For each row in that view,
 
     $$
     \begin{aligned}
-    a_i &= w_i/(\lVert w_i\rVert_2+\epsilon) \\
-    q_i &= u_{t,i}-\langle a_i,u_{t,i}\rangle a_i \\
-    w_i' &= (1-\eta\lambda r)w_i-\eta q_i .
+    a_i &\leftarrow w_i/(\lVert w_i\rVert_2+\epsilon) \\
+    q_i &\leftarrow u_{t,i}-\langle a_i,u_{t,i}\rangle a_i \\
+    w_i' &\leftarrow (1-\eta\lambda r)w_i-\eta q_i .
     \end{aligned}
     $$
 
-    Here $\eta$ is the learning rate, $\lambda$ is weight decay and $r$ is
+    Here $\delta$ sets the cosine similarity threshold and $q_i$ is the projection
+    of $u_{t,i}$ onto the tangent plane at $w_i$. In the update for $w_i'$,
+    $\eta$ is the learning rate, $\lambda\ge 0$ is weight decay and $r$ is
     `wd_ratio`. If neither view matches, or for scalars and vectors, use
     $q_i=u_{t,i}$ and $r=1$.
 

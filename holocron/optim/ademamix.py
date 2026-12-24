@@ -18,21 +18,25 @@ __all__ = ["AdEMAMix", "ademamix"]
 class AdEMAMix(_Adaptive):
     r"""Implements the AdEMAMix optimizer from ["The AdEMAMix Optimizer: Better, Faster, Older"](https://arxiv.org/pdf/2409.03137).
 
-    Average gradients $g_t$ on two time scales, starting from zero. Only the fast
-    average $m_t$ and second moment $v_t$ receive bias correction. For learning
-    rate $\eta$ and weight decay $\lambda$,
+    AdEMAMix combines fast and slow gradient averages $m_t$ and $s_t$.
+    Only $m_t$ and the second moment $v_t$ receive bias correction.
 
     $$
     \begin{aligned}
-    m_t &= \beta_1 m_{t-1}+(1-\beta_1)g_t \\
-    s_t &= \beta_{3,t}s_{t-1}+(1-\beta_{3,t})g_t \\
-    v_t &= \beta_2 v_{t-1}+(1-\beta_2)g_t^2 \\
-    u_t &= \frac{m_t/(1-\beta_1^t)+\alpha_t s_t}{\sqrt{v_t/(1-\beta_2^t)}+\epsilon} \\
-    \theta_t &= (1-\eta\lambda)\theta_{t-1}-\eta u_t .
+    m_t &\leftarrow \beta_1 m_{t-1}+(1-\beta_1)g_t \\
+    s_t &\leftarrow \beta_{3,t}s_{t-1}+(1-\beta_{3,t})g_t \\
+    v_t &\leftarrow \beta_2 v_{t-1}+(1-\beta_2)g_t^2 \\
+    u_t &\leftarrow \frac{m_t/(1-\beta_1^t)+\alpha_t s_t}{\sqrt{v_t/(1-\beta_2^t)}+\epsilon} \\
+    \theta_t &\leftarrow (1-\eta\lambda)\theta_{t-1}-\eta u_t .
     \end{aligned}
     $$
 
-    Without warmup, $\alpha_t=\alpha$ and $\beta_{3,t}=\beta_3$.
+    Here $g_t$ is the loss gradient at $\theta_{t-1}$, $\theta_0$ is the initial
+    parameter value and $m_0=s_0=v_0=0$. The exponential smoothing coefficients
+    satisfy $(\beta_1,\beta_2,\beta_{3,t})\in[0,1)^3$. The learning rate is $\eta$,
+    weight decay is $\lambda\ge 0$ and $\epsilon>0$ stabilizes the denominator.
+    Without warmup, the slow average has weight $\alpha_t=\alpha\ge 0$ and
+    smoothing coefficient $\beta_{3,t}=\beta_3$.
 
     Args:
         params: parameters or parameter groups

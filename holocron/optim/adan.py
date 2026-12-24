@@ -18,20 +18,26 @@ class Adan(_Adaptive):
     r"""Implements the Adan optimizer from ["Adan: Adaptive Nesterov Momentum Algorithm for Faster Optimizing Deep
     Models"](https://arxiv.org/pdf/2208.06677.pdf).
 
-    Let $g_t$ be the gradient on the $t$-th active update, with $g_0=g_1$.
-    Start all averages at zero. For learning rate $\eta$ and weight decay $\lambda$,
+    On the $t$-th active update, Adan uses the gradient difference $d_t$ to
+    compute the Nesterov direction $u_t$. The update is
 
     $$
     \begin{aligned}
-    d_t &= g_t-g_{t-1} \\
-    m_t &= \beta_1 m_{t-1}+(1-\beta_1)g_t \\
-    v_t &= \beta_2 v_{t-1}+(1-\beta_2)d_t \\
-    n_t &= \beta_3 n_{t-1}+(1-\beta_3)(g_t+\beta_2 d_t)^2 \\
-    u_t &= \frac{m_t/(1-\beta_1^t)+\beta_2 v_t/(1-\beta_2^t)}
+    d_t &\leftarrow g_t-g_{t-1} \\
+    m_t &\leftarrow \beta_1 m_{t-1}+(1-\beta_1)g_t \\
+    v_t &\leftarrow \beta_2 v_{t-1}+(1-\beta_2)d_t \\
+    n_t &\leftarrow \beta_3 n_{t-1}+(1-\beta_3)(g_t+\beta_2 d_t)^2 \\
+    u_t &\leftarrow \frac{m_t/(1-\beta_1^t)+\beta_2 v_t/(1-\beta_2^t)}
     {\sqrt{n_t/(1-\beta_3^t)}+\epsilon} \\
-    \theta_t &= \frac{\theta_{t-1}-\eta u_t}{1+\eta\lambda}.
+    \theta_t &\leftarrow \frac{\theta_{t-1}-\eta u_t}{1+\eta\lambda},
     \end{aligned}
     $$
+
+    where $g_t$ is the loss gradient at $\theta_{t-1}$ and $g_0=g_1$ makes
+    the first difference zero. The exponential averages start at $m_0=v_0=n_0=0$
+    with smoothing coefficients $(\beta_1,\beta_2,\beta_3)\in[0,1)^3$.
+    Here $\theta_0$ is the initial parameter value, $\eta$ is the learning rate,
+    $\lambda\ge 0$ is weight decay and $\epsilon>0$ stabilizes the denominator.
 
     Args:
         params: parameters or parameter groups
