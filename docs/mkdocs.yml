@@ -1,6 +1,6 @@
 # Project information
 site_name: Holocron — development documentation
-site_url: https://frgfm.github.io/holocron
+site_url: https://docs.fgfm.dev/holocron/
 site_description: PyTorch implementations of recent Computer Vision tricks (ReXNet, RepVGG, Unet3p, YOLOv4, CIoU loss, AdaBelief, PolyLoss, MobileOne).
 site_author: François-Guillaume Fernandez
 copyright: Copyright &copy; 2019-2025, François-Guillaume Fernandez
@@ -11,7 +11,8 @@ repo_url: https://github.com/frgfm/holocron
 # Fail on warnings such as broken internal links in CI only: local builds also warn when Cairo is missing
 strict: !ENV [CI, false]
 edit_uri: blob/main/docs
-remote_branch: gh-pages
+# The site is served under /holocron/
+site_dir: site/holocron
 
 # Configuration
 theme:

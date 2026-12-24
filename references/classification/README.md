@@ -66,6 +66,6 @@ uv run --python 3.12 --extra training \
 
 ## Personal leaderboard
 
-The updated list of available checkpoints can be found in the [documentation](https://frgfm.github.io/holocron/reference/models/models/#available-checkpoints).
+The updated list of available checkpoints can be found in the [documentation](https://docs.fgfm.dev/holocron/reference/models/models/#available-checkpoints).
 
 For character pretraining that transfers directly into line and page OCR, see the [recognition experiment](../recognition/README.md).

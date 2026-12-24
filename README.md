@@ -38,8 +38,8 @@
   </a>
 </p>
 <p align="center">
-  <a href="https://frgfm.github.io/holocron">
-    <img src="https://img.shields.io/github/actions/workflow/status/frgfm/holocron/docs.yml?branch=main&label=Documentation&logo=read-the-docs&logoColor=white&style=flat-square" alt="Documentation Status">
+  <a href="https://docs.fgfm.dev/holocron">
+    <img src="https://img.shields.io/website?url=https%3A%2F%2Fdocs.fgfm.dev%2Fholocron%2F&label=Documentation&logo=read-the-docs&logoColor=white&style=flat-square" alt="Documentation Status">
   </a>
 </p>
 
@@ -48,7 +48,7 @@ Use it to add one of these components to your own training loop, fine-tune a sma
 or train a text reader that runs offline on an iPhone.
 
 - **Status:** image classification has published checkpoints and metrics. Semantic segmentation is not benchmarked.
-  Object detection is experimental. See the [support status](https://frgfm.github.io/holocron/reference/models/models/#support-status).
+  Object detection is experimental. See the [support status](https://docs.fgfm.dev/holocron/reference/models/models/#support-status).
 - **Alongside timm and torchvision:** use those for a wide choice of ImageNet-pretrained models. Holocron's layers, losses
   and optimizers are standard PyTorch classes that work with them, but the pretrained weights are not interchangeable.
 - **Versions:** this page describes the `main` branch. The [latest release](https://pypi.org/project/pylocron/) can lack recent features.
@@ -94,16 +94,16 @@ French horn and golf ball. Any other photo still gets one of these labels, somet
 ## Pretrained models
 
 An architecture may be available without pretrained weights. See the
-[checkpoint list and loading guide](https://frgfm.github.io/holocron/reference/models/models/#available-checkpoints)
+[checkpoint list and loading guide](https://docs.fgfm.dev/holocron/reference/models/models/#available-checkpoints)
 for classification datasets, metrics and weight compatibility, and the
-[support status](https://frgfm.github.io/holocron/reference/models/models/#support-status)
+[support status](https://docs.fgfm.dev/holocron/reference/models/models/#support-status)
 for other tasks. Most classification checkpoints target Imagenette (10 classes);
 selected ReXNet variants also provide ImageNet-1K weights (1,000 classes).
 
 Use the checkpoint's preprocessing and category metadata, as shown above.
 A matching model name does not make torchvision or `timm` weights compatible.
 To adapt pretrained weights to your own classes, load them before replacing the
-classifier; see the [transfer-learning guide](https://frgfm.github.io/holocron/getting-started/classification/).
+classifier; see the [transfer-learning guide](https://docs.fgfm.dev/holocron/getting-started/classification/).
 
 Legacy weight loaders log a warning and keep the affected model's initial
 parameters when no weights are available. YOLO26 builders instead raise
@@ -129,7 +129,7 @@ This needs a clone of the repository, uv and stable Rust, which builds one of it
 ## Loss functions
 
 `PolyLoss` expects raw logits and either `torch.int64` class indices or soft
-class probabilities. See the [loss input guide and runnable example](https://frgfm.github.io/holocron/reference/nn/#loss-functions)
+class probabilities. See the [loss input guide and runnable example](https://docs.fgfm.dev/holocron/reference/nn/#loss-functions)
 for tensor shapes, target types and the current `ignore_index` limitations.
 
 
@@ -184,7 +184,7 @@ pip install -e Holocron/.
 
 ### Documentation
 
-Read the [full package documentation](https://frgfm.github.io/holocron/) for detailed specifications.
+Read the [full package documentation](https://docs.fgfm.dev/holocron/) for detailed specifications.
 
 ### Demo app
 
@@ -230,8 +230,8 @@ Pareto-optimal Imagenette checkpoints for accuracy and latency, on CPU or GPU:
 | `rexnet2_2x` | 95.44% | 16.7M | 43.8 | 8.6 |
 
 Median batch-1 latency per architecture at 224×224 on an Apple M3 Pro (one CPU thread, or its GPU via MPS), PyTorch 2.13.
-See the [checkpoint table](https://frgfm.github.io/holocron/reference/models/models/#available-checkpoints) for all 31 checkpoints
-and the [measurement guide](https://frgfm.github.io/holocron/reference/models/models/#local-inference-measurements) to reproduce on your hardware:
+See the [checkpoint table](https://docs.fgfm.dev/holocron/reference/models/models/#available-checkpoints) for all 31 checkpoints
+and the [measurement guide](https://docs.fgfm.dev/holocron/reference/models/models/#local-inference-measurements) to reproduce on your hardware:
 
 ```bash
 uv sync --locked --extra scripts

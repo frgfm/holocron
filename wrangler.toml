@@ -1,0 +1,13 @@
+name = "holocron-docs"
+account_id = "e7abaf90c94bbf321611c291d4f7356e"
+compatibility_date = "2026-12-01"
+workers_dev = false
+preview_urls = true
+# docs.fgfm.dev is shared: the lint-my-headers-docs Worker owns the domain, and this route takes precedence over it
+routes = [{ pattern = "docs.fgfm.dev/holocron*", zone_name = "fgfm.dev" }]
+
+[assets]
+directory = "docs/site"
+not_found_handling = "404-page"
+
+[previews]

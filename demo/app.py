@@ -76,7 +76,7 @@ def main(args):
         article=(
             "<p style='text-align: center'><a href='https://github.com/frgfm/holocron'>"
             "Github Repo</a> | "
-            "<a href='https://frgfm.github.io/holocron/'>Documentation</a></p>"
+            "<a href='https://docs.fgfm.dev/holocron/'>Documentation</a></p>"
         ),
         live=True,
     )

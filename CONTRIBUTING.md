@@ -50,7 +50,8 @@ If you are wondering how to do something with Holocron, or a more general questi
 ## Fixing the documentation
 
 This needs neither Rust nor the full setup. Edit small fixes directly on GitHub. For larger ones,
-[fork and clone the repository](#preparing-your-local-branch) (steps 1 to 3) and run `make install-docs serve-docs` for a preview.
+[fork and clone the repository](#preparing-your-local-branch) (steps 1 to 3) and run `make serve-docs` for a preview.
+Cloudflare also posts a preview link on pull requests from branches of this repository.
 
 
 
@@ -74,13 +75,11 @@ git checkout -b a-short-description
 
 4 - For code changes, install stable Rust for the OCR tests and sync the development dependencies with [uv](https://docs.astral.sh/uv/getting-started/installation/):
 ```shell
-uv sync --locked --group ocr --extra quality --extra test --extra training --extra docs
+uv sync --locked --group ocr --extra quality --extra test --extra training
 uv run --no-sync prek install
 ```
 
-Holocron supports Python 3.11 and newer. To build the documentation, run `make install-docs`
-then `make build-docs`. The first command selects Python 3.11.5 or newer because the
-`llms.txt` plugin depends on Soup Sieve.
+Holocron supports Python 3.11 and newer. To build the documentation, run `make build-docs`.
 
 ### Developing your feature
 
