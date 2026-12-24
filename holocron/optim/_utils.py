@@ -104,10 +104,13 @@ class _Adaptive(Optimizer):
 
     @torch.no_grad()
     def step(self, closure: Callable[[], float] | None = None) -> float | None:
-        """Perform one optimizer update.
+        """Performs a single optimization step.
+
+        Arguments:
+            closure: A closure that reevaluates the model and returns the loss.
 
         Returns:
-            Optional closure loss.
+            loss value
         """
         with torch.enable_grad():
             loss = closure() if closure is not None else None

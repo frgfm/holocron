@@ -83,10 +83,13 @@ class Lookahead(Optimizer):
         self.base_optimizer.zero_grad(set_to_none)
 
     def step(self, closure: Callable[[], float] | None = None) -> float | None:  # type: ignore[override]
-        """Step the base optimizer and periodically synchronize weights.
+        """Performs a single optimization step.
+
+        Arguments:
+            closure: A closure that reevaluates the model and returns the loss.
 
         Returns:
-            Optional closure loss.
+            loss value
         """
         loss = self.base_optimizer.step(closure)
         self.fast_steps += 1
@@ -102,7 +105,11 @@ class Lookahead(Optimizer):
         )
 
     def add_param_group(self, param_group: dict[str, Any]) -> None:
-        """Register new fast weights and initialize their slow copies."""
+        """Adds a parameter group to base optimizer (fast weights) and its corresponding slow version
+
+        Args:
+            param_group: parameter group
+        """
         # Optimizer.__init__ passes groups already registered with the base optimizer.
         if hasattr(self, "base_optimizer"):
             self.base_optimizer.add_param_group(param_group)
@@ -110,7 +117,12 @@ class Lookahead(Optimizer):
 
     @torch.no_grad()
     def sync_params(self, sync_rate: float = 0.0) -> None:
-        """Interpolate slow weights toward fast weights and copy the result back."""
+        """Synchronize parameters as follows:
+        slow_param <- slow_param + sync_rate * (fast_param - slow_param)
+
+        Args:
+            sync_rate: synchronization rate of parameters
+        """
         for group, slow in zip(self.param_groups, self.slow_params, strict=True):
             if slow:
                 if sync_rate > 0:

@@ -23,47 +23,62 @@ class AdamP(Adam):
     r"""Implements the AdamP optimizer from ["AdamP: Slowing Down the Slowdown for Momentum Optimizers on
     Scale-invariant Weights"](https://arxiv.org/pdf/2006.08217.pdf).
 
-    At step $t \ge 1$, compute the Adam direction
+    The moment estimates are
 
     $$
+    \forall t \geq 0,\quad
     \begin{aligned}
-    m_t &\leftarrow \beta_1 m_{t-1}+(1-\beta_1)g_t \\
-    v_t &\leftarrow \beta_2 v_{t-1}+(1-\beta_2)g_t^2 \\
-    u_t &\leftarrow \frac{m_t/(1-\beta_1^t)}{\sqrt{v_t/(1-\beta_2^t)}+\epsilon},
+    m_{t+1} &\leftarrow \beta_1 m_t + (1 - \beta_1) g_t \\
+    v_{t+1} &\leftarrow \beta_2 v_t + (1 - \beta_2) g_t^2
     \end{aligned}
     $$
 
-    where $g_t$ is the loss gradient at the current weights,
-    $(\beta_1,\beta_2)\in[0,1)^2$ are the exponential smoothing coefficients,
-    $m_0=v_0=0$ and $\epsilon>0$ stabilizes the denominators.
+    where $g_t$ is the loss gradient at $\theta_t$,
+    $(\beta_1, \beta_2) \in [0, 1)^2$ are the exponential average smoothing coefficients,
+    $m_0 = 0,\ v_0 = 0$.
 
-    View the weights as rows $w_i$ of length $d$, first by output channel,
-    then as one layer. Use the first view satisfying
-    $\max_i |\cos(w_i,g_{t,i})| < \delta/\sqrt d$. For each row in that view,
+    Then we correct their biases using
 
     $$
     \begin{aligned}
-    a_i &\leftarrow w_i/(\lVert w_i\rVert_2+\epsilon) \\
-    q_i &\leftarrow u_{t,i}-\langle a_i,u_{t,i}\rangle a_i \\
-    w_i' &\leftarrow (1-\eta\lambda r)w_i-\eta q_i .
+    \hat{m_{t+1}} &\leftarrow \frac{m_{t+1}}{1 - \beta_1^{t+1}} \\
+    \hat{v_{t+1}} &\leftarrow \frac{v_{t+1}}{1 - \beta_2^{t+1}}
     \end{aligned}
     $$
 
-    Here $\delta$ sets the cosine similarity threshold and $q_i$ is the projection
-    of $u_{t,i}$ onto the tangent plane at $w_i$. In the update for $w_i'$,
-    $\eta$ is the learning rate, $\lambda\ge 0$ is weight decay and $r$ is
-    `wd_ratio`. If neither view matches, or for scalars and vectors, use
-    $q_i=u_{t,i}$ and $r=1$.
+    Finally, the update step is
+
+    $$
+    \begin{aligned}
+    p_t &\leftarrow \frac{\hat{m_{t+1}}}{\sqrt{\hat{v_{t+1}}} + \epsilon} \\
+    (q_t, r_t) &\leftarrow \begin{cases}
+      (\Pi_{\theta_t}(p_t), \rho) & \text{if projected} \\
+      (p_t, 1) & \text{otherwise}
+    \end{cases} \\
+    \theta_{t+1} &\leftarrow (1 - \alpha \lambda r_t)\theta_t - \alpha q_t
+    \end{aligned}
+    $$
+
+    where $\theta_t$ is the parameter value at step $t$ ($\theta_0$ being the initialization value),
+    $\alpha$ is the learning rate, $\lambda \geq 0$ is the weight decay,
+    $\rho$ is the weight decay multiplier and $\epsilon > 0$.
+
+    For tensors with at least two dimensions, test the output channels first, then the whole layer.
+    Use the first view whose rows $w_i$ of length $d$ satisfy
+    $\max_i |\cos(w_i, g_{t,i})| < \delta / \sqrt{d}$, where $\delta \geq 0$ is the projection threshold.
+    For each row, $\Pi_{w_i}(p_{t,i}) = p_{t,i} - \langle a_i, p_{t,i}\rangle a_i$
+    with $a_i = w_i / (\lVert w_i\rVert + \epsilon)$. Otherwise skip projection.
 
     Args:
-        params: parameters or parameter groups
+        params: iterable of parameters to optimize or dicts defining parameter groups
         lr: learning rate
-        betas: coefficients for the first and second moments
-        eps: numerical stability term
+        betas: coefficients used for running averages
+        eps: term added to the denominator to improve numerical stability
         weight_decay: decoupled weight decay
         amsgrad: whether to use the AMSGrad variant
-        delta: threshold for projection
-        mps_fused: opt into Metal fusion for contiguous FP32 MPS tensors without decay or AMSGrad
+        delta: delta threshold for projection
+        mps_fused: opt into Metal fusion for contiguous FP32 MPS tensors without weight decay or AMSGrad;
+            other configurations use the ordinary implementation
         wd_ratio: weight decay multiplier for projected tensors
     """
 
@@ -101,10 +116,13 @@ class AdamP(Adam):
 
     @torch.no_grad()
     def step(self, closure: Callable[[], float] | None = None) -> float | None:  # type: ignore[override]
-        """Perform one optimizer update.
+        """Performs a single optimization step.
+
+        Arguments:
+            closure: A closure that reevaluates the model and returns the loss.
 
         Returns:
-            Optional closure loss.
+            loss value
         """
         with torch.enable_grad():
             loss = closure() if closure is not None else None
@@ -153,7 +171,9 @@ def adamp(
     mps_fused: bool = False,
     wd_ratio: float = 0.1,
 ) -> None:
-    """Perform an AdamP update without reading device-side projection decisions on the host."""
+    r"""Functional API that performs AdamP algorithm computation.
+    See [`AdamP`][holocron.optim.AdamP] for details.
+    """
     if mps_fused and _mps_adamp(
         params, grads, exp_avgs, exp_avg_sqs, state_steps, amsgrad, beta1, beta2, lr, weight_decay, eps, delta
     ):

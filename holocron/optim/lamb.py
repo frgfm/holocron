@@ -15,33 +15,43 @@ __all__ = ["LAMB"]
 
 
 class LAMB(_Adaptive):
-    r"""Implements the Lamb optimizer from ["Large batch optimization for deep learning: training BERT in 76 minutes"](https://arxiv.org/pdf/1904.00962v3.pdf).
+    r"""Implements the LAMB optimizer from ["Large batch optimization for deep learning: training BERT in 76 minutes"](https://arxiv.org/pdf/1904.00962v3.pdf).
 
-    Algorithm 2 in version 3 uses uncorrected moments. At step $t\ge 1$,
+    The moment estimates are
 
     $$
+    \forall t \geq 0,\quad
     \begin{aligned}
-    m_t &\leftarrow \beta_1 m_{t-1}+(1-\beta_1)g_t \\
-    v_t &\leftarrow \beta_2 v_{t-1}+(1-\beta_2)g_t^2 \\
-    u_t &\leftarrow m_t/(\sqrt{v_t}+\epsilon)+\lambda\theta_{t-1} \\
-    r_t &\leftarrow \frac{\operatorname{clip}(\lVert\theta_{t-1}\rVert_2)}{\lVert u_t\rVert_2} \\
-    \theta_t &\leftarrow \theta_{t-1}-\eta r_t u_t .
+    m_{t+1} &\leftarrow \beta_1 m_t + (1 - \beta_1) g_t \\
+    v_{t+1} &\leftarrow \beta_2 v_t + (1 - \beta_2) g_t^2
     \end{aligned}
     $$
 
-    Here $g_t$ is the loss gradient at $\theta_{t-1}$, $\theta_0$ is the initial
-    parameter value and $m_0=v_0=0$. The exponential smoothing coefficients
-    satisfy $(\beta_1,\beta_2)\in[0,1)^2$. The learning rate is $\eta$,
-    weight decay is $\lambda\ge 0$ and $\epsilon>0$ stabilizes the denominator.
-    Clip the weight norm to the bounds in `scale_clip`. Use $r_t=1$ if either norm is zero.
+    where $g_t$ is the loss gradient at $\theta_t$,
+    $(\beta_1, \beta_2) \in [0, 1)^2$ are the exponential average smoothing coefficients,
+    $m_0 = 0,\ v_0 = 0$.
+
+    The update step uses the uncorrected moments from Algorithm 2 in version 3.
+
+    $$
+    \begin{aligned}
+    r_t &\leftarrow \frac{m_{t+1}}{\sqrt{v_{t+1}} + \epsilon} + \lambda \theta_t \\
+    \gamma_t &\leftarrow \frac{\phi(\lVert \theta_t \rVert)}{\lVert r_t \rVert} \\
+    \theta_{t+1} &\leftarrow \theta_t - \alpha \gamma_t r_t
+    \end{aligned}
+    $$
+
+    where $\theta_t$ is the parameter value at step $t$ ($\theta_0$ being the initialization value),
+    $\phi$ is a clipping function,
+    $\alpha$ is the learning rate, $\lambda \geq 0$ is the weight decay, $\epsilon > 0$. If either norm is zero, $\gamma_t = 1$.
 
     Args:
-        params: parameters or parameter groups
+        params: iterable of parameters to optimize or dicts defining parameter groups
         lr: learning rate
         betas: beta coefficients used for running averages
-        eps: numerical stability term
+        eps: term added to the denominator to improve numerical stability
         weight_decay: weight decay (L2 penalty)
-        scale_clip: bounds on the weight norm used for layer adaptation (default 0 to 10)
+        scale_clip: the lower and upper bounds for the weight norm used in LAMB
     """
 
     def __init__(

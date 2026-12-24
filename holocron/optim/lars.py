@@ -18,33 +18,44 @@ __all__ = ["LARS"]
 class LARS(SGD):
     r"""Implements the LARS optimizer from ["Large batch training of convolutional networks"](https://arxiv.org/pdf/1708.03888.pdf).
 
-    LARS scales the gradient before accumulating momentum. With zero dampening
-    and no Nesterov acceleration, the update at step $t\ge 1$ is
+    The local learning rate multiplier is
 
     $$
-    \begin{aligned}
-    r_t &\leftarrow \frac{c\,\operatorname{clip}(\lVert\theta_{t-1}\rVert_2)}
-    {\lVert g_t\rVert_2+\lambda\lVert\theta_{t-1}\rVert_2} \\
-    v_t &\leftarrow \mu v_{t-1}+r_t(g_t+\lambda\theta_{t-1}) \\
-    \theta_t &\leftarrow \theta_{t-1}-\eta_t v_t .
-    \end{aligned}
+    \forall t \geq 0,\quad
+    \gamma_t \leftarrow \frac{c\,\phi(\lVert \theta_t \rVert)}
+    {\lVert g_t \rVert + \lambda \lVert \theta_t \rVert}
     $$
 
-    Here $g_t$ is the loss gradient at $\theta_{t-1}$, $\theta_0$ is the initial
-    parameter value and $v_0=0$. The trust coefficient $c$ scales the weight
-    norm after clipping. Here $\mu$ is momentum, $\lambda\ge 0$ is weight decay
-    and $\eta_t$ is the current learning rate. Use $r_t=1$ if the weight norm
-    or denominator is zero, or if the group sets `lars=False`.
+    where $\theta_t$ is the parameter value at step $t$ ($\theta_0$ being the initialization value),
+    $g_t$ is the loss gradient at $\theta_t$, $c$ is the trust coefficient,
+    $\phi$ clips the weight norm to the bounds in `scale_clip` and $\lambda \geq 0$ is the weight decay.
+    If the weight norm or denominator is zero, or the group sets `lars=False`, $\gamma_t = 1$.
+
+    With zero dampening and no Nesterov acceleration, we estimate the momentum using
+
+    $$
+    v_{t+1} \leftarrow m v_t + \gamma_t (g_t + \lambda \theta_t)
+    $$
+
+    where $m$ is the momentum and $v_0 = 0$.
+
+    Finally, the update step is
+
+    $$
+    \theta_{t+1} \leftarrow \theta_t - \alpha_t v_{t+1}
+    $$
+
+    where $\alpha_t$ is the learning rate at step $t$.
 
     Args:
-        params: parameters or parameter groups
+        params: iterable of parameters to optimize or dicts defining parameter groups
         lr: learning rate
         momentum: momentum factor
         weight_decay: weight decay (L2 penalty)
         dampening: dampening for momentum
         nesterov: enables Nesterov momentum
-        scale_clip: bounds on the numerator weight norm (default 0 to 10)
-        trust_coeff: multiplier on the norm ratio. The historical effective value is 1.
+        scale_clip: the lower and upper bounds for the weight norm in the numerator
+        trust_coeff: multiplier on the norm ratio
     """
 
     def __init__(
@@ -70,10 +81,13 @@ class LARS(SGD):
 
     @torch.no_grad()
     def step(self, closure: Callable[[], float] | None = None) -> float | None:  # type: ignore[override]
-        """Perform one optimizer update.
+        """Performs a single optimization step.
+
+        Arguments:
+            closure: A closure that reevaluates the model and returns the loss.
 
         Returns:
-            Optional closure loss.
+            loss value
         """
         with torch.enable_grad():
             loss = closure() if closure is not None else None

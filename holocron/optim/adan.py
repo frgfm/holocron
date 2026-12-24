@@ -18,34 +18,50 @@ class Adan(_Adaptive):
     r"""Implements the Adan optimizer from ["Adan: Adaptive Nesterov Momentum Algorithm for Faster Optimizing Deep
     Models"](https://arxiv.org/pdf/2208.06677.pdf).
 
-    On the $t$-th active update, Adan uses the gradient difference $d_t$ to
-    compute the Nesterov direction $u_t$. The update is
+    The moment estimates are
 
     $$
+    \forall t \geq 0,\quad
     \begin{aligned}
-    d_t &\leftarrow g_t-g_{t-1} \\
-    m_t &\leftarrow \beta_1 m_{t-1}+(1-\beta_1)g_t \\
-    v_t &\leftarrow \beta_2 v_{t-1}+(1-\beta_2)d_t \\
-    n_t &\leftarrow \beta_3 n_{t-1}+(1-\beta_3)(g_t+\beta_2 d_t)^2 \\
-    u_t &\leftarrow \frac{m_t/(1-\beta_1^t)+\beta_2 v_t/(1-\beta_2^t)}
-    {\sqrt{n_t/(1-\beta_3^t)}+\epsilon} \\
-    \theta_t &\leftarrow \frac{\theta_{t-1}-\eta u_t}{1+\eta\lambda},
+    m_{t+1} &\leftarrow \beta_1 m_t + (1 - \beta_1) g_t \\
+    v_{t+1} &\leftarrow \beta_2 v_t + (1 - \beta_2) (g_t - g_{t-1}) \\
+    n_{t+1} &\leftarrow \beta_3 n_t + (1 - \beta_3) [g_t + \beta_2 (g_t - g_{t-1})]^2
     \end{aligned}
     $$
 
-    where $g_t$ is the loss gradient at $\theta_{t-1}$ and $g_0=g_1$ makes
-    the first difference zero. The exponential averages start at $m_0=v_0=n_0=0$
-    with smoothing coefficients $(\beta_1,\beta_2,\beta_3)\in[0,1)^3$.
-    Here $\theta_0$ is the initial parameter value, $\eta$ is the learning rate,
-    $\lambda\ge 0$ is weight decay and $\epsilon>0$ stabilizes the denominator.
+    where $g_t$ is the loss gradient at $\theta_t$,
+    $(\beta_1, \beta_2, \beta_3) \in [0, 1)^3$ are the exponential average smoothing coefficients,
+    $m_0 = v_0 = n_0 = 0$ and $g_{-1} = g_0$.
+
+    Then we correct their biases using
+
+    $$
+    \begin{aligned}
+    \hat{m_{t+1}} &\leftarrow \frac{m_{t+1}}{1 - \beta_1^{t+1}} \\
+    \hat{v_{t+1}} &\leftarrow \frac{v_{t+1}}{1 - \beta_2^{t+1}} \\
+    \hat{n_{t+1}} &\leftarrow \frac{n_{t+1}}{1 - \beta_3^{t+1}}
+    \end{aligned}
+    $$
+
+    Finally, the update step is
+
+    $$
+    \begin{aligned}
+    p_t &\leftarrow \frac{\hat{m_{t+1}} + \beta_2 \hat{v_{t+1}}}{\sqrt{\hat{n_{t+1}}} + \epsilon} \\
+    \theta_{t+1} &\leftarrow \frac{\theta_t - \alpha p_t}{1 + \lambda \alpha}
+    \end{aligned}
+    $$
+
+    where $\theta_t$ is the parameter value at step $t$ ($\theta_0$ being the initialization value),
+    $\alpha$ is the learning rate, $\lambda \geq 0$ is the weight decay, $\epsilon > 0$.
 
     Args:
-        params: parameters or parameter groups
+        params: iterable of parameters to optimize or dicts defining parameter groups
         lr: learning rate
         betas: coefficients used for running averages
-        eps: numerical stability term
-        weight_decay: decoupled weight decay applied through the final division
-        amsgrad: use AMSGrad
+        eps: term added to the denominator to improve numerical stability
+        weight_decay: decoupled weight decay
+        amsgrad: whether to use the AMSGrad variant
     """
 
     def __init__(
@@ -101,7 +117,9 @@ def adan(
     weight_decay: float,
     eps: float,
 ) -> None:
-    """Perform an Adan update. The first active gradient has zero difference."""
+    r"""Functional API that performs Adan algorithm computation.
+    See [`Adan`][holocron.optim.Adan] for details.
+    """
     # Keep the original checkpoint keys: exp_avg_sq holds differences and exp_avg_delta holds squares.
     for step, (ps, gs, prev, avg, diff, square, maximum) in _batches(
         state_steps, params, grads, prev_grads, exp_avgs, exp_avg_sqs, exp_avg_deltas, max_exp_avg_deltas

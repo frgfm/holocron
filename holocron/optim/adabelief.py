@@ -20,28 +20,31 @@ class AdaBelief(Adam):
     r"""Implements the AdaBelief optimizer from ["AdaBelief Optimizer: Adapting Stepsizes by the Belief in
     Observed Gradients"](https://arxiv.org/pdf/2010.07468.pdf).
 
-    AdaBelief estimates variance from the residual after updating the mean.
-    Without weight decay, the update at step $t \ge 1$ is
-
     $$
+    \forall t \geq 0,\quad
     \begin{aligned}
-    m_t &\leftarrow \beta_1 m_{t-1}+(1-\beta_1)g_t \\
-    s_t &\leftarrow \beta_2 s_{t-1}+(1-\beta_2)(g_t-m_t)^2+\epsilon \\
-    \theta_t &\leftarrow \theta_{t-1}-\eta\,
-    \frac{m_t/(1-\beta_1^t)}{\sqrt{s_t/(1-\beta_2^t)}+\epsilon},
+    m_{t+1} &\leftarrow \beta_1 m_t+(1-\beta_1)g_t \\
+    s_{t+1} &\leftarrow \beta_2 s_t+(1-\beta_2)(g_t-m_{t+1})^2+\epsilon,
     \end{aligned}
     $$
 
-    where $g_t$ is the loss gradient at $\theta_{t-1}$, $\theta_0$ is the initial
-    parameter value and $\eta$ is the learning rate. The exponential averages
-    use smoothing coefficients $(\beta_1,\beta_2)\in[0,1)^2$ and start at
-    $m_0=s_0=0$. The stability term $\epsilon>0$ enters both the variance and the denominator.
+    where $g_t$ is the loss gradient at $\theta_t$,
+    $(\beta_1, \beta_2) \in [0, 1)^2$ are the exponential average smoothing coefficients,
+    $m_0 = 0$, $s_0 = 0$, $\theta_t$ is the parameter value at step $t$
+    ($\theta_0$ being the initial value) and $\epsilon > 0$.
+
+    With learning rate $\alpha$ and no weight decay, the bias-corrected update is
+
+    $$
+    \theta_{t+1} \leftarrow \theta_t-\alpha\,
+    \frac{m_{t+1}/(1-\beta_1^{t+1})}{\sqrt{s_{t+1}/(1-\beta_2^{t+1})}+\epsilon}.
+    $$
 
     Args:
         params: parameters or parameter groups
         lr: learning rate
         betas: coefficients used for running averages
-        eps: stabilize both the running variance and the final denominator
+        eps: positive constant added to the variance and denominator
         weight_decay: weight decay (L2 penalty)
         amsgrad: use AMSGrad
         maximize: maximize the objective by negating gradients
