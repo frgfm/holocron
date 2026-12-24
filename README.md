@@ -33,7 +33,7 @@
   <a href="https://huggingface.co/spaces/frgfm/holocron">
     <img src="https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-Spaces-blue" alt="Huggingface Spaces">
   </a>
-  <a href="https://colab.research.google.com/github/frgfm/notebooks/blob/main/holocron/quicktour.ipynb">
+  <a href="https://colab.research.google.com/github/frgfm/Holocron/blob/main/notebooks/quicktour.ipynb">
     <img src="https://colab.research.google.com/assets/colab-badge.svg" alt="Open in Colab">
   </a>
 </p>
@@ -54,7 +54,7 @@ or train a text reader that runs offline on an iPhone.
 - **Versions:** this page describes the `main` branch. The [latest release](https://pypi.org/project/pylocron/) can lack recent features.
 
 ## Quick Tour
-[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/frgfm/notebooks/blob/main/holocron/quicktour.ipynb)
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/frgfm/Holocron/blob/main/notebooks/quicktour.ipynb)
 
 With Holocron and PyTorch, you can [train an OCR model for your iPhone](#train-a-specialized-ocr-model-for-your-iphone)
 or start with the pretrained image classifier below. Implementations and training recipes may differ from a paper author's code.
