@@ -124,10 +124,6 @@ def create_optimizer(model: nn.Module, args: Namespace) -> Optimizer:
         if args.opt not in {"adamp", "adamw", "sgd"}:
             raise ValueError(f"--opt-fused is unavailable for {args.opt}")
         options["mps_fused" if args.opt == "adamp" else "fused"] = True
-    if getattr(args, "adamp_legacy", False):
-        if args.opt != "adamp":
-            raise ValueError("--adamp-legacy requires --opt adamp")
-        options["legacy"] = True
     return OPTIMIZERS[args.opt](
         [p for p in model.parameters() if p.requires_grad], args.lr, weight_decay=args.weight_decay, **options
     )
@@ -156,7 +152,6 @@ def add_loading_args(parser: ArgumentParser) -> None:
     group.add_argument("--device", default="auto", help="auto, cpu, cuda, cuda:N, mps, or a legacy CUDA index")
     group.add_argument("--amp", help="Use Automatic Mixed Precision", action=BooleanOptionalAction, default=False)
     group.add_argument("--opt-fused", action="store_true", help="Use AdamP Metal fusion or PyTorch fused AdamW/SGD")
-    group.add_argument("--adamp-legacy", action="store_true", help="Use the original Holocron AdamP update")
     group = parser.add_argument_group("Data loading")
     group.add_argument("-b", "--batch-size", default=32, type=int, help="batch size")
     group.add_argument(

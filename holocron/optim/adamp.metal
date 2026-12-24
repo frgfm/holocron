@@ -61,14 +61,13 @@ kernel void statistics(device float* factor, device const float* param,
     // All lanes must read the norms before the next reduction overwrites shared memory.
     threadgroup_barrier(mem_flags::mem_threadgroup);
     values = 0;
-    float floor_eps = width ? eps : 1e-8f;
     for (ulong i = start + t; i < start + count; i += 256) {
         float p = param[i], g = grad[i];
-        values += float2((p / max(pn, floor_eps)) * (g / max(gn, floor_eps)), (p / norm) * update[i]);
+        values += float2((p / max(pn, eps)) * (g / max(gn, eps)), (p / norm) * update[i]);
     }
     float2 dots = reduce(shared, t, values);
     if (t == 0) {
-        bool project = (width ? abs(dots.x) : dots.x) < delta / sqrt(float(count));
+        bool project = abs(dots.x) < delta / sqrt(float(count));
         if (row && !project) atomic_store_explicit(rejected, 1u, memory_order_relaxed);
         factor[3 * row] = dots.y;
         factor[3 * row + 1] = project;
@@ -81,7 +80,7 @@ kernel void apply_update(device float* param, device const float* update,
                          constant uint& width, device const uint* rejected,
                          uint i [[thread_position_in_grid]]) {
     if (i >= n) return;
-    if (width && !rejected[0]) factor += 3 * (1 + i / width);
+    if (!rejected[0]) factor += 3 * (1 + i / width);
     float value = update[i];
     if (factor[1] != 0) value -= factor[0] * (param[i] / factor[2]);
     param[i] -= lr * value;

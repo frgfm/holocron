@@ -39,8 +39,8 @@ Use `foreach=True` for batching. Fused, capturable and differentiable Adam modes
         heading_level: 3
         members: no
 
-Older optimizer states retain signed whole-layer projection and coupled decay.
-Use `legacy=True` or `--adamp-legacy` to reproduce that rule on new runs.
+AdamP now uses the same channel-first projection and decoupled decay for new and resumed runs.
+Older checkpoints still load, but subsequent updates can differ.
 
 ```python
 optimizer = holocron.optim.AdamP(model.parameters(), mps_fused=True)

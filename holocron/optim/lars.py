@@ -18,9 +18,20 @@ __all__ = ["LARS"]
 class LARS(SGD):
     r"""Implements the LARS optimizer from ["Large batch training of convolutional networks"](https://arxiv.org/pdf/1708.03888.pdf).
 
-    The local multiplier scales each gradient before momentum accumulation.
-    The learning rate is applied to the accumulated direction, as in PyTorch SGD.
-    Use a parameter group with `lars=False` to skip scaling biases or normalization weights.
+    Scale the gradient $g_t$ before momentum. With trust coefficient $c$, decay
+    $\lambda$, momentum $\mu$, zero dampening and no Nesterov acceleration,
+
+    $$
+    \begin{aligned}
+    r_t &= \frac{c\,\operatorname{clip}(\lVert\theta_{t-1}\rVert_2)}
+    {\lVert g_t\rVert_2+\lambda\lVert\theta_{t-1}\rVert_2} \\
+    v_t &= \mu v_{t-1}+r_t(g_t+\lambda\theta_{t-1}) \\
+    \theta_t &= \theta_{t-1}-\eta_t v_t .
+    \end{aligned}
+    $$
+
+    Here $v_0=0$ and $\eta_t$ is the current learning rate. Use $r_t=1$ if the
+    weight norm or denominator is zero, or if the group sets `lars=False`.
 
     Args:
         params: parameters or parameter groups

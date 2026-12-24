@@ -18,9 +18,21 @@ __all__ = ["AdEMAMix", "ademamix"]
 class AdEMAMix(_Adaptive):
     r"""Implements the AdEMAMix optimizer from ["The AdEMAMix Optimizer: Better, Faster, Older"](https://arxiv.org/pdf/2409.03137).
 
-    Average gradients on two time scales. Add $\alpha$ times the slow average to
-    the bias-corrected fast average, then normalize as in AdamW. Only the fast
-    average and the second moment receive bias correction.
+    Average gradients $g_t$ on two time scales, starting from zero. Only the fast
+    average $m_t$ and second moment $v_t$ receive bias correction. For learning
+    rate $\eta$ and weight decay $\lambda$,
+
+    $$
+    \begin{aligned}
+    m_t &= \beta_1 m_{t-1}+(1-\beta_1)g_t \\
+    s_t &= \beta_{3,t}s_{t-1}+(1-\beta_{3,t})g_t \\
+    v_t &= \beta_2 v_{t-1}+(1-\beta_2)g_t^2 \\
+    u_t &= \frac{m_t/(1-\beta_1^t)+\alpha_t s_t}{\sqrt{v_t/(1-\beta_2^t)}+\epsilon} \\
+    \theta_t &= (1-\eta\lambda)\theta_{t-1}-\eta u_t .
+    \end{aligned}
+    $$
+
+    Without warmup, $\alpha_t=\alpha$ and $\beta_{3,t}=\beta_3$.
 
     Args:
         params: parameters or parameter groups

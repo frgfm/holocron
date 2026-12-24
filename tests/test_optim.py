@@ -99,16 +99,16 @@ def test_adamp_projection_and_decay(values, grad, expected):
     assert_close(p, p.new_tensor(expected), rtol=1e-8, atol=1e-9)
 
 
-def test_adamp_legacy_checkpoint(monkeypatch):
+def test_adamp_old_checkpoint(monkeypatch):
     monkeypatch.setattr(adamp, "_mps_adamp_shader", lambda: pytest.fail("CPU must not compile Metal"))
     p = nn.Parameter(torch.ones(2))
     opt = optim.AdamP([p], lr=0.1, mps_fused=True)
     checkpoint = opt.state_dict()
-    del checkpoint["param_groups"][0]["legacy"]
+    del checkpoint["param_groups"][0]["delta"], checkpoint["param_groups"][0]["wd_ratio"]
     opt.load_state_dict(checkpoint)
     p.grad = -torch.ones_like(p)
     opt.step()
-    assert_close(p, torch.ones_like(p))
+    assert_close(p, torch.full_like(p, 1.1))
 
 
 def test_adamp_shader_unavailable_is_cached(monkeypatch):
@@ -133,8 +133,7 @@ requires_metal = pytest.mark.skipif(
 
 @requires_metal
 @pytest.mark.parametrize(("betas", "lr"), [((0.0, 0.0), 1.0), ((0.9, 0.999), 1e-3)])
-@pytest.mark.parametrize("legacy", [False, True])
-def test_adamp_mps_fused_parity_and_versions(monkeypatch, betas, lr, legacy):
+def test_adamp_mps_fused_parity_and_versions(monkeypatch, betas, lr):
     native_adamp = adamp._mps_adamp
 
     def require_fusion(*args):
@@ -143,9 +142,10 @@ def test_adamp_mps_fused_parity_and_versions(monkeypatch, betas, lr, legacy):
 
     monkeypatch.setattr(adamp, "_mps_adamp", require_fusion)
     cases = [
-        (range(257), [1.0, -1.0] * 128 + [1.0]),
-        ([0.2, 0.1], [0.5093396902084351, -0.8605654835700989]),
-        ([3e38, 3e38], [1e-5, 1e-5]),
+        ([1.0, 1.0], [-1.0, -1.0]),
+        ([range(257)], [[1.0, -1.0] * 128 + [1.0]]),
+        ([[0.2, 0.1]], [[0.5093396902084351, -0.8605654835700989]]),
+        ([[3e38, 3e38]], [[1e-5, 1e-5]]),
         ([[1.0, 2.0], [2.0, 1.0]], [[2.0, -1.0], [1.0, -2.0]]),
         ([[1.0, 2.0], [2.0, 1.0]], [[2.0, 0.0], [-1.0, 0.0]]),
         ([[1.0, 1.0]], [[-1.0, -1.0]]),
@@ -156,7 +156,7 @@ def test_adamp_mps_fused_parity_and_versions(monkeypatch, betas, lr, legacy):
         for values, gradients in cases:
             params = [nn.Parameter(tensor(values, device="mps", dtype=torch.float32)) for _ in range(2)]
             reference, candidate = [
-                optim.AdamP([param], lr=lr, betas=betas, mps_fused=fused, legacy=legacy)
+                optim.AdamP([param], lr=lr, betas=betas, mps_fused=fused)
                 for param, fused in zip(params, (False, True), strict=True)
             ]
             for param in params:
@@ -205,8 +205,8 @@ def test_adamp_mps_fallback_and_amp_skip(monkeypatch):
         tensor([0.0, 0.0, 1.0], device="mps"),
         1.0,
         7,
-        0,
-        torch.zeros(1, device="mps", dtype=torch.int32),
+        7,
+        torch.ones(1, device="mps", dtype=torch.int32),
         threads=256,
     )
     assert_close(guarded, tensor([0.0] * 7 + [1.0], device="mps"))

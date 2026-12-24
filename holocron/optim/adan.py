@@ -18,10 +18,20 @@ class Adan(_Adaptive):
     r"""Implements the Adan optimizer from ["Adan: Adaptive Nesterov Momentum Algorithm for Faster Optimizing Deep
     Models"](https://arxiv.org/pdf/2208.06677.pdf).
 
-    Track the gradient, its difference from the previous active gradient and the
-    squared Nesterov direction. The first difference is zero. With bias-corrected
-    averages $m,v,n$, the direction is $(m + \beta_2 v)/(\sqrt n + \epsilon)$.
-    Divide the updated weights by $1 + \mathrm{lr} \cdot \mathrm{weight\_decay}$.
+    Let $g_t$ be the gradient on the $t$-th active update, with $g_0=g_1$.
+    Start all averages at zero. For learning rate $\eta$ and weight decay $\lambda$,
+
+    $$
+    \begin{aligned}
+    d_t &= g_t-g_{t-1} \\
+    m_t &= \beta_1 m_{t-1}+(1-\beta_1)g_t \\
+    v_t &= \beta_2 v_{t-1}+(1-\beta_2)d_t \\
+    n_t &= \beta_3 n_{t-1}+(1-\beta_3)(g_t+\beta_2 d_t)^2 \\
+    u_t &= \frac{m_t/(1-\beta_1^t)+\beta_2 v_t/(1-\beta_2^t)}
+    {\sqrt{n_t/(1-\beta_3^t)}+\epsilon} \\
+    \theta_t &= \frac{\theta_{t-1}-\eta u_t}{1+\eta\lambda}.
+    \end{aligned}
+    $$
 
     Args:
         params: parameters or parameter groups

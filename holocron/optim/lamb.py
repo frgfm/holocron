@@ -17,8 +17,20 @@ __all__ = ["LAMB"]
 class LAMB(_Adaptive):
     r"""Implements the Lamb optimizer from ["Large batch optimization for deep learning: training BERT in 76 minutes"](https://arxiv.org/pdf/1904.00962v3.pdf).
 
-    Algorithm 2 in version 3 uses uncorrected moments. Scale the Adam direction,
-    including weight decay, by the clipped weight norm divided by the update norm.
+    Algorithm 2 in version 3 uses uncorrected moments initialized at zero.
+    For gradient $g_t$, learning rate $\eta$ and weight decay $\lambda$,
+
+    $$
+    \begin{aligned}
+    m_t &= \beta_1 m_{t-1}+(1-\beta_1)g_t \\
+    v_t &= \beta_2 v_{t-1}+(1-\beta_2)g_t^2 \\
+    u_t &= m_t/(\sqrt{v_t}+\epsilon)+\lambda\theta_{t-1} \\
+    r_t &= \frac{\operatorname{clip}(\lVert\theta_{t-1}\rVert_2)}{\lVert u_t\rVert_2} \\
+    \theta_t &= \theta_{t-1}-\eta r_t u_t .
+    \end{aligned}
+    $$
+
+    Use $r_t=1$ if either norm is zero.
 
     Args:
         params: parameters or parameter groups

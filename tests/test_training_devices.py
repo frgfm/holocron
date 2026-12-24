@@ -165,10 +165,9 @@ def test_reference_optimizer_options():
         create_optimizer(model, args)
     args.opt = "adamw"
     assert create_optimizer(model, args).defaults["fused"]
-    args.opt, args.adamp_legacy = "adamp", True
+    args.opt = "adamp"
     opt = create_optimizer(model, args)
     assert opt.mps_fused
-    assert opt.param_groups[0]["legacy"]
 
 
 @pytest.mark.parametrize("device", DEVICES)
