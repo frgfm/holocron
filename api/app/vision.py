@@ -56,5 +56,6 @@ def classify_image(pil_img: Image.Image) -> np.ndarray:
 
     # Inference
     ort_out = CLF_ORT.run(None, ort_input)
-    # sigmoid
-    return 1 / (1 + np.exp(-ort_out[0][0]))
+    # softmax, shifted by the max logit to avoid overflow
+    exp = np.exp(ort_out[0][0] - ort_out[0][0].max())
+    return exp / exp.sum()

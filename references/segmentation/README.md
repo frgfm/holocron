@@ -6,7 +6,7 @@ The sample training script trains semantic segmentation models on [PASCAL VOC 20
 
 Follow the [shared installation instructions](../README.md#installation). Run the commands below from the repository root.
 
-No need to download the dataset, torchvision will handle [this](https://pytorch.org/docs/stable/torchvision/datasets.html#torchvision.datasets.VOCSegmentation) for you! From there, you can run your training with the following command
+No need to download the dataset, torchvision will [download it](https://docs.pytorch.org/vision/stable/generated/torchvision.datasets.VOCSegmentation.html) for you! From there, you can run your training with the following command
 
 ```bash
 uv run --no-sync python references/segmentation/train.py VOC2012 --arch unet3p -b 4 -j 4 --opt radam --lr 1e-3 --sched onecycle --epochs 20 --img-size 256

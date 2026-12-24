@@ -251,7 +251,7 @@ class PolyLoss(Loss):
         raise `RuntimeError` if present in the target. Only an in-range class index
         can be ignored for sum/mean reduction. With `reduction="none"`, ignored
         positions are not zeroed and hard-target losses are returned as a flat
-        tensor. See the [loss input guide](https://frgfm.github.io/holocron/reference/nn/#loss-functions)
+        tensor. See the [loss input guide](https://docs.fgfm.dev/holocron/reference/nn/#loss-functions)
         for a loss that supports out-of-range ignored targets.
 
     Args:

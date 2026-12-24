@@ -12,7 +12,7 @@ Use a revision that includes the completed-trial exporter from
 outside the repository. Set `DATA` to a new directory outside Git.
 
 ```sh
-uv sync --locked --extra test --extra quality --extra docs
+uv sync --locked --extra test --extra quality --group docs
 mkdir -p "$DATA"
 curl -fL --retry 2 -o "$DATA/imagenette2-160.tgz" \
   https://s3.amazonaws.com/fast-ai-imageclas/imagenette2-160.tgz

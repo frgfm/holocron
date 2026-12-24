@@ -1,3 +1,4 @@
+import pickle  # noqa: S403
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -9,7 +10,7 @@ from torch import nn
 from torchvision.transforms.v2 import InterpolationMode
 from torchvision.transforms.v2 import functional as F
 
-from holocron.models import get_model, get_model_info, list_checkpoints, list_models, utils
+from holocron.models import get_model, get_model_info, list_checkpoints, list_models, model_from_hf_hub, utils
 from holocron.models.classification import ResNet18_Checkpoint, ReXNet1_0x_Checkpoint
 from holocron.nn import SAM, BlurPool2d, DropBlock2d
 
@@ -90,13 +91,33 @@ def test_fuse_conv_bn():
         assert torch.allclose(bn(conv(x)), fused_conv(x), atol=1e-6)
 
 
-def test_remote_checkpoint_loading_is_safe(monkeypatch, tmp_path):
+def test_legacy_checkpoint_loading(monkeypatch, tmp_path):
+    def reject(*_args, **_kwargs):
+        raise pickle.UnpicklingError("PyTorch 2.16 rejects files older than the zip format")
+
+    monkeypatch.setattr(utils, "load_state_dict_from_url", reject)
+    monkeypatch.setenv("TORCH_HOME", str(tmp_path))
+    path = tmp_path / "hub" / "checkpoints" / "model.pth"
+    path.parent.mkdir(parents=True)
+    source, model = nn.Linear(2, 2), nn.Linear(2, 2)
+
+    torch.save(source.state_dict(), path, _use_new_zipfile_serialization=False)
+    utils.load_pretrained_params(model, "https://example.org/model.pth")
+    assert torch.equal(model.weight, source.weight)
+
+    torch.save({"weight": print}, path, _use_new_zipfile_serialization=False)
+    with pytest.raises(pickle.UnpicklingError, match="Unsupported global"):
+        utils.load_pretrained_params(model, "https://example.org/model.pth")
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_remote_checkpoint_loading_is_safe(monkeypatch, tmp_path, legacy):
     model = nn.Linear(2, 2)
     model.default_cfg = None
     config_path = tmp_path / "config.json"
     config_path.write_text('{"arch": "test_model", "classes": ["a", "b"]}')
     checkpoint_path = tmp_path / "pytorch_model.bin"
-    torch.save(model.state_dict(), checkpoint_path)
+    torch.save(model.state_dict(), checkpoint_path, _use_new_zipfile_serialization=not legacy)
 
     url_kwargs = {}
 
@@ -119,14 +140,18 @@ def test_remote_checkpoint_loading_is_safe(monkeypatch, tmp_path):
     torch_load = torch.load
 
     def load_checkpoint(path, **kwargs):
+        if legacy and kwargs.get("pickle_module") is utils._weights_pickle:
+            return torch_load(path, **kwargs)
         assert kwargs["weights_only"] is True
+        if legacy:
+            raise pickle.UnpicklingError
         return torch_load(path, **kwargs)
 
     monkeypatch.setitem(utils.models.__dict__, "test_model", lambda **_kwargs: model)
     monkeypatch.setattr(huggingface_hub, "hf_hub_download", download)
     monkeypatch.setattr(utils.torch, "load", load_checkpoint)
 
-    assert utils.model_from_hf_hub("owner/model", revision="main") is model
+    assert model_from_hf_hub("owner/model", revision="main") is model
     assert downloads == [
         ("config.json", "main", True),
         ("config.json", "resolved-sha", False),

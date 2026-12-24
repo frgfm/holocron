@@ -1,6 +1,6 @@
 # Project information
 site_name: Holocron — development documentation
-site_url: https://frgfm.github.io/holocron
+site_url: https://docs.fgfm.dev/holocron/
 site_description: PyTorch implementations of recent Computer Vision tricks (ReXNet, RepVGG, Unet3p, YOLOv4, CIoU loss, AdaBelief, PolyLoss, MobileOne).
 site_author: François-Guillaume Fernandez
 copyright: Copyright &copy; 2019-2025, François-Guillaume Fernandez
@@ -8,12 +8,16 @@ copyright: Copyright &copy; 2019-2025, François-Guillaume Fernandez
 # Repository
 repo_name: frgfm/holocron
 repo_url: https://github.com/frgfm/holocron
+# Fail on warnings such as broken internal links in CI only: local builds also warn when Cairo is missing
+strict: !ENV [CI, false]
 edit_uri: blob/main/docs
-remote_branch: gh-pages
+# The site is served under /holocron/
+site_dir: site/holocron
 
 # Configuration
 theme:
   name: material
+  custom_dir: overrides
   locale: en
   highlightjs: true
   favicon: img/favicon.svg
@@ -73,21 +77,14 @@ plugins:
     autoclean: true
     sections:
       Getting started:
+        - index.md
         - getting-started/installation.md
         - getting-started/classification.md
         - getting-started/experiments.md
         - getting-started/deployment.md
         - getting-started/notebooks.md
       Package Reference:
-        - reference/models/models.md
-        - reference/models/recognition.md
-        - reference/nn.md
-        - reference/ops.md
-        - reference/optim.md
-        - reference/trainer.md
-        - reference/transforms.md
-        - reference/utils.md
-        - reference/utils.data.md
+        - reference/*.md
       Notes:
         - notes/changelog.md
   mkdocstrings:
@@ -122,6 +119,10 @@ plugins:
           summary:
             attributes: false
           docstring_style: google
+          docstring_options:
+            # Optimizers such as AdaBelief document parameters inherited from torch.optim
+            warn_unknown_params: false
+            warn_missing_types: false
           docstring_section_style: spacy
           merge_init_into_class: true
           show_if_no_docstring: false
@@ -144,6 +145,7 @@ markdown_extensions:
     pygments_lang_class: true
   pymdownx.inlinehilite:
   pymdownx.snippets:
+    check_paths: true
   pymdownx.superfences:
   pymdownx.tabbed:
     alternate_style: true
@@ -155,6 +157,7 @@ extra_javascript:
   - https://unpkg.com/katex@0/dist/katex.min.js
   - https://unpkg.com/katex@0/dist/contrib/auto-render.min.js
 extra_css:
+  - css/contrast.css
   - https://unpkg.com/katex@0/dist/katex.min.css
 extra:
   analytics:

@@ -37,7 +37,6 @@ class ConcatDownsample2d(nn.Module):
         return F.concat_downsample2d(x, self.scale_factor)
 
 
-@torch.jit.script
 class ConcatDownsample2dJit:
     """Implements a loss-less downsampling operation described in ["YOLO9000: Better, Faster, Stronger"](https://pjreddie.com/media/files/papers/YOLO9000.pdf) by stacking adjacent information on the channel dimension.
 
@@ -99,7 +98,7 @@ def get_padding(kernel_size: int, stride: int = 1, dilation: int = 1) -> int:
 
 
 class BlurPool2d(nn.Module):
-    """Ross Wightman's [implementation](https://github.com/rwightman/pytorch-image-models/blob/master/timm/models/layers/blur_pool.py) of blur pooling
+    """Ross Wightman's [implementation](https://github.com/huggingface/pytorch-image-models/blob/main/timm/layers/blur_pool.py) of blur pooling
     module as described in ["Making Convolutional Networks Shift-Invariant Again"](https://arxiv.org/pdf/1904.11486.pdf).
 
     ![BlurPool](https://github.com/frgfm/Holocron/releases/download/v0.1.3/blurpool.png)

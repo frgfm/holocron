@@ -116,19 +116,14 @@ bench-latency: ${PYPROJECT_FILE} ${LATENCY_SCRIPT} ## Measure model inference la
 # Docs
 ########################################################
 
-install-docs: ${PYPROJECT_FILE}
-	uv sync --locked --extra docs --python '>=3.11.5'
-
 # Build documentation for current version
 serve-docs: ${DOCS_DIR}
-	DYLD_FALLBACK_LIBRARY_PATH=/opt/homebrew/lib uv run mkdocs serve -f ${DOCS_DIR}/mkdocs.yml
+	DYLD_FALLBACK_LIBRARY_PATH=/opt/homebrew/lib uv run --locked --only-group docs --python '>=3.11.5,<3.15' mkdocs serve -f ${DOCS_DIR}/mkdocs.yml
 
-# Check that docs can build
+# Build the site that wrangler.toml deploys, with the files that belong at the root of the domain
 build-docs: ${DOCS_DIR}
-	DYLD_FALLBACK_LIBRARY_PATH=/opt/homebrew/lib uv run --no-sync mkdocs build -f ${DOCS_DIR}/mkdocs.yml
-
-push-docs: ${DOCS_DIR}
-	DYLD_FALLBACK_LIBRARY_PATH=/opt/homebrew/lib uv run mkdocs gh-deploy -f ${DOCS_DIR}/mkdocs.yml --force
+	DYLD_FALLBACK_LIBRARY_PATH=/opt/homebrew/lib uv run --locked --only-group docs --python '>=3.11.5,<3.15' mkdocs build -f ${DOCS_DIR}/mkdocs.yml
+	cp ${DOCS_DIR}/root/* ${DOCS_DIR}/site/
 
 ########################################################
 # Demo

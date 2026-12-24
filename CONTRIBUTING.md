@@ -25,7 +25,7 @@ Whatever the way you wish to contribute to the project, please respect the [code
 
 This project uses the following integrations to ensure proper codebase maintenance:
 
-- [Github Worklow](https://help.github.com/en/actions/configuring-and-managing-workflows/configuring-a-workflow) - run jobs for package build and coverage
+- [GitHub Actions](https://docs.github.com/en/actions) - run jobs for package build and coverage
 - [Codacy](https://www.codacy.com/) - analyzes commits for code quality
 - [Codecov](https://codecov.io/) - reports back coverage results
 
@@ -47,6 +47,14 @@ If you are wondering how to do something with Holocron, or a more general questi
 
 
 
+## Fixing the documentation
+
+This needs neither Rust nor the full setup. Edit small fixes directly on GitHub. For larger ones,
+[fork and clone the repository](#preparing-your-local-branch) (steps 1 to 3) and run `make serve-docs` for a preview.
+Cloudflare also posts a preview link on pull requests from branches of this repository.
+
+
+
 ## Submitting a Pull Request
 
 ### Preparing your local branch
@@ -65,15 +73,13 @@ git remote add upstream https://github.com/frgfm/Holocron.git
 git checkout -b a-short-description
 ```
 
-4 - Install stable Rust for the OCR tests and sync the development dependencies with [uv](https://docs.astral.sh/uv/getting-started/installation/):
+4 - For code changes, install stable Rust for the OCR tests and sync the development dependencies with [uv](https://docs.astral.sh/uv/getting-started/installation/):
 ```shell
-uv sync --locked --group ocr --extra quality --extra test --extra training --extra docs
+uv sync --locked --group ocr --extra quality --extra test --extra training
 uv run --no-sync prek install
 ```
 
-Holocron supports Python 3.11 and newer. To build the documentation, run `make install-docs`
-then `make build-docs`. The first command selects Python 3.11.5 or newer because the
-`llms.txt` plugin depends on Soup Sieve.
+Holocron supports Python 3.11 and newer. To build the documentation, run `make build-docs`.
 
 ### Developing your feature
 
@@ -126,4 +132,4 @@ Push your last modifications to your remote branch
 git push -u origin a-short-description
 ```
 
-Then [open a Pull Request](https://docs.github.com/en/github/collaborating-with-pull-requests/proposing-changes-to-your-work-with-pull-requests/creating-a-pull-request) from your fork's branch. Follow the instructions of the Pull Request template and then click on "Create a pull request".
+Then [open a Pull Request](https://docs.github.com/en/pull-requests/collaborating-with-pull-requests/proposing-changes-to-your-work-with-pull-requests/creating-a-pull-request) from your fork's branch. Follow the instructions of the Pull Request template and then click on "Create a pull request".

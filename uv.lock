@@ -2492,13 +2492,7 @@ dependencies = [
 [package.optional-dependencies]
 coreml = [
     { name = "coremltools", marker = "python_full_version < '3.14'" },
-]
-docs = [
-    { name = "griffe-typingdoc" },
-    { name = "mkdocs" },
-    { name = "mkdocs-llmstxt", marker = "python_full_version >= '3.11.5'" },
-    { name = "mkdocs-material", extra = ["imaging"] },
-    { name = "mkdocstrings", extra = ["python"] },
+    { name = "torch", marker = "python_full_version < '3.14'" },
 ]
 quality = [
     { name = "lint-my-headers" },
@@ -2527,6 +2521,13 @@ training = [
 ]
 
 [package.dev-dependencies]
+docs = [
+    { name = "griffe-typingdoc" },
+    { name = "mkdocs" },
+    { name = "mkdocs-llmstxt", marker = "python_full_version >= '3.11.5'" },
+    { name = "mkdocs-material", extra = ["imaging"] },
+    { name = "mkdocstrings", extra = ["python"] },
+]
 ocr = [
     { name = "holocron-print" },
     { name = "numpy", version = "1.26.4", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
@@ -2567,14 +2568,9 @@ synthetic = [
 requires-dist = [
     { name = "codecarbon", marker = "extra == 'training'", specifier = ">=2.0.0,<3.0.0" },
     { name = "coremltools", marker = "python_full_version < '3.14' and extra == 'coreml'", specifier = "==9.0" },
-    { name = "griffe-typingdoc", marker = "extra == 'docs'", specifier = "==0.3.2" },
     { name = "huggingface-hub", specifier = ">=1.0.0,<2.0.0" },
     { name = "lint-my-headers", marker = "extra == 'quality'", specifier = "==0.6.0" },
     { name = "matplotlib", specifier = ">=3.0.0,<4.0.0" },
-    { name = "mkdocs", marker = "extra == 'docs'", specifier = "==1.6.1" },
-    { name = "mkdocs-llmstxt", marker = "python_full_version >= '3.11.5' and extra == 'docs'", specifier = "==0.4.0" },
-    { name = "mkdocs-material", extras = ["imaging"], marker = "extra == 'docs'", specifier = "==9.7.7" },
-    { name = "mkdocstrings", extras = ["python"], marker = "extra == 'docs'", specifier = "==1.0.7" },
     { name = "numpy", specifier = ">=1.19.5,<3.0.0" },
     { name = "onnx", marker = "extra == 'scripts'", specifier = ">=1.22.0,<2.0.0" },
     { name = "onnx", marker = "extra == 'test'", specifier = ">=1.22.0,<2.0.0" },
@@ -2589,6 +2585,7 @@ requires-dist = [
     { name = "pytest-pretty", marker = "extra == 'test'", specifier = "==1.3.0" },
     { name = "ruff", marker = "extra == 'quality'", specifier = "==0.17.8" },
     { name = "torch", specifier = ">=2.0.0,<3.0.0" },
+    { name = "torch", marker = "python_full_version < '3.14' and extra == 'coreml'", specifier = "<2.16" },
     { name = "torchvision", specifier = ">=0.24.0,<1.0.0" },
     { name = "tqdm", specifier = ">=4.1.0" },
     { name = "ty", marker = "extra == 'quality'", specifier = "==1.5.0" },
@@ -2596,9 +2593,16 @@ requires-dist = [
     { name = "types-tqdm", marker = "extra == 'quality'" },
     { name = "wandb", marker = "extra == 'training'", specifier = ">=0.10.31,<1.0.0" },
 ]
-provides-extras = ["coreml", "test", "training", "quality", "scripts", "docs"]
+provides-extras = ["coreml", "test", "training", "quality", "scripts"]
 
 [package.metadata.requires-dev]
+docs = [
+    { name = "griffe-typingdoc", specifier = "==0.3.2" },
+    { name = "mkdocs", specifier = "==1.6.1" },
+    { name = "mkdocs-llmstxt", marker = "python_full_version >= '3.11.5'", specifier = "==0.4.0" },
+    { name = "mkdocs-material", extras = ["imaging"], specifier = "==9.7.7" },
+    { name = "mkdocstrings", extras = ["python"], specifier = "==1.0.7" },
+]
 ocr = [
     { name = "holocron-print", directory = "synthetic/renderers/rust" },
     { name = "numpy", specifier = ">=1.26,<3" },

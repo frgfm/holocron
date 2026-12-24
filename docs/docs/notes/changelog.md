@@ -2,8 +2,37 @@
 
 ## Unreleased
 
+### Compatibility
+
+- Support PyTorch 2.16. Built-in and Hugging Face checkpoints saved in the format used before PyTorch 1.6 still load, and only tensors are accepted. The `coreml` extra requires PyTorch older than 2.16, because coremltools needs the removed `torch.jit.trace`.
+- Trainer checkpoints now use the current PyTorch format. PyTorch 2.16 cannot resume from older ones: load them with an earlier version and save them again with `torch.save`.
+- Require Pillow 13 or newer for its security fixes, and drop the `fastprogress` dependency.
+- API template: `confidence` is now a softmax probability instead of an independent sigmoid score. Values are lower for the same image, so review any threshold you set.
+
+### New features
+
+- Add a model catalog: `list_models`, `get_model`, `get_model_info` and `list_checkpoints`.
+- Build a checkpoint's preprocessing in one call with `checkpoint.transforms()`.
+- Export `model_from_hf_hub` from `holocron.models`.
+- Add experimental YOLO26 nano models for object detection and semantic segmentation, without pretrained weights.
+- Add `ConvCTCRecognizer` and `PairwiseLayout` for compact document OCR.
+- Import the RepViT authors' checkpoints.
+- Verify ONNX exports of all vision models on CPU, and export classifiers to Core ML.
 - Support CPU, CUDA, and Apple Silicon MPS training. Reference recipes now default to `--device auto`; use `--device cpu` to retain the previous CPU default.
 - Add opt-in AdamP Metal kernel fusion with ordinary fallback for unsupported configurations. Leave fusion disabled by default.
+
+### Fixes
+
+- Trainer: restore the full training state after `find_lr`, reject invalid losses in `check_setup` before updating weights, and restore the loss reduction after `plot_top_losses` fails.
+- Trainer: let BatchNorm statistics update again after unfreezing.
+- Lookahead and Scout: save and restore complete checkpoints.
+- Scout: support parameter groups added later and weights that do not change.
+
+### Performance and typing
+
+- Import `huggingface_hub` and `matplotlib` only when needed, which makes `import holocron` faster.
+- Speed up `prefix_beam_decode` by 20 to 25% on a 64-line batch.
+- Ship the `py.typed` marker so type checkers read the package's annotations.
 
 ## v0.3.0 (2026-10-03)
 Release note: [v0.3.0](https://github.com/frgfm/Holocron/releases/tag/v0.3.0)

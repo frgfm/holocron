@@ -39,7 +39,7 @@ def parallel(
         arr: function argument's values
         num_threads: number of workers to be used for multiprocessing
         progress: whether the progress bar should be displayed
-        kwargs: keyword arguments of [`tqdm.auto.tqdm`][tqdm.auto.tqdm]
+        kwargs: keyword arguments of [`tqdm.auto.tqdm`](https://tqdm.github.io/docs/tqdm/)
 
     Returns:
         list of function's results

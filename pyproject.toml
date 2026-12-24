@@ -47,6 +47,8 @@ dependencies = [
 [project.optional-dependencies]
 coreml = [
     "coremltools==9.0; python_version < '3.14'",
+    # coremltools converts TorchScript traces, and torch 2.16 removes torch.jit.trace
+    "torch<2.16; python_version < '3.14'",
 ]
 test = [
     "pytest==9.1.1",
@@ -73,6 +75,8 @@ scripts = [
     "onnxruntime>=1.31.0,<2.0.0",
     "onnxscript>=0.5.0,<1.0.0",
 ]
+
+[dependency-groups]
 docs = [
     # cf. https://github.com/mkdocs/catalog
     "mkdocs==1.6.1",
@@ -82,8 +86,6 @@ docs = [
     # Patched Soup Sieve releases require Python 3.11.5 or newer.
     "mkdocs-llmstxt==0.4.0; python_full_version >= '3.11.5'",
 ]
-
-[dependency-groups]
 synthetic = ["holocron-print", "numpy>=1.26,<3", "Pillow>=13,<14"]
 ocr-symbols = [{include-group = "synthetic"}, "zxing-cpp>=3.0,<4"]
 ocr-runtime = [{include-group = "synthetic"}, "onnxruntime>=1.31.0,<2.0.0"]
@@ -98,10 +100,10 @@ ocr-render = [
 holocron-print = {path = "synthetic/renderers/rust"}
 
 [project.urls]
-documentation = "https://frgfm.github.io/holocron/"
+documentation = "https://docs.fgfm.dev/holocron/"
 repository = "https://github.com/frgfm/Holocron"
 tracker = "https://github.com/frgfm/Holocron/issues"
-changelog = "https://frgfm.github.io/holocron/notes/changelog/"
+changelog = "https://docs.fgfm.dev/holocron/notes/changelog/"
 
 [tool.uv.build-backend]
 module-name = "holocron"
