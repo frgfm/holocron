@@ -17,6 +17,7 @@ site_dir: site/holocron
 # Configuration
 theme:
   name: material
+  custom_dir: overrides
   locale: en
   highlightjs: true
   favicon: img/favicon.svg

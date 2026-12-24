@@ -1,0 +1,4 @@
+{% extends "base.html" %}
+
+{# The theme gives its search dialog no accessible name #}
+{% block header %}{{ super() | replace('role="dialog"', 'role="dialog" aria-label="Search"') }}{% endblock %}
