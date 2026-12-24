@@ -19,7 +19,6 @@ on:
       - 'scripts/export_to_coreml.py'
       - 'scripts/eval_latency.py'
       - 'scripts/*deployment*'
-      - 'notebooks/**'
       - 'pyproject.toml'
       - 'uv.lock'
   pull_request:
@@ -40,7 +39,6 @@ on:
       - 'scripts/export_to_coreml.py'
       - 'scripts/eval_latency.py'
       - 'scripts/*deployment*'
-      - 'notebooks/**'
       - 'pyproject.toml'
       - 'uv.lock'
   release:
