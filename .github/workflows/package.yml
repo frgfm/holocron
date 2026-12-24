@@ -8,6 +8,7 @@ on:
       - '.github/actions/setup-python-uv/**'
       - '.github/workflows/coreml.yml'
       - 'holocron/**'
+      - 'README.md'
       - 'references/recognition/**.py'
       - 'references/classification/_fonts.py'
       - 'scripts/cleanup.py'
@@ -27,6 +28,7 @@ on:
       - '.github/actions/setup-python-uv/**'
       - '.github/workflows/coreml.yml'
       - 'holocron/**'
+      - 'README.md'
       - 'references/recognition/**.py'
       - 'references/classification/_fonts.py'
       - 'scripts/cleanup.py'
@@ -41,6 +43,8 @@ on:
       - 'uv.lock'
   release:
     types: [published]
+  schedule:
+    - cron: '0 6 * * 1'
 
 permissions:
   contents: read
@@ -53,15 +57,12 @@ concurrency:
 
 jobs:
   install:
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' || github.event_name == 'schedule'
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
-        python: ['3.11', '3.12', '3.13']
-        exclude:
-          - os: windows-latest
-            python: '3.13'
+        python: ['3.11', '3.14']
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -71,16 +72,16 @@ jobs:
           python-version: ${{ matrix.python }}
       - name: Build the package
         run: make build
+      # Unlike the other jobs, ignore uv.lock to get the newest allowed dependencies, as users do
       - name: Install the engine
         env:
           UV_TORCH_BACKEND: cpu
-        run: make install
-      - name: Check that we can import the engine
-        run: |
-          python -c "import holocron; print(holocron.__version__)"
+        run: uv pip install .
+      - name: Check that we can load a pretrained model
+        run: python -c "from holocron.models import resnet18; resnet18(pretrained=True)"
 
   test:
-    if: github.event_name != 'release'
+    if: github.event_name == 'push' || github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

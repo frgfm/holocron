@@ -69,10 +69,14 @@ def main(args):
         inputs=gr.Image(type="pil"),
         outputs=gr.Label(num_top_classes=3),
         title="Holocron: image classification demo",
+        description=(
+            f"This model only knows {len(cfg['classes'])} classes: {', '.join(cfg['classes'])}. "
+            "Any other photo still gets one of these labels."
+        ),
         article=(
             "<p style='text-align: center'><a href='https://github.com/frgfm/holocron'>"
             "Github Repo</a> | "
-            "<a href='https://frgfm.github.io/holocron/'>Documentation</a></p>"
+            "<a href='https://docs.fgfm.dev/holocron/'>Documentation</a></p>"
         ),
         live=True,
     )

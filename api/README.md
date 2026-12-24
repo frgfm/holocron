@@ -48,5 +48,7 @@ with open("/path/to/your/img.jpg", "rb") as f:
 
 should yield
 ```json
-{"value": "French horn", "confidence": 0.9685316681861877}
+{"value": "French horn", "confidence": 0.8754863142967224}
 ```
+
+`confidence` is a softmax probability over the ten [Imagenette](https://github.com/fastai/imagenette) classes.

@@ -451,7 +451,7 @@ def _dynamic_unet(
 def unet2(pretrained: bool = False, progress: bool = True, in_channels: int = 3, **kwargs: Any) -> DynamicUNet:
     """Modified version of U-Net from
     ["U-Net: Convolutional Networks for Biomedical Image Segmentation"](https://arxiv.org/pdf/1505.04597.pdf)
-    that includes a more advanced upscaling block inspired by [fastai](https://docs.fast.ai/vision.models.unet.html#DynamicUnet)
+    that includes a more advanced upscaling block inspired by [fastai](https://github.com/fastai/fastai/blob/main/fastai/vision/models/unet.py)
 
     ![UNet architecture](https://github.com/frgfm/Holocron/releases/download/v0.1.3/unet.png)
 
@@ -475,7 +475,7 @@ def unet_tvvgg11(
 ) -> DynamicUNet:
     """U-Net from
     ["U-Net: Convolutional Networks for Biomedical Image Segmentation"](https://arxiv.org/pdf/1505.04597.pdf)
-    with a VGG-11 backbone used as encoder, and more advanced upscaling blocks inspired by [fastai](https://docs.fast.ai/vision.models.unet.html#DynamicUnet)
+    with a VGG-11 backbone used as encoder, and more advanced upscaling blocks inspired by [fastai](https://github.com/fastai/fastai/blob/main/fastai/vision/models/unet.py)
 
     Args:
         pretrained: If True, returns a model pre-trained on PASCAL VOC2012
@@ -497,7 +497,7 @@ def unet_tvresnet34(
 ) -> DynamicUNet:
     """U-Net from
     ["U-Net: Convolutional Networks for Biomedical Image Segmentation"](https://arxiv.org/pdf/1505.04597.pdf)
-    with a ResNet-34 backbone used as encoder, and more advanced upscaling blocks inspired by [fastai](https://docs.fast.ai/vision.models.unet.html#DynamicUnet)
+    with a ResNet-34 backbone used as encoder, and more advanced upscaling blocks inspired by [fastai](https://github.com/fastai/fastai/blob/main/fastai/vision/models/unet.py)
 
     Args:
         pretrained: If True, returns a model pre-trained on PASCAL VOC2012
@@ -524,7 +524,7 @@ def unet_rexnet13(
 ) -> DynamicUNet:
     """U-Net from
     ["U-Net: Convolutional Networks for Biomedical Image Segmentation"](https://arxiv.org/pdf/1505.04597.pdf)
-    with a ReXNet-1.3x backbone used as encoder, and more advanced upscaling blocks inspired by [fastai](https://docs.fast.ai/vision.models.unet.html#DynamicUnet).
+    with a ReXNet-1.3x backbone used as encoder, and more advanced upscaling blocks inspired by [fastai](https://github.com/fastai/fastai/blob/main/fastai/vision/models/unet.py).
 
     Args:
         pretrained: If True, returns a model pre-trained on PASCAL VOC2012
