@@ -166,13 +166,5 @@ jobs:
           python -c "import holocron; print(holocron.__version__)"
       - name: Run the README quickstart on the published package
         working-directory: ${{ runner.temp }}
-        shell: python
-        run: |
-          import os
-          import re
-          from pathlib import Path
-          from PIL import Image
-          readme = Path(os.environ["GITHUB_WORKSPACE"], "README.md").read_text(encoding="utf-8")
-          code = re.search(r"quickstart-example-start -->\s*```python\n(.*?)\n```", readme, re.DOTALL)[1]
-          Image.new("RGB", (320, 240)).save("my_photo.jpg")
-          exec(code)
+        shell: bash
+        run: python "$GITHUB_WORKSPACE/.github/run_quickstart.py"

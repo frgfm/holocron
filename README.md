@@ -110,21 +110,21 @@ Legacy weight loaders log a warning and keep the affected model's initial
 parameters when no weights are available. YOLO26 builders instead raise
 `ValueError` for `pretrained=True`. No full detection checkpoints are published; a pretrained
 classification backbone is not a pretrained detector. Train models without
-weights with the [reference scripts](references/).
+weights with the [reference scripts](https://github.com/frgfm/Holocron/tree/main/references/).
 
 ### Train a specialized OCR model for your iPhone
 
-Choose the documents you scan, from invoices to contracts, and [generate labeled examples](synthetic/)
-with varied fonts, shadows and camera angles. [Train a compact reader in PyTorch](references/recognition/COMPACT.md#train-an-invoice-reader-for-iphone)
+Choose the documents you scan, from invoices to contracts, and [generate labeled examples](https://github.com/frgfm/Holocron/tree/main/synthetic/)
+with varied fonts, shadows and camera angles. [Train a compact reader in PyTorch](https://github.com/frgfm/Holocron/blob/main/references/recognition/COMPACT.md#train-an-invoice-reader-for-iphone)
 using only synthetic data. The Core ML exporter compresses eligible weights to 8 bits so you can bundle
-the optimized model with the [iPhone app](apps/ios/) and scan offline.
+the optimized model with the [iPhone app](https://github.com/frgfm/Holocron/tree/main/apps/ios/) and scan offline.
 
-The app includes an experimental [mixed-direction reader](references/recognition/COMPACT.md#mixed-directions).
+The app includes an experimental [mixed-direction reader](https://github.com/frgfm/Holocron/blob/main/references/recognition/COMPACT.md#mixed-directions).
 It recognizes rotated and mirrored English and French print alongside upright text.
-The same detector [locates barcodes and QR codes](references/recognition/COMPACT.md#locate-barcodes-and-qr-codes)
-without reading their values. [Receipt mode](apps/ios/README.md#check-a-receipt) links the merchant, date and total to their source lines.
+The same detector [locates barcodes and QR codes](https://github.com/frgfm/Holocron/blob/main/references/recognition/COMPACT.md#locate-barcodes-and-qr-codes)
+without reading their values. [Receipt mode](https://github.com/frgfm/Holocron/blob/main/apps/ios/README.md#check-a-receipt) links the merchant, date and total to their source lines.
 Xcode fetches the [348,566-parameter reader](https://huggingface.co/frgfm/holocron-ocr/tree/main/print) at build time and bundles 582 KB of Core ML files.
-[Run the same model on CPU](references/recognition/COMPACT.md#read-a-page) to get Markdown and JSON with line positions.
+[Run the same model on CPU](https://github.com/frgfm/Holocron/blob/main/references/recognition/COMPACT.md#read-a-page) to get Markdown and JSON with line positions.
 This needs a clone of the repository, uv and stable Rust, which builds one of its dependencies. `pip install pylocron` does not include it.
 
 ## Loss functions
@@ -200,14 +200,14 @@ classes listed above and can take a minute to wake up.
 ### Reference scripts
 
 Reference scripts are provided to train your models using holocron on famous public datasets. Those scripts currently support the following vision tasks:
-- [Image classification](references/classification)
-- [Object detection](references/detection)
-- [Semantic segmentation](references/segmentation)
-- [Text recognition](references/recognition)
+- [Image classification](https://github.com/frgfm/Holocron/tree/main/references/classification)
+- [Object detection](https://github.com/frgfm/Holocron/tree/main/references/detection)
+- [Semantic segmentation](https://github.com/frgfm/Holocron/tree/main/references/segmentation)
+- [Text recognition](https://github.com/frgfm/Holocron/tree/main/references/recognition)
 
 ### YOLO training status
 
-YOLOv4's training implementation has been repaired and verified with regression tests and a reproducible CPU fixed-batch learning check. With a frozen pretrained Imagenette CSPDarknet53-Mish backbone, it produces correctly labeled detections with IoUs of 0.81 and 0.79 on two synthetic examples, with finite losses and gradients and a saved checkpoint. See the [detection guide](references/detection/README.md) for the command, matched control, and CUDA/VOC smoke recipe.
+YOLOv4's training implementation has been repaired and verified with regression tests and a reproducible CPU fixed-batch learning check. With a frozen pretrained Imagenette CSPDarknet53-Mish backbone, it produces correctly labeled detections with IoUs of 0.81 and 0.79 on two synthetic examples, with finite losses and gradients and a saved checkpoint. See the [detection guide](https://github.com/frgfm/Holocron/blob/main/references/detection/README.md) for the command, matched control, and CUDA/VOC smoke recipe.
 
 Full CUDA/VOC training on the repaired implementation remains pending; the synthetic result does not establish dataset accuracy or reproduce the paper. YOLOv1/v2 loss behavior is unchanged, with regression coverage for shared inference changes. YOLOv3 is not implemented as a detector; the Darknet-53 classification backbone is available. No pretrained detection checkpoints are published.
 
@@ -300,10 +300,10 @@ year = {2020}
 
 Any sort of contribution is greatly appreciated!
 
-You can find a short guide in [`CONTRIBUTING`](CONTRIBUTING.md) to help grow this project!
+You can find a short guide in [`CONTRIBUTING`](https://github.com/frgfm/Holocron/blob/main/CONTRIBUTING.md) to help grow this project!
 
 
 
 ## License
 
-Distributed under the Apache 2.0 License. See [`LICENSE`](LICENSE) for more information.
+Distributed under the Apache 2.0 License. See [`LICENSE`](https://github.com/frgfm/Holocron/blob/main/LICENSE) for more information.

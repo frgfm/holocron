@@ -1,0 +1,41 @@
+name: fresh-install
+
+# The other jobs use uv.lock. This one resolves the newest allowed dependencies, as `pip install` does for users.
+on:
+  schedule:
+    - cron: '0 6 * * 1'
+  pull_request:
+    branches: main
+    paths:
+      - '.github/workflows/fresh-install.yml'
+      - '.github/run_quickstart.py'
+      - 'pyproject.toml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  quickstart:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.11', '3.14']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-python-uv
+        with:
+          python-version: ${{ matrix.python }}
+          activate-environment: 'false'
+      - name: Install the package with the newest allowed dependencies
+        env:
+          UV_TORCH_BACKEND: cpu
+        run: |
+          uv build --wheel --out-dir "${{ runner.temp }}/dist" .
+          uv pip install --system "${{ runner.temp }}"/dist/*.whl
+      - name: Run the README quickstart
+        working-directory: ${{ runner.temp }}
+        run: python "$GITHUB_WORKSPACE/.github/run_quickstart.py"

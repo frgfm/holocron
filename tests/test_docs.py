@@ -38,6 +38,12 @@ def test_homepage_quickstart(monkeypatch, capsys, tmp_path, document):
     assert labels == [checkpoint.meta.categories[idx] for idx in probabilities.argsort(descending=True)[:3]]
 
 
+def test_readme_links_are_absolute():
+    # PyPI also renders this file and cannot resolve links relative to the repository
+    readme = (Path(__file__).parents[1] / "README.md").read_text()
+    assert re.findall(r"\]\((?!https?://|#|<https?://)[^)]*\)", readme) == []
+
+
 def test_poly_loss_example():
     example = DocTestParser().get_doctest(PolyLoss.__doc__, {}, "PolyLoss", "loss.py", 0)
     result = DocTestRunner().run(example)
