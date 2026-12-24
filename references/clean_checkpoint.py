@@ -12,7 +12,7 @@ import torch
 
 def main(args):
     checkpoint = torch.load(args.checkpoint, map_location="cpu", weights_only=True)["model"]
-    torch.save(checkpoint, args.outfile, _use_new_zipfile_serialization=False)
+    torch.save(checkpoint, args.outfile)
 
     sha_hash = hashlib.sha256(Path(args.outfile).read_bytes()).hexdigest()
     print(f"Checkpoint saved to {args.outfile} with hash: {sha_hash[:8]}")

@@ -37,7 +37,6 @@ class ConcatDownsample2d(nn.Module):
         return F.concat_downsample2d(x, self.scale_factor)
 
 
-@torch.jit.script
 class ConcatDownsample2dJit:
     """Implements a loss-less downsampling operation described in ["YOLO9000: Better, Faster, Stronger"](https://pjreddie.com/media/files/papers/YOLO9000.pdf) by stacking adjacent information on the channel dimension.
 

@@ -4,6 +4,8 @@
 
 - Support CPU, CUDA, and Apple Silicon MPS training. Reference recipes now default to `--device auto`; use `--device cpu` to retain the previous CPU default.
 - Add opt-in AdamP Metal kernel fusion with ordinary fallback for unsupported configurations. Leave fusion disabled by default.
+- Support PyTorch 2.16. Built-in and Hugging Face checkpoints saved in the format used before PyTorch 1.6 still load, and only tensors are accepted. The `coreml` extra requires PyTorch older than 2.16, because coremltools needs the removed `torch.jit.trace`.
+- Trainer checkpoints now use the current PyTorch format. PyTorch 2.16 cannot resume from older ones: load them with an earlier version and save them again with `torch.save`.
 
 ## v0.3.0 (2026-10-03)
 Release note: [v0.3.0](https://github.com/frgfm/Holocron/releases/tag/v0.3.0)

@@ -3,15 +3,19 @@
 # This program is licensed under the Apache License 2.0.
 # See LICENSE or go to <https://www.apache.org/licenses/LICENSE-2.0> for full license details.
 
+import io
 import json
 import logging
+import pickle  # noqa: S403
 from collections.abc import Callable
 from pathlib import Path
+from types import ModuleType
 from typing import TYPE_CHECKING, Any, TypeVar, cast
+from urllib.parse import urlparse
 
 import torch
 from torch import nn
-from torch.hub import load_state_dict_from_url
+from torch.hub import get_dir, load_state_dict_from_url
 from torchvision.transforms.functional import InterpolationMode
 
 from holocron import models
@@ -100,6 +104,31 @@ def conv_sequence(
     return conv_seq
 
 
+class _WeightsUnpickler(pickle.Unpickler):  # noqa: S301
+    """Unpickler that only rebuilds tensors and ordered dictionaries (`torch.load` resolves the storages)."""
+
+    def find_class(self, module: str, name: str) -> Any:
+        if (module, name) in {("collections", "OrderedDict"), ("torch._utils", "_rebuild_tensor_v2")}:
+            return super().find_class(module, name)
+        raise pickle.UnpicklingError(f"Unsupported global in a weights file: {module}.{name}")
+
+
+_weights_pickle = ModuleType("_weights_pickle")
+_weights_pickle.Unpickler = _WeightsUnpickler  # type: ignore[attr-defined]
+_weights_pickle.load = lambda f, **kwargs: _WeightsUnpickler(f, **kwargs).load()  # type: ignore[attr-defined]
+
+
+def _load_legacy_weights(path: str | Path) -> dict[str, torch.Tensor]:
+    """Load weights saved in the format used before PyTorch 1.6, which PyTorch 2.16 rejects with `weights_only=True`.
+
+    Returns:
+        the state dict
+    """
+    # A buffer, unlike a file, makes torch skip its even older tar format, which is unsafe to extract
+    buffer = io.BytesIO(Path(path).read_bytes())
+    return torch.load(buffer, map_location="cpu", pickle_module=_weights_pickle, weights_only=False)
+
+
 def load_pretrained_params(
     model: nn.Module,
     url: str | None = None,
@@ -119,7 +148,10 @@ def load_pretrained_params(
     if url is None:
         logger.warning("Invalid model URL, using default initialization.")
     else:
-        state_dict = load_state_dict_from_url(url, progress=progress, map_location="cpu", weights_only=True)
+        try:
+            state_dict = load_state_dict_from_url(url, progress=progress, map_location="cpu", weights_only=True)
+        except pickle.UnpicklingError:
+            state_dict = _load_legacy_weights(Path(get_dir()) / "checkpoints" / Path(urlparse(url).path).name)
         if isinstance(key_filter, str):
             state_dict = {k: v for k, v in state_dict.items() if k.startswith(key_filter)}
         if isinstance(key_replacement, tuple):
@@ -199,11 +231,11 @@ def model_from_hf_hub(repo_id: str, **kwargs: Any) -> nn.Module:
         model.default_cfg.update(cfg)
 
     # Load the checkpoint
-    state_dict = torch.load(
-        hf_hub_download(repo_id, filename="pytorch_model.bin", revision=info.commit_hash, **kwargs),
-        map_location="cpu",
-        weights_only=True,
-    )
+    checkpoint_path = hf_hub_download(repo_id, filename="pytorch_model.bin", revision=info.commit_hash, **kwargs)
+    try:
+        state_dict = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
+    except pickle.UnpicklingError:
+        state_dict = _load_legacy_weights(checkpoint_path)
     model.load_state_dict(state_dict)
 
     return model

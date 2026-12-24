@@ -186,6 +186,7 @@ FP32 ML Programs can run on CPU/GPU; FP16 also permits the Neural Engine. Compar
 
 Use Python 3.11–3.13 and optional coremltools 9.0. The compatibility probe and macOS tests used
 Python 3.11 and PyTorch 2.14.1; coremltools warns that upstream testing ends at PyTorch 2.7.0.
+The `coreml` extra requires PyTorch older than 2.16, which removes the `torch.jit.trace` function used for conversion.
 Tests validate the two architectures with three classes and 64×64 inputs, including fused/repeated
 MobileOne, FP16 `.all`, and FP16 CPU+Neural Engine. Dynamic shapes, integer quantization and broader model coverage are deferred.
 ONNX remains the separate cloud CPU deployment path.
