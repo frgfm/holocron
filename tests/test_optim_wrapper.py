@@ -1,65 +1,64 @@
 import pytest
 import torch
-from torch.nn import functional as F
+from torch import nn
 from torch.optim import SGD
-from torchvision.models import mobilenet_v3_small
 
 from holocron.optim import wrapper
+from holocron.trainer import ClassificationTrainer
 
 
-def _test_wrapper(name: str) -> None:
-    lr = 1e-4
-    input_shape = (3, 224, 224)
-    num_batches = 4
-    # Get model, optimizer and criterion
-    model = mobilenet_v3_small(num_classes=10)
-    for p in model.parameters():
-        p.requires_grad_(False)
-    for p in model.classifier[3].parameters():
-        p.requires_grad_(True)
-    # Pick an optimizer whose update is easy to verify
-    optimizer = SGD(model.classifier[3].parameters(), lr=lr)
-
-    # Wrap the optimizer
-    opt_wrapper = wrapper.__dict__[name](optimizer)
-
-    # Check gradient reset
-    opt_wrapper.zero_grad()
-    for group in optimizer.param_groups:
-        for p in group["params"]:
-            if p.grad is not None:
-                assert torch.all(p.grad == 0.0)
-
-    # Check update step
-    p_ = model.classifier[3].weight
-    p_val = p_.data.clone()
-
-    # Random inputs
-    input_t = torch.rand((num_batches, *input_shape), dtype=torch.float32)
-    target = torch.zeros(num_batches, dtype=torch.long)
-
-    # Update
-    for _ in range(10):
-        output = model(input_t)
-        loss = F.cross_entropy(output, target)
-        loss.backward()
-        opt_wrapper.step()
-    # Check update rule
-    assert not torch.equal(p_.data, p_val)
-    assert not torch.equal(p_.data, p_val - lr * p_.grad)
-
-    # Repr
-    assert len(repr(opt_wrapper).split("\n")) == len(repr(optimizer).split("\n")) + 4
+@pytest.mark.parametrize("cls", [wrapper.Lookahead, wrapper.Scout])
+def test_wrapper(cls):
+    p = nn.Parameter(torch.ones(2))
+    optimizer = SGD([p], lr=0.1)
+    opt = cls(optimizer)
+    for _ in range(6):
+        opt.zero_grad()
+        assert p.grad is None
+        p.sum().backward()
+        opt.step()
+    assert (p < torch.ones(2)).all()
+    assert len(repr(opt).split("\n")) == len(repr(optimizer).split("\n")) + 4
 
 
-def test_lookahead():
-    _test_wrapper("Lookahead")
+def test_lookahead_scheduler_and_amp():
+    p = nn.Parameter(torch.ones(1))
+    opt = wrapper.Lookahead(SGD([p], lr=0.1), sync_period=2)
+    scheduler = torch.optim.lr_scheduler.StepLR(opt, step_size=1, gamma=0.1)
+    scaler = torch.amp.GradScaler("cpu", init_scale=128.0)
+    for grad in (1.0, float("inf"), 1.0):
+        opt.zero_grad()
+        scaler.scale(p.sum() * grad).backward()
+        scaler.step(opt)
+        scaler.update()
+        if grad == 1:
+            scheduler.step()
+    assert opt.fast_steps == 2
+    torch.testing.assert_close(p, torch.tensor([0.945]))
+
+
+def test_lookahead_trainer_reset():
+    model = nn.Linear(2, 1)
+    base = SGD(model.parameters(), lr=0.1, momentum=0.9)
+    opt = wrapper.Lookahead(base)
+    trainer = ClassificationTrainer(model, None, None, nn.MSELoss(), opt, device="cpu")
+    model.weight.grad = torch.ones_like(model.weight)
+    opt.step()
+    with trainer._preserve_training_state():
+        trainer._reset_opt(0.01)
+        assert trainer.optimizer.fast_steps == 0
+    assert opt.fast_steps == 1
+    assert base.state
+    trainer._reset_opt(0.02)
+    assert opt.param_groups is base.param_groups
+    assert base.param_groups[0]["lr"] == 0.02
+    assert not base.state
+    assert opt.fast_steps == 0
+    torch.testing.assert_close(opt.slow_params[0][0], model.weight)
 
 
 def test_scout():
-    _test_wrapper("Scout")
-
-    p = torch.nn.Parameter(torch.ones(2))
+    p = nn.Parameter(torch.ones(2))
     optimizer = wrapper.Scout(SGD([p], lr=0.125), sync_rate=0.25, sync_period=3)
     for gradient in (1.0, 2.0, 3.0):
         p.grad = torch.tensor([gradient, 0.0])
@@ -70,7 +69,7 @@ def test_scout():
 @pytest.mark.parametrize("optimizer_cls", [wrapper.Lookahead, wrapper.Scout])
 @pytest.mark.parametrize("saved_steps", [2, 3])
 def test_wrapper_checkpoint_resume(optimizer_cls, saved_steps, tmp_path):
-    params = [torch.nn.Parameter(torch.tensor([1.0, -2.0])), torch.nn.Parameter(torch.tensor([3.0]))]
+    params = [nn.Parameter(torch.tensor([1.0, -2.0])), nn.Parameter(torch.tensor([3.0]))]
     base = SGD([{"params": [p], "lr": lr} for p, lr in zip(params, [0.1, 0.2], strict=True)], momentum=0.9)
     original = optimizer_cls(base, sync_rate=0.8, sync_period=3)
 
@@ -80,14 +79,14 @@ def test_wrapper_checkpoint_resume(optimizer_cls, saved_steps, tmp_path):
         optimizer.step()
 
     step(original, params, 0)
-    params.append(torch.nn.Parameter(torch.tensor([0.5])))
+    params.append(nn.Parameter(torch.tensor([0.5])))
     original.add_param_group({"params": [params[-1]], "lr": 0.05})
     for index in range(1, saved_steps):
         step(original, params, index)
     path = tmp_path / "checkpoint.pth"
     torch.save({"params": params, "optimizer": original.state_dict()}, path)
     checkpoint = torch.load(path, weights_only=True)
-    restored_params = [torch.nn.Parameter(p.detach().clone()) for p in checkpoint["params"]]
+    restored_params = [nn.Parameter(p.detach().clone()) for p in checkpoint["params"]]
     restored = optimizer_cls(SGD([{"params": [p]} for p in restored_params], lr=0.01))
     restored.load_state_dict(checkpoint["optimizer"])
 
@@ -95,5 +94,4 @@ def test_wrapper_checkpoint_resume(optimizer_cls, saved_steps, tmp_path):
     for index in range(saved_steps, saved_steps + 4):
         step(original, params, index)
         step(restored, restored_params, index)
-        for expected, actual in zip(params, restored_params, strict=True):
-            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        torch.testing.assert_close(restored_params, params, rtol=0, atol=0)

@@ -14,6 +14,8 @@ from torch import Tensor
 from torch.nn import functional as F
 from torch.optim import Adam
 
+from ._utils import _collect
+
 __all__ = ["AdamP", "adamp"]
 
 
@@ -21,50 +23,21 @@ class AdamP(Adam):
     r"""Implements the AdamP optimizer from ["AdamP: Slowing Down the Slowdown for Momentum Optimizers on
     Scale-invariant Weights"](https://arxiv.org/pdf/2006.08217.pdf).
 
-    The estimation of momentums is described as follows, $\forall t \geq 1$:
-
-    $$
-    m_t \leftarrow \beta_1 m_{t-1} + (1 - \beta_1) g_t \\
-    v_t \leftarrow \beta_2 v_{t-1} + (1 - \beta_2) g_t^2
-    $$
-
-    where $g_t$ is the gradient of $\theta_t$,
-    $\beta_1, \beta_2 \in [0, 1]^2$ are the exponential average smoothing coefficients,
-    $m_0 = g_0,\ v_0 = 0$.
-
-    Then we correct their biases using:
-
-    $$
-    \hat{m_t} \leftarrow \frac{m_t}{1 - \beta_1^t} \\
-    \hat{v_t} \leftarrow \frac{v_t}{1 - \beta_2^t}
-    $$
-
-    And finally the update step is performed using the following rule:
-
-    $$
-    p_t \leftarrow \frac{\hat{m_t}}{\sqrt{\hat{n_t} + \epsilon}} \\
-    q_t \leftarrow \begin{cases}
-      \prod_{\theta_t}(p_t) & if\ cos(\theta_t, g_t) < \delta / \sqrt{dim(\theta)}\\
-      p_t & \text{otherwise}\\
-    \end{cases} \\
-    \theta_t \leftarrow \theta_{t-1} - \alpha q_t
-    $$
-
-    where $\theta_t$ is the parameter value at step $t$ ($\theta_0$ being the initialization value),
-    $\prod_{\theta_t}(p_t)$ is the projection of $p_t$ onto the tangent space of $\theta_t$,
-    $cos(\theta_t, g_t)$ is the cosine similarity between $\theta_t$ and $g_t$,
-    $\alpha$ is the learning rate, $\delta > 0$, $\epsilon > 0$.
+    Test absolute cosine similarity across all output channels first, then across the
+    layer. Project the Adam direction onto the tangent plane for the first matching
+    view. Scalars and vectors use ordinary AdamW updates.
 
     Args:
-        params: iterable of parameters to optimize or dicts defining parameter groups
+        params: parameters or parameter groups
         lr: learning rate
-        betas: coefficients used for running averages
-        eps: term added to the denominator to improve numerical stability
-        weight_decay: weight decay (L2 penalty)
+        betas: coefficients for the first and second moments
+        eps: numerical stability term
+        weight_decay: decoupled weight decay
         amsgrad: whether to use the AMSGrad variant
-        delta: delta threshold for projection
-        mps_fused: opt into Metal fusion for contiguous FP32 MPS tensors without weight decay or AMSGrad;
-            other configurations use the ordinary implementation
+        delta: threshold for projection
+        mps_fused: opt into Metal fusion for contiguous FP32 MPS tensors without decay or AMSGrad
+        wd_ratio: weight decay multiplier for projected tensors
+        legacy: use Holocron's original signed, whole-tensor projection and coupled decay
     """
 
     def __init__(
@@ -77,88 +50,68 @@ class AdamP(Adam):
         amsgrad: bool = False,
         delta: float = 0.1,
         mps_fused: bool = False,
+        *,
+        wd_ratio: float = 0.1,
+        legacy: bool = False,
     ) -> None:
+        if not 0 <= wd_ratio <= 1 or not delta >= 0:
+            raise ValueError("AdamP requires 0 <= wd_ratio <= 1 and delta >= 0")
         super().__init__(params, lr, betas, eps, weight_decay, amsgrad)
         self.delta = delta
         self.mps_fused = mps_fused
+        self.defaults.update(delta=delta, wd_ratio=wd_ratio, legacy=legacy)
+        for group in self.param_groups:
+            group.setdefault("delta", delta)
+            group.setdefault("wd_ratio", wd_ratio)
+            group.setdefault("legacy", legacy)
+
+    def __getstate__(self) -> dict[str, Any]:
+        return dict(super().__getstate__(), delta=self.delta, mps_fused=self.mps_fused)
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        super().__setstate__(state)
+        for group in self.param_groups:
+            group.setdefault("delta", self.delta)
+            group.setdefault("wd_ratio", 0.1)
+            group.setdefault("legacy", True)
 
     @torch.no_grad()
     def step(self, closure: Callable[[], float] | None = None) -> float | None:  # type: ignore[override]
-        """Performs a single optimization step.
-
-        Arguments:
-            closure: A closure that reevaluates the model and returns the loss.
+        """Perform one optimizer update.
 
         Returns:
-            loss value
-
-        Raises:
-            RuntimeError: if the optimizer does not support sparse gradients
+            Optional closure loss.
         """
-        loss = None
-        if closure is not None:
-            with torch.enable_grad():
-                loss = closure()
-
+        with torch.enable_grad():
+            loss = closure() if closure is not None else None
         for group in self.param_groups:
-            params_with_grad = []
-            grads = []
-            exp_avgs = []
-            exp_avg_sqs = []
-            max_exp_avg_sqs = []
-            state_steps = []
-
-            for p in group["params"]:
-                if p.grad is not None:
-                    params_with_grad.append(p)
-                    if p.grad.is_sparse:
-                        raise RuntimeError(f"{self.__class__.__name__} does not support sparse gradients")
-                    grads.append(p.grad)
-
-                    state = self.state[p]
-                    # Lazy state initialization
-                    if len(state) == 0:
-                        state["step"] = 0
-                        # Exponential moving average of gradient values
-                        state["exp_avg"] = torch.zeros_like(p, memory_format=torch.preserve_format)
-                        # Exponential moving average of squared gradient values
-                        state["exp_avg_sq"] = torch.zeros_like(p, memory_format=torch.preserve_format)
-                        if group["amsgrad"]:
-                            # Maintains max of all exp. moving avg. of sq. grad. values
-                            state["max_exp_avg_sq"] = torch.zeros_like(p, memory_format=torch.preserve_format)
-
-                    exp_avgs.append(state["exp_avg"])
-                    exp_avg_sqs.append(state["exp_avg_sq"])
-                    if group["amsgrad"]:
-                        max_exp_avg_sqs.append(state["max_exp_avg_sq"])
-
-                    # update the steps for each param group update
-                    if isinstance(state["step"], Tensor):
-                        # Native Adam restores legacy integer steps as CPU tensors.
-                        state["step"] = int(state["step"].item())
-                    state["step"] += 1
-                    # record the step after step update
-                    state_steps.append(state["step"])
-
-            beta1, beta2 = group["betas"]
+            maximum = "max_exp_avg_sq" if group["amsgrad"] else None
             adamp(
-                params_with_grad,
-                grads,
-                exp_avgs,
-                exp_avg_sqs,
-                max_exp_avg_sqs,
-                state_steps,
+                *_collect(self, group, "exp_avg", "exp_avg_sq", maximum),
                 group["amsgrad"],
-                beta1,
-                beta2,
+                *group["betas"],
                 group["lr"],
                 group["weight_decay"],
                 group["eps"],
-                self.delta,
+                group["delta"],
                 mps_fused=self.mps_fused,
+                wd_ratio=group["wd_ratio"],
+                legacy=group["legacy"],
             )
-
         return loss
+
+
+def _projection(
+    param: Tensor, grad: Tensor, update: Tensor, rows: int, delta: float, eps: float, *, legacy: bool = False
+) -> tuple[Tensor, Tensor]:
+    weights = param.reshape(rows, -1)
+    cosine = F.cosine_similarity(weights, grad.reshape_as(weights), eps=1e-8 if legacy else eps)
+    if not legacy:
+        cosine = cosine.abs()
+    project = cosine.amax() < delta / math.sqrt(weights.size(1))
+    unit = weights / torch.linalg.vector_norm(weights, dim=1, keepdim=True).add_(eps)
+    radial = (unit * update.reshape_as(unit)).sum(dim=1, keepdim=True) * unit
+    return project, radial.reshape_as(param)
 
 
 def adamp(
@@ -177,47 +130,43 @@ def adamp(
     delta: float,
     *,
     mps_fused: bool = False,
+    wd_ratio: float = 0.1,
+    legacy: bool = False,
 ) -> None:
-    r"""Functional API that performs AdamP algorithm computation.
-    See [`AdamP`][holocron.optim.AdamP] for details.
-    """
+    """Perform an AdamP update without reading device-side projection decisions on the host."""
     if mps_fused and _mps_adamp(
-        params, grads, exp_avgs, exp_avg_sqs, state_steps, amsgrad, beta1, beta2, lr, weight_decay, eps, delta
+        params, grads, exp_avgs, exp_avg_sqs, state_steps, amsgrad, beta1, beta2, lr, weight_decay, eps, delta, legacy
     ):
         return
     for i, param in enumerate(params):
         grad = grads[i]
-        exp_avg = exp_avgs[i]
-        exp_avg_sq = exp_avg_sqs[i]
         step = state_steps[i]
-
-        bias_correction1 = 1 - beta1**step
-        bias_correction2 = 1 - beta2**step
-
-        if weight_decay != 0:
+        if legacy and weight_decay:
             grad = grad.add(param, alpha=weight_decay)
-
-        # Decay the first and second moment running average coefficient
-        exp_avg.mul_(beta1).add_(grad, alpha=1 - beta1)
-        exp_avg_sq.mul_(beta2).addcmul_(grad, grad, value=1 - beta2)
+        avg = exp_avgs[i].mul_(beta1).add_(grad, alpha=1 - beta1)
+        square = exp_avg_sqs[i].mul_(beta2).addcmul_(grad, grad, value=1 - beta2)
         if amsgrad:
-            # Maintains the maximum of all 2nd moment running avg. till now
-            torch.maximum(max_exp_avg_sqs[i], exp_avg_sq, out=max_exp_avg_sqs[i])
-            # Use the max. for normalizing running avg. of gradient
-            denom = (max_exp_avg_sqs[i].sqrt() / math.sqrt(bias_correction2)).add_(eps)
-        else:
-            denom = (exp_avg_sq.sqrt() / math.sqrt(bias_correction2)).add_(eps)
-
-        # Extra step
-        pt = exp_avg / bias_correction1 / denom
-        project = F.cosine_similarity(param.data.reshape(1, -1), grad.reshape(1, -1)).max() < delta / math.sqrt(
-            param.data.numel()
-        )
-        normalized_param = param.data / param.data.norm().add_(eps)
-        # Tensor selection avoids synchronizing the accelerator once per parameter.
-        pt = torch.where(project, pt - (normalized_param * pt).sum() * normalized_param, pt)
-
-        param.add_(pt, alpha=-lr)
+            square = torch.maximum(max_exp_avg_sqs[i], square, out=max_exp_avg_sqs[i])
+        denom = square.sqrt().div_(math.sqrt(1 - beta2**step)).add_(eps)
+        correction = 1 - beta1**step
+        if not legacy and (param.ndim < 2 or delta == 0):
+            if weight_decay:
+                param.mul_(1 - lr * weight_decay)
+            param.addcdiv_(avg, denom, value=-lr / correction)
+            continue
+        if not param.numel():
+            continue
+        update = avg.div(correction).div_(denom)
+        project, radial = _projection(param, grad, update, 1, delta, eps, legacy=legacy)
+        if not legacy and param.size(0) > 1:
+            channel, by_channel = _projection(param, grad, update, param.size(0), delta, eps)
+            radial = torch.where(channel, by_channel, radial)
+            project = channel | project
+        if not legacy and weight_decay:
+            # Keep the factor in the parameter dtype even if the global default is different.
+            decay = lr * weight_decay
+            param.mul_(project.to(param.dtype).mul_(decay * (1 - wd_ratio)).add_(1 - decay))
+        param.add_(torch.where(project, update - radial, update), alpha=-lr)
 
 
 @lru_cache(maxsize=1)
@@ -250,6 +199,7 @@ def _mps_adamp(
     weight_decay: float,
     eps: float,
     delta: float,
+    legacy: bool = False,
 ) -> bool:
     if torch.is_grad_enabled() or amsgrad or not params:
         return False
@@ -284,7 +234,6 @@ def _mps_adamp(
         groups = (n + 255) // 256
         update = torch.empty_like(param)
         partials = torch.empty((groups, 2), device=param.device, dtype=param.dtype)
-        factor = torch.empty(3, device=param.device, dtype=param.dtype)
         shader.moments(
             update,
             param,
@@ -300,7 +249,28 @@ def _mps_adamp(
             group_size=256,
         )
         torch.autograd.graph.increment_version((avg, square))
-        shader.statistics(factor, param, grad, update, partials, groups, n, eps, delta, threads=256, group_size=256)
-        shader.apply_update(param, update, factor, lr, n, threads=n)
+        if not legacy and (param.ndim < 2 or delta == 0):
+            param.add_(update, alpha=-lr)
+            continue
+        rows = 0 if legacy else param.size(0)
+        width = n // rows if rows else 0
+        factor = torch.empty((rows + 1, 3), device=param.device, dtype=param.dtype)
+        rejected = torch.zeros(1, device=param.device, dtype=torch.int32)
+        shader.statistics(
+            factor,
+            param,
+            grad,
+            update,
+            partials,
+            groups,
+            n,
+            eps,
+            delta,
+            width,
+            rejected,
+            threads=(rows + 1) * 256,
+            group_size=256,
+        )
+        shader.apply_update(param, update, factor, lr, n, width, rejected, threads=n)
         torch.autograd.graph.increment_version(param)
     return True

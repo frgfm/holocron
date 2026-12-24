@@ -26,6 +26,7 @@ from holocron.models import segmentation
 from holocron.trainer import SegmentationTrainer
 from holocron.utils.misc import find_image_size
 from references._common import (
+    OPTIMIZERS,
     add_loading_args,
     create_loader,
     create_optimizer,
@@ -281,7 +282,7 @@ def get_parser():
     group.add_argument("--lr", default=1e-3, type=float, help="initial learning rate")
     group.add_argument("--freeze-until", default=None, type=str, help="Last layer to freeze")
     group.add_argument("--grad-acc", default=1, type=int, help="Number of batches to accumulate the gradient of")
-    group.add_argument("--opt", default="adamp", choices=("sgd", "radam", "adamp", "adabelief"), help="optimizer")
+    group.add_argument("--opt", default="adamp", choices=OPTIMIZERS, help="optimizer")
     group.add_argument("--loss", default="crossentropy", choices=("crossentropy", "focal", "mc"), help="loss")
     group.add_argument("--bg-factor", default=1, type=float, help="Class weight of background in the loss")
     group.add_argument("--sched", default="onecycle", choices=("onecycle", "cosine"), help="Scheduler to be used")
