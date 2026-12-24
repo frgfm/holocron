@@ -135,7 +135,6 @@ class Trainer:
                     "model": self.model.state_dict(),
                 },
                 candidate,
-                _use_new_zipfile_serialization=False,
             )
             if path.exists():
                 copymode(path, candidate)

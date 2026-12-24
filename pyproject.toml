@@ -47,6 +47,8 @@ dependencies = [
 [project.optional-dependencies]
 coreml = [
     "coremltools==9.0; python_version < '3.14'",
+    # coremltools converts TorchScript traces, and torch 2.16 removes torch.jit.trace
+    "torch<2.16; python_version < '3.14'",
 ]
 test = [
     "pytest==9.1.1",
