@@ -137,35 +137,6 @@ confidence = probabilities[class_idx].item()
 print(label, confidence)
 ```
 
-## Share the model on the Hugging Face Hub
-
-`model_from_hf_hub` needs two files, `config.json` and `pytorch_model.bin`:
-
-```python
-import json
-from pathlib import Path
-
-folder = Path("my-model")
-folder.mkdir()
-torch.save(model.state_dict(), folder / "pytorch_model.bin")
-config = {
-    "arch": "resnet18",
-    "classes": train_set.classes,
-    "input_shape": checkpoint.pre_processing.input_shape,
-    "mean": checkpoint.pre_processing.mean,
-    "std": checkpoint.pre_processing.std,
-}
-(folder / "config.json").write_text(json.dumps(config))
-```
-
-Upload the folder with `hf upload your-name/my-model my-model`, then load it from anywhere:
-
-```python
-from holocron.models.utils import model_from_hf_hub
-
-model = model_from_hf_hub("your-name/my-model").eval()
-```
-
 ## Target constraints
 
 For the `CrossEntropyLoss` setup above, hard targets are `torch.int64` class

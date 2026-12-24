@@ -116,10 +116,16 @@ def test_checkpoint_chart_matches_table():
     assert frontier_points == expected_frontier
 
 
-def test_quicktour_notebook(monkeypatch, tmp_path):
-    notebook = json.loads((Path(__file__).parents[1] / "notebooks/quicktour.ipynb").read_text())
-    code = [cell for cell in notebook["cells"] if cell["cell_type"] == "code"]
-    assert not any(cell["outputs"] for cell in code), "clear the notebook outputs before committing"
+@pytest.mark.parametrize("name", ["quicktour", "hf_hub", "classification_training"])
+def test_notebook(monkeypatch, tmp_path, name):
+    notebook = json.loads((Path(__file__).parents[1] / f"notebooks/{name}.ipynb").read_text())
+    cells = [cell for cell in notebook["cells"] if cell["cell_type"] == "code"]
+    assert not any(cell["outputs"] for cell in cells), "clear the notebook outputs before committing"
+
     monkeypatch.chdir(tmp_path)
-    source = "\n".join("".join(cell["source"]) for cell in code if not cell["source"][0].startswith("%"))
-    exec(compile(source, "quicktour.ipynb", "exec"), {})  # noqa: S102
+    Image.new("RGB", (320, 240)).save("517Nh08xqkL._AC_SX425_.jpg")
+    monkeypatch.setattr("matplotlib.pyplot.show", lambda: None)
+    monkeypatch.setattr("references.classification.train.main", lambda _args: None)
+    lines = "\n".join("".join(cell["source"]) for cell in cells).splitlines()
+    source = "\n".join(line for line in lines if not line.startswith(("!", "%")))
+    exec(compile(source, name, "exec"), {})  # noqa: S102
