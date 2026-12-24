@@ -16,7 +16,7 @@ from holocron.optim import AdamP
 from holocron.trainer import ClassificationTrainer, DetectionTrainer, SegmentationTrainer, Trainer, resolve_device
 from holocron.utils import CTCCodec
 from holocron.utils.data import Mixup
-from references._common import create_loader  # noqa: PLC2701
+from references._common import create_loader, create_optimizer  # noqa: PLC2701
 from references.classification import _benchmark as benchmark  # noqa: PLC2701
 from references.clean_checkpoint import main as clean_checkpoint
 from references.recognition.train import ctc_loss
@@ -154,6 +154,20 @@ def test_mixup_loader_works_with_spawn():
     assert targets.shape == (2, 2)
     torch.testing.assert_close(targets.sum(1), torch.ones(2))
     assert not loader.pin_memory
+
+
+def test_reference_optimizer_options():
+    model = nn.Linear(1, 1)
+    args = Namespace(opt="adan", lr=0.001, weight_decay=0)
+    assert create_optimizer(model, args).defaults["betas"] == (0.98, 0.92, 0.99)
+    args.opt_fused = True
+    with pytest.raises(ValueError, match="opt-fused"):
+        create_optimizer(model, args)
+    args.opt = "adamw"
+    assert create_optimizer(model, args).defaults["fused"]
+    args.opt = "adamp"
+    opt = create_optimizer(model, args)
+    assert opt.mps_fused
 
 
 @pytest.mark.parametrize("device", DEVICES)

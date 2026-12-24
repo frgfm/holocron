@@ -16,11 +16,19 @@ from torch import nn
 from torch.optim import SGD, AdamW, Optimizer, RAdam
 from torch.utils.data import DataLoader, Dataset, RandomSampler, SequentialSampler
 
-from holocron.optim import AdaBelief, AdamP, AdEMAMix
+from holocron.optim import AdaBelief, AdamP, Adan, AdEMAMix
 from holocron.trainer import Trainer
 from holocron.trainer.utils import resolve_device
 
-OPTIMIZERS = {"sgd": SGD, "radam": RAdam, "adamw": AdamW, "adamp": AdamP, "adabelief": AdaBelief, "ademamix": AdEMAMix}
+OPTIMIZERS = {
+    "sgd": SGD,
+    "radam": RAdam,
+    "adamw": AdamW,
+    "adamp": AdamP,
+    "adabelief": AdaBelief,
+    "ademamix": AdEMAMix,
+    "adan": Adan,
+}
 
 
 def load_checkpoint(trainer: Trainer, path: str) -> None:
@@ -103,15 +111,19 @@ def create_optimizer(model: nn.Module, args: Namespace) -> Optimizer:
         Optimizer over the model's trainable parameters.
 
     Raises:
-        ValueError: If the optimizer name is unknown.
+        ValueError: If the optimizer or its requested options are unsupported.
     """
     if args.opt not in OPTIMIZERS:
         raise ValueError(f"Unknown optimizer: {args.opt}")
     options = {}
     if args.opt == "sgd":
         options["momentum"] = getattr(args, "momentum", 0.9)
-    elif args.opt != "adamw":
+    elif args.opt not in {"adamw", "adan"}:
         options.update(betas=(0.95, 0.99, 0.9999) if args.opt == "ademamix" else (0.95, 0.99), eps=1e-6)
+    if getattr(args, "opt_fused", False):
+        if args.opt not in {"adamp", "adamw", "sgd"}:
+            raise ValueError(f"--opt-fused is unavailable for {args.opt}")
+        options["mps_fused" if args.opt == "adamp" else "fused"] = True
     return OPTIMIZERS[args.opt](
         [p for p in model.parameters() if p.requires_grad], args.lr, weight_decay=args.weight_decay, **options
     )
@@ -139,6 +151,7 @@ def add_loading_args(parser: ArgumentParser) -> None:
     group = parser.add_argument_group("Hardware")
     group.add_argument("--device", default="auto", help="auto, cpu, cuda, cuda:N, mps, or a legacy CUDA index")
     group.add_argument("--amp", help="Use Automatic Mixed Precision", action=BooleanOptionalAction, default=False)
+    group.add_argument("--opt-fused", action="store_true", help="Use AdamP Metal fusion or PyTorch fused AdamW/SGD")
     group = parser.add_argument_group("Data loading")
     group.add_argument("-b", "--batch-size", default=32, type=int, help="batch size")
     group.add_argument(

@@ -7,7 +7,7 @@ import math
 from collections import defaultdict
 from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager
-from copy import deepcopy
+from copy import copy, deepcopy
 from pathlib import Path
 from shutil import copymode
 from tempfile import TemporaryDirectory
@@ -19,6 +19,8 @@ from torch.amp.grad_scaler import GradScaler
 from torch.optim.lr_scheduler import CosineAnnealingLR, LRScheduler, MultiplicativeLR, OneCycleLR
 from torch.utils.data import DataLoader
 from tqdm.auto import tqdm
+
+from holocron.optim import Lookahead
 
 from .utils import freeze_bn, freeze_model, resolve_device, split_normalization_params
 
@@ -298,18 +300,21 @@ class Trainer:
 
     def _reset_opt(self, lr: float, norm_weight_decay: float | None = None) -> None:
         """Reset the target params of the optimizer"""
-        self.optimizer.defaults["lr"] = lr
-        self.optimizer.state = defaultdict(dict)
-        self.optimizer.param_groups = []
+        optimizer = self.optimizer.base_optimizer if isinstance(self.optimizer, Lookahead) else self.optimizer
+        optimizer.defaults["lr"] = lr
+        optimizer.state = defaultdict(dict)
+        optimizer.param_groups = []
         self._set_params(norm_weight_decay)
         # Split it if norm layers needs custom WD
         if norm_weight_decay is None:
-            self.optimizer.add_param_group({"params": self._params[0]})
+            optimizer.add_param_group({"params": self._params[0]})
         else:
-            wd_groups = [norm_weight_decay, self.optimizer.defaults.get("weight_decay", 0)]
+            wd_groups = [norm_weight_decay, optimizer.defaults.get("weight_decay", 0)]
             for params, wd in zip(self._params, wd_groups, strict=True):
                 if len(params) > 0:
-                    self.optimizer.add_param_group({"params": params, "weight_decay": wd})
+                    optimizer.add_param_group({"params": params, "weight_decay": wd})
+        if isinstance(self.optimizer, Lookahead):
+            self.optimizer.reset()
         self.optimizer.zero_grad(set_to_none=True)
         self._grad_count = 0
 
@@ -383,18 +388,24 @@ class Trainer:
         parameters = [(p, p.requires_grad, p.grad) for p in self.model.parameters()]
         modes = [(module, module.training) for module in self.model.modules()]
         # _reset_opt replaces these containers; retain their original objects.
-        state, groups, defaults = self.optimizer.state, self.optimizer.param_groups, self.optimizer.defaults.copy()
+        original = self.optimizer
+        optimizer = original.base_optimizer if isinstance(original, Lookahead) else original
+        state, groups, defaults = optimizer.state, optimizer.param_groups, optimizer.defaults.copy()
         params, grad_count = self._params, self._grad_count
         scaler = getattr(self, "scaler", None)
         devices = [] if self.device.type == "cpu" else [self.device.index or 0]
         with torch.random.fork_rng(devices=devices, device_type=self.device.type):
             try:
+                if isinstance(original, Lookahead):
+                    # The diagnostic reset will replace this copy's slow weights and counter.
+                    self.optimizer = copy(original)
                 yield
             finally:
                 self.model.load_state_dict(model_state)
-                self.optimizer.state, self.optimizer.param_groups = state, groups
-                self.optimizer.defaults.clear()
-                self.optimizer.defaults.update(defaults)
+                self.optimizer = original
+                optimizer.state, optimizer.param_groups = state, groups
+                optimizer.defaults.clear()
+                optimizer.defaults.update(defaults)
                 self._params, self._grad_count = params, grad_count
                 for parameter, requires_grad, gradient in parameters:
                     parameter.requires_grad_(requires_grad)

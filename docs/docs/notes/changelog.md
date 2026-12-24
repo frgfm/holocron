@@ -23,6 +23,8 @@
 
 ### Fixes
 
+- Correct AdamP projection and decay, Adan gradient history, AdaBelief variance and AdEMAMix decay. Resumed AdamP runs use the corrected rule.
+- Batch adaptive updates, keep LARS and LAMB norm ratios on the device, and apply LARS clipping before momentum. Lookahead now shares the base optimizer's parameter groups with schedulers and mixed precision.
 - Trainer: restore the full training state after `find_lr`, reject invalid losses in `check_setup` before updating weights, and restore the loss reduction after `plot_top_losses` fails.
 - Trainer: let BatchNorm statistics update again after unfreezing.
 - Lookahead and Scout: save and restore complete checkpoints.

@@ -1,16 +1,15 @@
 # holocron.optim
 
-To use `holocron.optim` you have to construct an optimizer object, that will hold
-the current state and will update the parameters based on the computed gradients.
-
 ## Optimizers
 
-Implementations of recent parameter optimizer for Pytorch modules.
+Reference scripts accept `--opt adan`. Use `--opt-fused` for AdamP on Metal or fused AdamW and SGD.
 
 ::: holocron.optim.LARS
     options:
         heading_level: 3
         members: no
+
+LARS scales gradients before momentum. Restart old momentum buffers. Use `lars=False` to skip a group.
 
 ::: holocron.optim.LAMB
     options:
@@ -32,12 +31,16 @@ Implementations of recent parameter optimizer for Pytorch modules.
         heading_level: 3
         members: no
 
+AdaBelief now adds `eps` to both variance and denominator. Review existing settings.
+Use `foreach=True` for batching. Fused, capturable and differentiable Adam modes are unsupported.
+
 ::: holocron.optim.AdamP
     options:
         heading_level: 3
         members: no
 
-AdamP offers optional Metal kernel fusion on Apple Silicon:
+AdamP now uses the same channel-first projection and decoupled decay for new and resumed runs.
+Older checkpoints still load, but subsequent updates can differ.
 
 ```python
 optimizer = holocron.optim.AdamP(model.parameters(), mps_fused=True)
@@ -58,23 +61,18 @@ unverified.
         heading_level: 3
         members: no
 
+Older Adan checkpoints lack the last gradient. The first difference after loading is zero.
+
 ::: holocron.optim.AdEMAMix
     options:
         heading_level: 3
         members: no
 
+AdEMAMix uses decoupled decay. Optional warmups count active updates per parameter.
 
 ## Optimizer wrappers
 
-`holocron.optim` also implements optimizer wrappers.
-
-A base optimizer should always be passed to the wrapper; e.g., you
-should write your code this way:
-
-```python
-optimizer = ...
-optimizer = wrapper(optimizer)
-```
+Pass the base optimizer to the wrapper, for example `Lookahead(AdamW(model.parameters()))`.
 
 ::: holocron.optim.Lookahead
     options:

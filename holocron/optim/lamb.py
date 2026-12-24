@@ -3,46 +3,47 @@
 # This program is licensed under the Apache License 2.0.
 # See LICENSE or go to <https://www.apache.org/licenses/LICENSE-2.0> for full license details.
 
-from collections.abc import Callable, Iterable
+from collections.abc import Iterable
+from typing import Any
 
 import torch
-from torch.optim.optimizer import Optimizer
+from torch import _foreach_div, _foreach_sqrt  # noqa: PLC2701
+
+from ._utils import _Adaptive, _collect, _norm_bounds, _ratios
 
 __all__ = ["LAMB"]
 
 
-class LAMB(Optimizer):
-    r"""Implements the Lamb optimizer from ["Large batch optimization for deep learning: training BERT in 76 minutes"](https://arxiv.org/pdf/1904.00962v3.pdf).
+class LAMB(_Adaptive):
+    r"""Implements the LAMB optimizer from ["Large batch optimization for deep learning: training BERT in 76 minutes"](https://arxiv.org/pdf/1904.00962v3.pdf).
 
-    The estimation of momentums is described as follows, $\forall t \geq 1$:
+    The moment estimates are
 
     $$
-    m_t \leftarrow \beta_1 m_{t-1} + (1 - \beta_1) g_t \\
-    v_t \leftarrow \beta_2 v_{t-1} + (1 - \beta_2) g_t^2
+    \forall t \geq 0,\quad
+    \begin{aligned}
+    m_{t+1} &\leftarrow \beta_1 m_t + (1 - \beta_1) g_t \\
+    v_{t+1} &\leftarrow \beta_2 v_t + (1 - \beta_2) g_t^2
+    \end{aligned}
     $$
 
-    where $g_t$ is the gradient of $\theta_t$,
-    $\beta_1, \beta_2 \in [0, 1]^2$ are the exponential average smoothing coefficients,
+    where $g_t$ is the loss gradient at $\theta_t$,
+    $(\beta_1, \beta_2) \in [0, 1)^2$ are the exponential average smoothing coefficients,
     $m_0 = 0,\ v_0 = 0$.
 
-    Then we correct their biases using:
+    The update step uses the uncorrected moments from Algorithm 2 in version 3.
 
     $$
-    \hat{m_t} \leftarrow \frac{m_t}{1 - \beta_1^t} \\
-    \hat{v_t} \leftarrow \frac{v_t}{1 - \beta_2^t}
-    $$
-
-    And finally the update step is performed using the following rule:
-
-    $$
-    r_t \leftarrow \frac{\hat{m_t}}{\sqrt{\hat{v_t}} + \epsilon} \\
-    \theta_t \leftarrow \theta_{t-1} - \alpha \phi(\lVert \theta_t \rVert)
-    \frac{r_t + \lambda \theta_t}{\lVert r_t + \theta_t \rVert}
+    \begin{aligned}
+    r_t &\leftarrow \frac{m_{t+1}}{\sqrt{v_{t+1}} + \epsilon} + \lambda \theta_t \\
+    \gamma_t &\leftarrow \frac{\phi(\lVert \theta_t \rVert)}{\lVert r_t \rVert} \\
+    \theta_{t+1} &\leftarrow \theta_t - \alpha \gamma_t r_t
+    \end{aligned}
     $$
 
     where $\theta_t$ is the parameter value at step $t$ ($\theta_0$ being the initialization value),
     $\phi$ is a clipping function,
-    $\alpha$ is the learning rate, $\lambda \geq 0$ is the weight decay, $\epsilon > 0$.
+    $\alpha$ is the learning rate, $\lambda \geq 0$ is the weight decay, $\epsilon > 0$. If either norm is zero, $\gamma_t = 1$.
 
     Args:
         params: iterable of parameters to optimize or dicts defining parameter groups
@@ -50,7 +51,7 @@ class LAMB(Optimizer):
         betas: beta coefficients used for running averages
         eps: term added to the denominator to improve numerical stability
         weight_decay: weight decay (L2 penalty)
-        scale_clip: the lower and upper bounds for the weight norm in local LR of LARS
+        scale_clip: the lower and upper bounds for the weight norm used in LAMB
     """
 
     def __init__(
@@ -62,84 +63,27 @@ class LAMB(Optimizer):
         weight_decay: float = 0.0,
         scale_clip: tuple[float, float] | None = None,
     ) -> None:
-        if lr < 0.0:
-            raise ValueError(f"Invalid learning rate: {lr}")
-        if eps < 0.0:
-            raise ValueError(f"Invalid epsilon value: {eps}")
-        if not 0.0 <= betas[0] < 1.0:
-            raise ValueError(f"Invalid beta parameter at index 0: {betas[0]}")
-        if not 0.0 <= betas[1] < 1.0:
-            raise ValueError(f"Invalid beta parameter at index 1: {betas[1]}")
-        defaults = {"lr": lr, "betas": betas, "eps": eps, "weight_decay": weight_decay}
-        super().__init__(params, defaults)
-        # LARS arguments
-        self.scale_clip = scale_clip
-        if self.scale_clip is None:
-            self.scale_clip = (0.0, 10.0)
+        if len(betas) != 2:
+            raise ValueError("LAMB requires two beta parameters")
+        self.scale_clip = _norm_bounds(scale_clip)
+        super().__init__(params, lr, betas, eps, weight_decay, scale_clip=self.scale_clip)
 
-    @torch.no_grad()
-    def step(self, closure: Callable[[], float] | None = None) -> float | None:  # type: ignore[override]
-        """Performs a single optimization step.
-
-        Arguments:
-            closure: A closure that reevaluates the model and returns the loss.
-
-        Returns:
-            loss value
-
-        Raises:
-            RuntimeError: if the optimizer does not support sparse gradients
-        """
-        loss = None
-        if closure is not None:
-            with torch.enable_grad():
-                loss = closure()
-
-        for group in self.param_groups:
-            for p in group["params"]:
-                if p.grad is None:
-                    continue
-                grad = p.grad.data
-                if grad.is_sparse:
-                    raise RuntimeError(f"{self.__class__.__name__} does not support sparse gradients")
-
-                state = self.state[p]
-
-                # State initialization
-                if len(state) == 0:
-                    state["step"] = 0
-                    # Exponential moving average of gradient values
-                    state["exp_avg"] = torch.zeros_like(p.data)
-                    # Exponential moving average of squared gradient values
-                    state["exp_avg_sq"] = torch.zeros_like(p.data)
-
-                exp_avg, exp_avg_sq = state["exp_avg"], state["exp_avg_sq"]
-                beta1, beta2 = group["betas"]
-
-                state["step"] += 1
-
-                # Decay the first and second moment running average coefficient
-                exp_avg.mul_(beta1).add_(grad, alpha=1 - beta1)
-                exp_avg_sq.mul_(beta2).addcmul_(grad, grad, value=1 - beta2)
-
-                # Gradient term correction
-                update = torch.zeros_like(p.data)
-                denom = exp_avg_sq.sqrt().add_(group["eps"])
-                update.addcdiv_(exp_avg, denom)
-
-                # Weight decay
-                if group["weight_decay"] != 0:
-                    update.add_(p.data, alpha=group["weight_decay"])
-
-                # LARS
-                p_norm = p.data.pow(2).sum().sqrt()
-                update_norm = update.pow(2).sum().sqrt()
-                phi_p = p_norm.clamp(*self.scale_clip)
-                # Compute the local LR
-                local_lr = 1 if phi_p == 0 or update_norm == 0 else phi_p / update_norm
-
-                state["local_lr"] = local_lr
-
-                p.data.add_(update, alpha=-group["lr"] * local_lr)
-
-        return loss
+    def _update(self, group: dict[str, Any]) -> None:
+        beta1, beta2 = group["betas"]
+        clip = group.get("scale_clip", self.defaults["scale_clip"])
+        params, grads, avg, square, _ = _collect(self, group, "exp_avg", "exp_avg_sq")
+        if not params:
+            return
+        torch._foreach_lerp_(avg, grads, 1 - beta1)
+        torch._foreach_mul_(square, beta2)
+        torch._foreach_addcmul_(square, grads, grads, value=1 - beta2)
+        denom = _foreach_sqrt(square)
+        torch._foreach_add_(denom, group["eps"])
+        updates = _foreach_div(avg, denom)
+        if group["weight_decay"]:
+            torch._foreach_add_(updates, params, alpha=group["weight_decay"])
+        ratios = list(_ratios(params, updates, clip))
+        for p, ratio in zip(params, ratios, strict=True):
+            self.state[p]["local_lr"] = ratio
+        torch._foreach_mul_(updates, ratios)
+        torch._foreach_add_(params, updates, alpha=-group["lr"])

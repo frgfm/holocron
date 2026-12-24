@@ -5,10 +5,13 @@
 
 import math
 from collections.abc import Callable
+from typing import Any
 
 import torch
-from torch import Tensor
+from torch import Tensor, _foreach_add, _foreach_neg, _foreach_sub  # noqa: PLC2701 - PyTorch multi-tensor operations.
 from torch.optim import Adam
+
+from ._utils import _batches, _collect, _denominators
 
 __all__ = ["AdaBelief", "adabelief"]
 
@@ -17,113 +20,76 @@ class AdaBelief(Adam):
     r"""Implements the AdaBelief optimizer from ["AdaBelief Optimizer: Adapting Stepsizes by the Belief in
     Observed Gradients"](https://arxiv.org/pdf/2010.07468.pdf).
 
-    The estimation of momentums is described as follows, $\forall t \geq 1$:
-
     $$
-    m_t \leftarrow \beta_1 m_{t-1} + (1 - \beta_1) g_t \\
-    s_t \leftarrow \beta_2 s_{t-1} + (1 - \beta_2) (g_t - m_t)^2 + \epsilon
-    $$
-
-    where $g_t$ is the gradient of $\theta_t$,
-    $\beta_1, \beta_2 \in [0, 1]^2$ are the exponential average smoothing coefficients,
-    $m_0 = 0,\ s_0 = 0$, $\epsilon > 0$.
-
-    Then we correct their biases using:
-
-    $$
-    \hat{m_t} \leftarrow \frac{m_t}{1 - \beta_1^t} \\
-    \hat{s_t} \leftarrow \frac{s_t}{1 - \beta_2^t}
+    \forall t \geq 0,\quad
+    \begin{aligned}
+    m_{t+1} &\leftarrow \beta_1 m_t+(1-\beta_1)g_t \\
+    s_{t+1} &\leftarrow \beta_2 s_t+(1-\beta_2)(g_t-m_{t+1})^2+\epsilon,
+    \end{aligned}
     $$
 
-    And finally the update step is performed using the following rule:
+    where $g_t$ is the loss gradient at $\theta_t$,
+    $(\beta_1, \beta_2) \in [0, 1)^2$ are the exponential average smoothing coefficients,
+    $m_0 = 0$, $s_0 = 0$, $\theta_t$ is the parameter value at step $t$
+    ($\theta_0$ being the initial value) and $\epsilon > 0$.
+
+    With learning rate $\alpha$ and no weight decay, the bias-corrected update is
 
     $$
-    \theta_t \leftarrow \theta_{t-1} - \alpha \frac{\hat{m_t}}{\sqrt{\hat{s_t}} + \epsilon}
+    \theta_{t+1} \leftarrow \theta_t-\alpha\,
+    \frac{m_{t+1}/(1-\beta_1^{t+1})}{\sqrt{s_{t+1}/(1-\beta_2^{t+1})}+\epsilon}.
     $$
-
-    where $\theta_t$ is the parameter value at step $t$ ($\theta_0$ being the initialization value),
-    $\alpha$ is the learning rate, $\epsilon > 0$.
 
     Args:
-        params: iterable of parameters to optimize or dicts defining parameter groups
+        params: parameters or parameter groups
         lr: learning rate
         betas: coefficients used for running averages
-        eps: term added to the denominator to improve numerical stability
+        eps: positive constant added to the variance and denominator
         weight_decay: weight decay (L2 penalty)
-        amsgrad: whether to use the AMSGrad variant
+        amsgrad: use AMSGrad
+        maximize: maximize the objective by negating gradients
+        decoupled_weight_decay: apply decay separately from the moments
+        foreach: use multi-tensor updates (automatic on CUDA)
     """
+
+    @staticmethod
+    def _check_options(group: dict[str, Any]) -> None:
+        for option in ("fused", "capturable", "differentiable"):
+            if group.get(option):
+                raise ValueError(f"AdaBelief does not support {option}=True")
+
+    def add_param_group(self, param_group: dict[str, Any]) -> None:
+        """Reject Adam-only flags before Adam can advertise internal gradient scaling."""
+        self._check_options(self.defaults)
+        self._check_options(param_group)
+        super().add_param_group(param_group)
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        for group in state["param_groups"]:
+            self._check_options(group)
+        super().__setstate__(state)
 
     @torch.no_grad()
     def step(self, closure: Callable[[], float] | None = None) -> float | None:  # type: ignore[override]
-        """Performs a single optimization step.
-
-        Arguments:
-            closure: A closure that reevaluates the model
-                and returns the loss.
+        """Perform one optimizer update.
 
         Returns:
-            loss value
-
-        Raises:
-            RuntimeError: if the optimizer does not support sparse gradients
+            Optional closure loss.
         """
-        loss = None
-        if closure is not None:
-            with torch.enable_grad():
-                loss = closure()
-
+        with torch.enable_grad():
+            loss = closure() if closure is not None else None
         for group in self.param_groups:
-            params_with_grad = []
-            grads = []
-            exp_avgs = []
-            exp_avg_sqs = []
-            max_exp_avg_sqs = []
-            state_steps = []
-
-            for p in group["params"]:
-                if p.grad is not None:
-                    params_with_grad.append(p)
-                    if p.grad.is_sparse:
-                        raise RuntimeError(f"{self.__class__.__name__} does not support sparse gradients")
-                    grads.append(p.grad)
-
-                    state = self.state[p]
-                    # Lazy state initialization
-                    if len(state) == 0:
-                        state["step"] = 0
-                        # Exponential moving average of gradient values
-                        state["exp_avg"] = torch.zeros_like(p, memory_format=torch.preserve_format)
-                        # Exponential moving average of squared gradient values
-                        state["exp_avg_sq"] = torch.zeros_like(p, memory_format=torch.preserve_format)
-                        if group["amsgrad"]:
-                            # Maintains max of all exp. moving avg. of sq. grad. values
-                            state["max_exp_avg_sq"] = torch.zeros_like(p, memory_format=torch.preserve_format)
-
-                    exp_avgs.append(state["exp_avg"])
-                    exp_avg_sqs.append(state["exp_avg_sq"])
-
-                    if group["amsgrad"]:
-                        max_exp_avg_sqs.append(state["max_exp_avg_sq"])
-
-                    # update the steps for each param group update
-                    state["step"] += 1
-                    # record the step after step update
-                    state_steps.append(state["step"])
-
-            beta1, beta2 = group["betas"]
+            maximum = "max_exp_avg_sq" if group["amsgrad"] else None
             adabelief(
-                params_with_grad,
-                grads,
-                exp_avgs,
-                exp_avg_sqs,
-                max_exp_avg_sqs,
-                state_steps,
+                *_collect(self, group, "exp_avg", "exp_avg_sq", maximum),
                 group["amsgrad"],
-                beta1,
-                beta2,
+                *group["betas"],
                 group["lr"],
                 group["weight_decay"],
                 group["eps"],
+                maximize=group["maximize"],
+                decoupled_weight_decay=group.get("decoupled_weight_decay", False),
+                foreach=group["foreach"],
             )
         return loss
 
@@ -141,37 +107,42 @@ def adabelief(
     lr: float,
     weight_decay: float,
     eps: float,
+    *,
+    maximize: bool = False,
+    decoupled_weight_decay: bool = False,
+    foreach: bool | None = None,
 ) -> None:
-    r"""Functional API that performs AdaBelief algorithm computation.
-    See [`AdaBelief`][holocron.optim.AdaBelief] for details.
-    """
+    """Perform an AdaBelief update using residuals from the updated first moment."""
+    if foreach or (foreach is None and params and params[0].is_cuda):
+        for step, (ps, gradients, avg, var, maximum) in _batches(
+            state_steps, params, grads, exp_avgs, exp_avg_sqs, max_exp_avg_sqs
+        ):
+            gs = _foreach_neg(gradients) if maximize else gradients
+            if weight_decay:
+                if decoupled_weight_decay:
+                    torch._foreach_mul_(ps, 1 - lr * weight_decay)
+                else:
+                    gs = _foreach_add(gs, ps, alpha=weight_decay)
+            torch._foreach_lerp_(avg, gs, 1 - beta1)
+            residuals = _foreach_sub(gs, avg)
+            torch._foreach_mul_(var, beta2)
+            torch._foreach_addcmul_(var, residuals, residuals, value=1 - beta2)
+            torch._foreach_add_(var, eps)
+            denom = _denominators(var, maximum if amsgrad else [], 1 - beta2**step, eps)
+            torch._foreach_addcdiv_(ps, avg, denom, value=-lr / (1 - beta1**step))
+        return
     for i, param in enumerate(params):
-        grad = grads[i]
-        exp_avg = exp_avgs[i]
-        exp_avg_sq = exp_avg_sqs[i]
+        grad = -grads[i] if maximize else grads[i]
+        if weight_decay:
+            if decoupled_weight_decay:
+                param.mul_(1 - lr * weight_decay)
+            else:
+                grad = grad.add(param, alpha=weight_decay)
+        avg = exp_avgs[i].lerp_(grad, 1 - beta1)
+        residual = grad - avg
+        var = exp_avg_sqs[i].mul_(beta2).addcmul_(residual, residual, value=1 - beta2).add_(eps)
+        if amsgrad:
+            var = torch.maximum(max_exp_avg_sqs[i], var, out=max_exp_avg_sqs[i])
         step = state_steps[i]
-        if amsgrad:
-            max_exp_avg_sq = max_exp_avg_sqs[i]
-
-        bias_correction1 = 1 - beta1**step
-        bias_correction2 = 1 - beta2**step
-
-        if weight_decay != 0:
-            grad = grad.add(param, alpha=weight_decay)
-
-        # Decay the first and second moment running average coefficient
-        exp_avg.mul_(beta1).add_(grad, alpha=1 - beta1)
-        grad_residual = grad - exp_avg
-        exp_avg_sq.mul_(beta2).addcmul_(grad_residual, grad_residual, value=1 - beta2)
-
-        if amsgrad:
-            # Maintains the maximum of all 2nd moment running avg. till now
-            torch.maximum(max_exp_avg_sq, exp_avg_sq, out=max_exp_avg_sq)
-            # Use the max. for normalizing running avg. of gradient
-            denom = (max_exp_avg_sq.sqrt() / math.sqrt(bias_correction2)).add_(eps)
-        else:
-            denom = (exp_avg_sq.sqrt() / math.sqrt(bias_correction2)).add_(eps)
-
-        step_size = lr / bias_correction1
-
-        param.addcdiv_(exp_avg, denom, value=-step_size)
+        denom = var.sqrt().div_(math.sqrt(1 - beta2**step)).add_(eps)
+        param.addcdiv_(avg, denom, value=-lr / (1 - beta1**step))

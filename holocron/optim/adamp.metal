@@ -40,31 +40,47 @@ kernel void statistics(device float* factor, device const float* param,
                        device const float2* partials,
                        constant uint& groups, constant uint& n,
                        constant float& eps, constant float& delta,
+                       constant uint& width, device atomic_uint* rejected,
+                       uint row [[threadgroup_position_in_grid]],
                        uint t [[thread_index_in_threadgroup]]) {
+    // Row zero is the whole layer. Remaining groups evaluate one channel each.
+    ulong start = row ? ulong(row - 1) * width : 0;
+    uint count = row ? width : n;
     float2 values = 0;
-    for (uint i = t; i < groups; i += 256) values += partials[i];
+    if (row) {
+        for (ulong i = start + t; i < start + count; i += 256) {
+            float p = param[i], g = grad[i];
+            values += float2(p * p, g * g);
+        }
+    } else {
+        for (uint i = t; i < groups; i += 256) values += partials[i];
+    }
     threadgroup float2 shared[256];
     float2 sums = reduce(shared, t, values);
     float pn = sqrt(sums.x), gn = sqrt(sums.y), norm = pn + eps;
     // All lanes must read the norms before the next reduction overwrites shared memory.
     threadgroup_barrier(mem_flags::mem_threadgroup);
     values = 0;
-    for (ulong i = t; i < ulong(n); i += 256) {
+    for (ulong i = start + t; i < start + count; i += 256) {
         float p = param[i], g = grad[i];
-        values += float2((p / max(pn, 1e-8f)) * (g / max(gn, 1e-8f)), (p / norm) * update[i]);
+        values += float2((p / max(pn, eps)) * (g / max(gn, eps)), (p / norm) * update[i]);
     }
     float2 dots = reduce(shared, t, values);
     if (t == 0) {
-        factor[0] = dots.y;
-        factor[1] = dots.x < delta / sqrt(float(n));
-        factor[2] = norm;
+        bool project = abs(dots.x) < delta / sqrt(float(count));
+        if (row && !project) atomic_store_explicit(rejected, 1u, memory_order_relaxed);
+        factor[3 * row] = dots.y;
+        factor[3 * row + 1] = project;
+        factor[3 * row + 2] = norm;
     }
 }
 kernel void apply_update(device float* param, device const float* update,
                          device const float* factor, constant float& lr,
                          constant uint& n,
+                         constant uint& width, device const uint* rejected,
                          uint i [[thread_position_in_grid]]) {
     if (i >= n) return;
+    if (!rejected[0]) factor += 3 * (1 + i / width);
     float value = update[i];
     if (factor[1] != 0) value -= factor[0] * (param[i] / factor[2]);
     param[i] -= lr * value;

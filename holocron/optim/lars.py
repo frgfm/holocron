@@ -6,40 +6,46 @@
 from collections.abc import Callable, Iterable
 
 import torch
-from torch.optim.optimizer import Optimizer
+from torch import _foreach_add, _foreach_mul  # noqa: PLC2701
+from torch.optim import SGD
+from torch.optim.sgd import sgd
+
+from ._utils import _active, _norm_bounds, _ratios
 
 __all__ = ["LARS"]
 
 
-class LARS(Optimizer):
+class LARS(SGD):
     r"""Implements the LARS optimizer from ["Large batch training of convolutional networks"](https://arxiv.org/pdf/1708.03888.pdf).
 
-    The estimation of global and local learning rates is described as follows, $\forall t \geq 1$:
+    The local learning rate multiplier is
 
     $$
-    \alpha_t \leftarrow \alpha (1 - t / T)^2 \\
-    \gamma_t \leftarrow \frac{\lVert \theta_t \rVert}{\lVert g_t \rVert  + \lambda \lVert \theta_t \rVert}
+    \forall t \geq 0,\quad
+    \gamma_t \leftarrow \frac{c\,\phi(\lVert \theta_t \rVert)}
+    {\lVert g_t \rVert + \lambda \lVert \theta_t \rVert}
     $$
 
     where $\theta_t$ is the parameter value at step $t$ ($\theta_0$ being the initialization value),
-    $g_t$ is the gradient of $\theta_t$,
-    $T$ is the total number of steps,
-    $\alpha$ is the learning rate
-    $\lambda \geq 0$ is the weight decay.
+    $g_t$ is the loss gradient at $\theta_t$, $c$ is the trust coefficient,
+    $\phi$ clips the weight norm to the bounds in `scale_clip` and $\lambda \geq 0$ is the weight decay.
+    If the weight norm or denominator is zero, or the group sets `lars=False`, $\gamma_t = 1$.
 
-    Then we estimate the momentum using:
+    With zero dampening and no Nesterov acceleration, we estimate the momentum using
 
     $$
-    v_t \leftarrow m v_{t-1} + \alpha_t \gamma_t (g_t + \lambda \theta_t)
+    v_{t+1} \leftarrow m v_t + \gamma_t (g_t + \lambda \theta_t)
     $$
 
     where $m$ is the momentum and $v_0 = 0$.
 
-    And finally the update step is performed using the following rule:
+    Finally, the update step is
 
     $$
-    \theta_t \leftarrow \theta_{t-1} - v_t
+    \theta_{t+1} \leftarrow \theta_t - \alpha_t v_{t+1}
     $$
+
+    where $\alpha_t$ is the learning rate at step $t$.
 
     Args:
         params: iterable of parameters to optimize or dicts defining parameter groups
@@ -48,7 +54,8 @@ class LARS(Optimizer):
         weight_decay: weight decay (L2 penalty)
         dampening: dampening for momentum
         nesterov: enables Nesterov momentum
-        scale_clip: the lower and upper bounds for the weight norm in local LR of LARS
+        scale_clip: the lower and upper bounds for the weight norm in the numerator
+        trust_coeff: multiplier on the norm ratio
     """
 
     def __init__(
@@ -60,33 +67,17 @@ class LARS(Optimizer):
         weight_decay: float = 0.0,
         nesterov: bool = False,
         scale_clip: tuple[float, float] | None = None,
+        *,
+        trust_coeff: float = 1.0,
     ) -> None:
-        if not isinstance(lr, float) or lr < 0.0:
-            raise ValueError(f"Invalid learning rate: {lr}")
-        if momentum < 0.0:
-            raise ValueError(f"Invalid momentum value: {momentum}")
-        if weight_decay < 0.0:
-            raise ValueError(f"Invalid weight_decay value: {weight_decay}")
-
-        defaults = {
-            "lr": lr,
-            "momentum": momentum,
-            "dampening": dampening,
-            "weight_decay": weight_decay,
-            "nesterov": nesterov,
-        }
-        if nesterov and (momentum <= 0 or dampening != 0):
-            raise ValueError("Nesterov momentum requires a momentum and zero dampening")
-        super().__init__(params, defaults)
-        # LARS arguments
-        self.scale_clip = scale_clip
-        if self.scale_clip is None:
-            self.scale_clip = (0.0, 10.0)
-
-    def __setstate__(self, state: dict[str, torch.Tensor]) -> None:
-        super().__setstate__(state)
+        if not trust_coeff >= 0:
+            raise ValueError(f"Invalid trust coefficient: {trust_coeff}")
+        super().__init__(params, lr, momentum, dampening, weight_decay, nesterov)
+        self.scale_clip = _norm_bounds(scale_clip)
+        options = {"scale_clip": self.scale_clip, "trust_coeff": trust_coeff, "lars": True}
+        self.defaults.update(options)
         for group in self.param_groups:
-            group.setdefault("nesterov", False)
+            group.update(options | group)
 
     @torch.no_grad()
     def step(self, closure: Callable[[], float] | None = None) -> float | None:  # type: ignore[override]
@@ -98,42 +89,41 @@ class LARS(Optimizer):
         Returns:
             loss value
         """
-        loss = None
-        if closure is not None:
-            with torch.enable_grad():
-                loss = closure()
-
+        with torch.enable_grad():
+            loss = closure() if closure is not None else None
         for group in self.param_groups:
-            weight_decay = group["weight_decay"]
-            momentum = group["momentum"]
-            dampening = group["dampening"]
-            nesterov = group["nesterov"]
-
-            for p in group["params"]:
-                if p.grad is None:
-                    continue
-                d_p = p.grad.data
-
-                # LARS
-                p_norm = torch.norm(p.data)
-                denom = torch.norm(d_p)
-                if weight_decay != 0:
-                    d_p.add_(p.data, alpha=weight_decay)
-                    denom.add_(p_norm, alpha=weight_decay)
-                # Compute the local LR
-                local_lr = 1 if p_norm == 0 or denom == 0 else p_norm / denom
-
-                if momentum == 0:
-                    p.data.add_(d_p, alpha=-group["lr"] * local_lr)
+            params, grads = _active(group)
+            if not params:
+                continue
+            decay, momentum = group["weight_decay"], group["momentum"]
+            # PyTorch's batched Nesterov step can modify its input directions.
+            directions = _foreach_add(grads, params, alpha=decay) if decay or group["nesterov"] else grads
+            if group.get("lars", True):
+                ratios = _ratios(
+                    params,
+                    grads,
+                    group.get("scale_clip", self.defaults["scale_clip"]),
+                    decay,
+                    group.get("trust_coeff", 1.0),
+                )
+                if directions is grads:
+                    directions = _foreach_mul(grads, list(ratios))
                 else:
-                    param_state = self.state[p]
-                    if "momentum_buffer" not in param_state:
-                        momentum_buffer = param_state["momentum_buffer"] = torch.clone(d_p).detach()
-                    else:
-                        momentum_buffer = param_state["momentum_buffer"]
-                        momentum_buffer.mul_(momentum).add_(d_p, alpha=1 - dampening)
-                    d_p = d_p.add(momentum_buffer, alpha=momentum) if nesterov else momentum_buffer
-                    p.data.add_(d_p, alpha=-group["lr"] * local_lr)
-                    self.state[p]["momentum_buffer"] = momentum_buffer
-
+                    torch._foreach_mul_(directions, list(ratios))
+            buffers = [self.state[p].get("momentum_buffer") for p in params] if momentum else []
+            initialize = None in buffers
+            sgd(
+                params,
+                list(directions),
+                buffers,
+                lr=group["lr"],
+                momentum=momentum,
+                dampening=group["dampening"],
+                nesterov=group["nesterov"],
+                weight_decay=0,
+                maximize=False,
+            )
+            if initialize:
+                for p, buf in zip(params, buffers, strict=True):
+                    self.state[p]["momentum_buffer"] = buf
         return loss
