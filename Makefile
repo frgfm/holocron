@@ -120,10 +120,10 @@ bench-latency: ${PYPROJECT_FILE} ${LATENCY_SCRIPT} ## Measure model inference la
 serve-docs: ${DOCS_DIR}
 	DYLD_FALLBACK_LIBRARY_PATH=/opt/homebrew/lib uv run --locked --only-group docs --python '>=3.11.5,<3.15' mkdocs serve -f ${DOCS_DIR}/mkdocs.yml
 
-# Build the site that wrangler.toml deploys. The redirect makes the root of a preview URL work.
+# Build the site that wrangler.toml deploys, with the files that belong at the root of the domain
 build-docs: ${DOCS_DIR}
 	DYLD_FALLBACK_LIBRARY_PATH=/opt/homebrew/lib uv run --locked --only-group docs --python '>=3.11.5,<3.15' mkdocs build -f ${DOCS_DIR}/mkdocs.yml
-	echo '/ /holocron/ 302' > ${DOCS_DIR}/site/_redirects
+	cp ${DOCS_DIR}/root/* ${DOCS_DIR}/site/
 
 ########################################################
 # Demo

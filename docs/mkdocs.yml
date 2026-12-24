@@ -77,21 +77,14 @@ plugins:
     autoclean: true
     sections:
       Getting started:
+        - index.md
         - getting-started/installation.md
         - getting-started/classification.md
         - getting-started/experiments.md
         - getting-started/deployment.md
         - getting-started/notebooks.md
       Package Reference:
-        - reference/models/models.md
-        - reference/models/recognition.md
-        - reference/nn.md
-        - reference/ops.md
-        - reference/optim.md
-        - reference/trainer.md
-        - reference/transforms.md
-        - reference/utils.md
-        - reference/utils.data.md
+        - reference/*.md
       Notes:
         - notes/changelog.md
   mkdocstrings:
