@@ -68,7 +68,7 @@ quality = [
     "lint-my-headers==0.6.0",
     "types-tqdm",
     "types-Pillow",
-    "prek==0.6.1",
+    "prek==0.6.2",
 ]
 scripts = [
     "onnx>=1.22.0,<2.0.0",
