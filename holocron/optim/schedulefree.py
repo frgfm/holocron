@@ -9,7 +9,7 @@ import torch
 from torch import _foreach_div  # noqa: PLC2701
 from torch.optim.optimizer import ParamsT
 
-from ._utils import _denominators, _Optimizer, _params
+from ._utils import _batches, _collect, _denominators, _Optimizer
 
 __all__ = ["AdamWScheduleFree"]
 
@@ -117,7 +117,7 @@ class AdamWScheduleFree(_Optimizer):
     def _update(self, group: dict[str, Any]) -> None:
         if not group["train_mode"]:
             raise RuntimeError("Call optimizer.train() before stepping AdamWScheduleFree")
-        params = _params(group)
+        params, grads, steps = _collect(self, group, real_only=True)
         if not params:
             return
         beta1, beta2 = group["betas"]
@@ -128,13 +128,14 @@ class AdamWScheduleFree(_Optimizer):
         group["weight_sum"] += weight
         c = weight / group["weight_sum"] if weight else 0
         z = self._buffers(params, "z", torch.clone)
-        grads, squares = self._adam_inputs(params)
+        grads, squares = self._adam_inputs(params, grads)
         torch._foreach_mul_(squares, beta2)
         torch._foreach_addcmul_(squares, grads, grads, value=1 - beta2)
-        updates = _foreach_div(grads, _denominators(squares, [], 1 - beta2**step, group["eps"]))
-        if group["weight_decay"]:
-            torch._foreach_add_(updates, params, alpha=group["weight_decay"])
-        # Keep only theta and z in memory. Recover x on eval().
-        torch._foreach_lerp_(params, z, c)
-        torch._foreach_add_(params, updates, alpha=-lr * (1 - beta1 * (1 - c)))
-        torch._foreach_add_(z, updates, alpha=-lr)
+        # Warmup and averaging follow the group. Bias correction counts only active gradients.
+        for count, (weights, g, v, fast) in _batches(steps, params, grads, squares, z):
+            updates = _foreach_div(g, _denominators(v, [], 1 - beta2**count, group["eps"]))
+            if group["weight_decay"]:
+                torch._foreach_add_(updates, weights, alpha=group["weight_decay"])
+            torch._foreach_lerp_(weights, fast, c)
+            torch._foreach_add_(weights, updates, alpha=-lr * (1 - beta1 * (1 - c)))
+            torch._foreach_add_(fast, updates, alpha=-lr)

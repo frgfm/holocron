@@ -12,8 +12,9 @@ For FP16 parameters, schedule-free AdamW and Muon's AdamW fallback keep Adam mom
         heading_level: 3
         members: no
 
-The scripts use AdamW for embeddings and the first and last weights of rank two or higher with
-`--opt muon`. In a custom loop, choose groups and learning rates explicitly.
+With `--opt muon`, the scripts use AdamW for embeddings, named prediction heads and the first
+and last weights of rank two or higher. Both updates share `--lr`. In a custom loop, choose
+groups and learning rates explicitly.
 
 ```python
 from holocron.optim import Muon
@@ -33,7 +34,7 @@ filters too. Muon batches equal shapes and normalizes each layer independently.
         members: no
 
 `--opt musgd` mixes both updates equally, including on depthwise kernels.
-SGD applies decay after the Muon step. Each update has its own momentum buffer.
+SGD applies decay after the Muon step. Use `--sched cosine` for constant momentum.
 
 ::: holocron.optim.AdamWScheduleFree
     options:
@@ -63,8 +64,9 @@ optimizer.eval()
 model.eval()
 ```
 
-Save both state dictionaries in evaluation mode to resume averaging.
-The scripts save only model weights and trainer counters.
+When gradients are missing, bias correction counts each parameter's active updates.
+Warmup and averaging follow the group. Save both state dictionaries in evaluation mode to
+resume averaging. The scripts restore weights and counters with `--resume` and restart averaging.
 
 ::: holocron.optim.Lion
     options:

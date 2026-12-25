@@ -21,14 +21,16 @@ def _params(group: dict[str, Any], *, real_only: bool = True) -> list[Tensor]:
     return params
 
 
-def _active(group: dict[str, Any]) -> tuple[list[Tensor], list[Tensor]]:
-    params = _params(group, real_only=False)
+def _active(group: dict[str, Any], *, real_only: bool = False) -> tuple[list[Tensor], list[Tensor]]:
+    params = _params(group, real_only=real_only)
     return params, [p.grad for p in params]
 
 
-def _collect(optimizer: Optimizer, group: dict[str, Any], *keys: str | None) -> tuple[list[Any], ...]:
+def _collect(
+    optimizer: Optimizer, group: dict[str, Any], *keys: str | None, real_only: bool = False
+) -> tuple[list[Any], ...]:
     # Collect aligned buffer lists. Adam may restore integer steps as tensors.
-    params, grads = _active(group)
+    params, grads = _active(group, real_only=real_only)
     states = [optimizer.state[p] for p in params]
     for p, grad, state in zip(params, grads, states, strict=True):
         if not state:
@@ -112,12 +114,12 @@ class _Optimizer(Optimizer):
     ) -> list[Tensor]:
         return [state[key] if key in (state := self.state[p]) else state.setdefault(key, init(p)) for p in params]
 
-    def _adam_inputs(self, params: list[Tensor]) -> tuple[list[Tensor], ...]:
+    def _adam_inputs(self, params: list[Tensor], grads: list[Tensor]) -> tuple[list[Tensor], ...]:
         # Both squared gradients and Adam's default epsilon can underflow in FP16.
         def zeros(p: Tensor) -> Tensor:
             return torch.zeros_like(p, dtype=torch.float32 if p.dtype == torch.float16 else p.dtype)
 
-        grads = [g.float() if g.dtype == torch.float16 else g for p in params if (g := p.grad) is not None]
+        grads = [g.float() if g.dtype == torch.float16 else g for g in grads]
         return grads, *(self._buffers(params, key, zeros) for key in self._fp32_moments)
 
     def load_state_dict(self, state_dict: dict[str, Any]) -> None:

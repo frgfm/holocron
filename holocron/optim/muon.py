@@ -153,7 +153,7 @@ class Muon(_Muon):
             return
         adamw(
             params,
-            *self._adam_inputs(params),
+            *self._adam_inputs(params, [p.grad for p in params]),
             [],
             self._buffers(params, "step", lambda _: torch.zeros((), device="cpu")),
             foreach=True,

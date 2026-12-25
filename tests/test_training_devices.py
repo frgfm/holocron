@@ -12,7 +12,8 @@ from PIL import Image
 from torch import nn
 from torch.utils.data import DataLoader, TensorDataset
 
-from holocron.optim import AdamP
+from holocron.models.detection import yolo26n
+from holocron.optim import AdamP, MuSGD
 from holocron.trainer import ClassificationTrainer, DetectionTrainer, SegmentationTrainer, Trainer, resolve_device
 from holocron.utils import CTCCodec
 from holocron.utils.data import Mixup
@@ -294,18 +295,38 @@ def test_benchmark_cli_writes_real_results_and_rejects_overwrite(tmp_path, monke
 
 
 def test_muon_trainer_routing():
-    model = nn.Sequential(nn.Conv2d(3, 2, 1), nn.BatchNorm2d(2), nn.Conv2d(2, 2, 1), nn.Linear(2, 2))
+    embedding = nn.Embedding(2, 2).requires_grad_(False)
+    model = nn.Sequential(nn.Conv2d(3, 2, 1), nn.BatchNorm2d(2), nn.Conv2d(2, 2, 1), embedding, nn.Linear(2, 2))
     opt = create_optimizer(model, Namespace(opt="muon", lr=0.01, weight_decay=0.1))
+    opt.load_state_dict(opt.state_dict())
     learner = Trainer(model, None, None, None, opt)
     model[0].requires_grad_(False)
+    embedding.requires_grad_(True)
     learner._reset_opt(0.01, norm_weight_decay=0)
     for p in model.parameters():
         p.grad = torch.ones_like(p)
     opt.step()
     assert model[0].weight not in opt.state
-    assert "exp_avg" in opt.state[model[3].weight]
+    assert "exp_avg" in opt.state[embedding.weight]
+    assert "exp_avg" in opt.state[model[-1].weight]
     assert "momentum_buffer" in opt.state[model[2].weight]
     assert opt.param_groups[0]["weight_decay"] == 0
+
+
+def test_muon_detection_heads():
+    with torch.device("meta"):
+        model = yolo26n(num_classes=2)
+    opt = create_optimizer(model, Namespace(opt="muon", lr=0.01, weight_decay=0))
+    fallback = {p for g in opt.param_groups if g["use_muon"] is False for p in g["params"]}
+    for head in (model.one_to_one, model.one_to_many):
+        assert all(branch[-1].weight in fallback for branch in (*head.boxes, *head.classes))
+
+
+def test_musgd_group_mix():
+    model = nn.Linear(2, 2)
+    opt = MuSGD([{"params": [model.weight], "muon": 0, "sgd": 1}, {"params": [model.bias]}])
+    Trainer(model, None, None, None, opt)
+    assert [(g["muon"], g["sgd"]) for g in opt.param_groups] == [(0, 1), (0.5, 0.5)]
 
 
 def test_schedulefree_trainer(tmp_path):

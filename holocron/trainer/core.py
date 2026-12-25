@@ -22,7 +22,7 @@ from torch.optim.lr_scheduler import CosineAnnealingLR, LRScheduler, Multiplicat
 from torch.utils.data import DataLoader
 from tqdm.auto import tqdm
 
-from holocron.optim import AdamWScheduleFree, Lookahead, Muon, MuSGD
+from holocron.optim import AdamWScheduleFree, Lion, Lookahead, Muon, MuSGD
 
 from .utils import freeze_bn, freeze_model, resolve_device, split_normalization_params
 
@@ -95,17 +95,17 @@ class Trainer:
         self._params: tuple[ParamSeq, ParamSeq] = ([], [])
         self.lr_recorder: list[float] = []
         self.loss_recorder: list[float] = []
-        # Device moves can replace parameters. Keep explicit matrix routing by name across resets.
+        # Device moves can replace parameters. Save group options by name, never optimizer state.
         base = self._base_optimizer
-        self._muon_routes = {}
-        if isinstance(base, (Muon, MuSGD)):
-            routes = {
-                p: g["use_muon"]
+        self._overrides = []
+        if isinstance(base, (Muon, MuSGD, Lion, AdamWScheduleFree)):
+            names = {p: n for n, p in model.named_parameters()}
+            keys = base.defaults.keys() - {"lr", "step", "lr_max", "weight_sum", "train_mode"}
+            self._overrides = [
+                ({names[p] for p in g["params"] if p in names}, options)
                 for g in base.param_groups
-                if g["use_muon"] != base.defaults["use_muon"]
-                for p in g["params"]
-            }
-            self._muon_routes = {name: routes[p] for name, p in model.named_parameters() if p in routes}
+                if (options := {k: g[k] for k in keys & g.keys() if g[k] != base.defaults[k]})
+            ]
         if device is None:
             self.set_device(gpu)
         else:
@@ -322,20 +322,16 @@ class Trainer:
         optimizer.state = defaultdict(dict)
         optimizer.param_groups = []
         self._set_params(norm_weight_decay)
-        if self._muon_routes:
-            default = optimizer.defaults["use_muon"]
-            routes = {p: self._muon_routes.get(n, default) for n, p in self.model.named_parameters()}
+        named = dict(self.model.named_parameters()) if self._overrides else {}
+        groups = [({named[n] for n in names if n in named}, options) for names, options in self._overrides]
         for params, wd in zip(self._params, (norm_weight_decay, None), strict=True):
-            options = {} if wd is None else {"weight_decay": wd}
-            if self._muon_routes:
-                for flag in dict.fromkeys(routes[p] for p in params):
-                    optimizer.add_param_group({
-                        "params": [p for p in params if routes[p] == flag],
-                        "use_muon": flag,
-                        **options,
-                    })
-            elif params:
-                optimizer.add_param_group({"params": params, **options})
+            decay = {} if wd is None else {"weight_decay": wd}
+            for members, options in groups:
+                if selected := [p for p in params if p in members]:
+                    optimizer.add_param_group({"params": selected, **options, **decay})
+                    params = [p for p in params if p not in members]
+            if params:
+                optimizer.add_param_group({"params": params, **decay})
         if isinstance(optimizer, AdamWScheduleFree):
             optimizer.train()
         if isinstance(self.optimizer, Lookahead):

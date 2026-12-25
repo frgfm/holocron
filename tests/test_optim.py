@@ -362,12 +362,14 @@ def test_muon_fallback(cls):
 
 
 def test_schedulefree():
-    p = tensor([1.0])
-    opt = optim.AdamWScheduleFree([p], lr=0.2, betas=(0.75, 0.5), weight_decay=0.1, warmup_steps=2)
+    p, late = torch.ones(1), torch.ones(1)
+    opt = optim.AdamWScheduleFree([p, late], lr=0.2, betas=(0.75, 0.5), weight_decay=0.1, warmup_steps=2)
     x, z = p.clone(), p.clone()
     v = total = 0
     for step, (lr, grad) in enumerate([(0.1, 1.0), (0.2, -0.5), (0.2, 2.0)], 1):
         p.grad = tensor([grad])
+        if step == 3:
+            late.grad = p.grad
         opt.train().step()
         v = (v + grad**2) / 2
         z -= lr * (grad / ((v / (1 - 0.5**step)) ** 0.5 + 1e-8) + 0.1 * (0.75 * x + 0.25 * z))
@@ -376,6 +378,7 @@ def test_schedulefree():
         assert_close(p, 0.75 * x + 0.25 * z)
         opt.eval().eval()
         assert_close(p, x)
+    assert_close(opt.state[late]["z"], tensor([0.78]))
     with pytest.raises(RuntimeError, match="train"):
         opt.step()
     opt.train().add_param_group({"params": [torch.ones(1)]})

@@ -115,7 +115,7 @@ def create_optimizer(model: nn.Module, args: Namespace) -> Optimizer:
     """Create the reference optimizer with the task's learning rate and weight decay.
 
     Returns:
-        Optimizer over the model's trainable parameters.
+        Optimizer with the model's parameter groups.
 
     Raises:
         ValueError: If the optimizer or its requested options are unsupported.
@@ -135,15 +135,23 @@ def create_optimizer(model: nn.Module, args: Namespace) -> Optimizer:
         if args.opt not in {"adamp", "adamw", "sgd"}:
             raise ValueError(f"--opt-fused is unavailable for {args.opt}")
         options["mps_fused" if args.opt == "adamp" else "fused"] = True
-    params = [p for p in model.parameters() if p.requires_grad]
     if args.opt == "muon":
-        # Reserve input and output weights and embeddings for AdamW.
+        # Record frozen layers too. The trainer filters each group after (un)freezing.
         weights = [p for p in model.parameters() if p.ndim >= 2]
-        fallback = {*weights[:1], *weights[-1:], *(m.weight for m in model.modules() if isinstance(m, nn.Embedding))}
+        heads = {"head", "heads", "classifier", "aux_classifier", "one_to_many", "one_to_one", "roi_heads", "rpn"}
+        fallback = {*weights[:1], *weights[-1:]}
+        fallback.update(
+            p
+            for name, m in model.named_modules()
+            if name in heads or isinstance(m, nn.Embedding)
+            for p in m.parameters()
+        )
         params = [
-            {"params": [p for p in params if p not in fallback]},
-            {"params": [p for p in params if p in fallback], "use_muon": False},
+            {"params": [p for p in model.parameters() if p not in fallback]},
+            {"params": [p for p in model.parameters() if p in fallback], "use_muon": False},
         ]
+    else:
+        params = [p for p in model.parameters() if p.requires_grad]
     return OPTIMIZERS[args.opt](params, args.lr, weight_decay=args.weight_decay, **options)
 
 
@@ -189,7 +197,7 @@ def add_optimization_args(parser: ArgumentParser, lr: float = 1e-3):
     group.add_argument("--grad-acc", default=1, type=int, help="batches per optimizer update")
     group.add_argument("--opt", default="adamp", choices=OPTIMIZERS, help="optimizer")
     group.add_argument("--opt-fused", action="store_true", help="Use AdamP Metal fusion or PyTorch fused AdamW/SGD")
-    group.add_argument("--momentum", default=0.9, type=float, help="SGD or MuSGD momentum")
+    group.add_argument("--momentum", default=0.9, type=float, help="SGD or MuSGD momentum, overridden by onecycle")
     group.add_argument("--sched", default="onecycle", choices=("onecycle", "cosine"), help="ignored by schedulefree")
     group.add_argument("--warmup-steps", type=int, default=0, help="linear warmup updates for schedulefree")
     group.add_argument("--bn-update-steps", type=int, default=50, help="BatchNorm refresh batches for schedulefree")
