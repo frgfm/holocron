@@ -32,6 +32,8 @@ RECIPE_KEYS = [
     "grad_acc",
     "opt",
     "sched",
+    "warmup_steps",
+    "bn_update_steps",
     "weight_decay",
     "norm_wd",
     "label_smoothing",
@@ -75,8 +77,10 @@ def _recipe(raw, parser):
             upper = {"seed": 2**32 - 1, "label_smoothing": 1, "random_erase": 1}.get(key, math.inf)
             if not math.isfinite(value) or not lower <= value <= upper:
                 raise ValueError(f"invalid {key}: {value}")
-    if recipe["lr"] == 0 or recipe["sched"] not in {"onecycle", "cosine"}:
-        raise ValueError("lr must be positive; sched must be onecycle or cosine")
+    if recipe["lr"] == 0:
+        raise ValueError("lr must be positive")
+    if recipe["warmup_steps"] and recipe["opt"] != "schedulefree":
+        raise ValueError("warmup_steps requires schedulefree")
     if get_model_info(recipe["arch"]).task != "classification":
         raise ValueError("arch must be a catalog classification model")
     return recipe

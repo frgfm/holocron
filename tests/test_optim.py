@@ -301,3 +301,126 @@ def test_decoupled_decay(cls, expected):
     opt.step()
     assert_close(p, tensor([expected]))
     assert not opt.state[p]["exp_avg"].any()
+
+
+def test_lion():
+    p = tensor([1.0, -1.0])
+    opt = optim.Lion([p], lr=0.1, betas=(0.75, 0.5), weight_decay=0.2)
+    for grad in ([1.0, 0.0], [-1.0, 0.0]):
+        p.grad = tensor(grad)
+        opt.step()
+    assert_close(p, tensor([0.7624, -0.9604]))
+    assert_close(opt.state[p]["exp_avg"], tensor([-0.25, 0.0]))
+
+
+@pytest.mark.parametrize("cls", [optim.Muon, optim.MuSGD])
+@pytest.mark.parametrize("nesterov", [True, False])
+def test_muon_conv(cls, nesterov):
+    # Compare a batched step to the polynomial on each flattened matrix.
+    p = torch.ones(8, 2, 1, 2, dtype=torch.float64).to(memory_format=torch.channels_last)
+    q = torch.zeros_like(p)
+    opt = cls([p, q], lr=0.1, momentum=0.5, nesterov=nesterov, ns_steps=1, weight_decay=0.2)
+    expected, avg = p.clone(), torch.zeros_like(p)
+    sgd = torch.optim.SGD([expected], lr=0.05, momentum=0.5, nesterov=nesterov, weight_decay=0.2)
+    for grad in (torch.arange(p.numel()).to(p).view_as(p), torch.ones_like(p)):
+        p.grad, q.grad = grad.clone(), torch.zeros_like(q)
+        opt.step()
+        avg = (avg + grad) / 2
+        x = ((grad + avg) / 2 if nesterov else avg).flatten(1)
+        x = x.div(x.norm())
+        gram = x.T @ x
+        update = (3.4445 * x - 4.775 * x @ gram + 2.0315 * x @ gram @ gram).reshape_as(p)
+        if cls is optim.Muon:
+            expected = 0.98 * expected - 0.1 * 2**0.5 * update
+        else:
+            expected.sub_(update, alpha=0.05)
+            expected.grad = grad
+            sgd.step()
+        assert_close(p, expected)
+        assert_close(p.grad, grad)
+        assert_close(q, torch.zeros_like(q))
+
+
+@pytest.mark.parametrize("cls", [optim.Muon, optim.MuSGD])
+def test_muon_fallback(cls):
+    params = [torch.ones(2), torch.ones(3, 1, 3, 3), torch.ones(2, 3)]
+    expected = [p.clone() for p in params]
+    split = 2 if cls is optim.Muon else 1
+    groups = [{"params": params[:split]}, {"params": params[split:], "use_muon": False}]
+    opt = cls(groups, lr=0.01, weight_decay=0.1)
+    ref = (
+        torch.optim.AdamW(expected, lr=0.01, weight_decay=0.1)
+        if cls is optim.Muon
+        else torch.optim.SGD(expected, lr=0.01, weight_decay=0.1, momentum=0.9, nesterov=True)
+    )
+    for value in (1.0, -0.5):
+        for p in params + expected:
+            p.grad = torch.full_like(p, value)
+        opt.step()
+        ref.step()
+        assert_close(params, expected)
+
+
+def test_schedulefree():
+    p = tensor([1.0])
+    opt = optim.AdamWScheduleFree([p], lr=0.2, betas=(0.75, 0.5), weight_decay=0.1, warmup_steps=2)
+    x, z = p.clone(), p.clone()
+    v = total = 0
+    for step, (lr, grad) in enumerate([(0.1, 1.0), (0.2, -0.5), (0.2, 2.0)], 1):
+        p.grad = tensor([grad])
+        opt.train().step()
+        v = (v + grad**2) / 2
+        z -= lr * (grad / ((v / (1 - 0.5**step)) ** 0.5 + 1e-8) + 0.1 * (0.75 * x + 0.25 * z))
+        total += lr**2
+        x = x.lerp(z, lr**2 / total)
+        assert_close(p, 0.75 * x + 0.25 * z)
+        opt.eval().eval()
+        assert_close(p, x)
+    with pytest.raises(RuntimeError, match="train"):
+        opt.step()
+    opt.train().add_param_group({"params": [torch.ones(1)]})
+    opt.step()
+    assert [g["step"] for g in opt.param_groups] == [4, 0]
+
+
+@pytest.mark.parametrize("cls", [optim.Lion, optim.Muon, optim.MuSGD, optim.AdamWScheduleFree])
+def test_optimizer_resume(cls):
+    p, q, half = torch.eye(2), torch.ones(1), torch.ones(2, dtype=torch.float16)
+    opt = cls([p, q, half])
+    if cls is optim.AdamWScheduleFree:
+        opt.train()
+    p.grad = torch.ones_like(p)
+    half.grad = half.new_tensor([0, 1e-4])
+    assert opt.step(torch.is_grad_enabled) is True
+    assert torch.isfinite(half).all()
+    assert q not in opt.state
+    params = [p, q, half]
+    saved = [w.clone() for w in params]
+    restored = cls(saved)
+    restored.load_state_dict(deepcopy(opt.state_dict()))
+    if cls in {optim.Muon, optim.AdamWScheduleFree}:
+        square = restored.state[saved[-1]]["exp_avg_sq"]
+        assert square.dtype == torch.float32
+        assert square[1] > 0
+        assert_close(square, opt.state[half]["exp_avg_sq"], rtol=0, atol=0)
+    for param in params + saved:
+        param.grad = -param.clone()
+    opt.step()
+    restored.step()
+    assert_close(params, saved, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    ("cls", "options"),
+    [
+        (optim.Lion, {"betas": (0.9,)}),
+        (optim.Muon, {"momentum": 1}),
+        (optim.Muon, {"ns_steps": 0}),
+        (optim.MuSGD, {"sgd": -1}),
+        (optim.AdamWScheduleFree, {"betas": (0, 0.9)}),
+        (optim.AdamWScheduleFree, {"warmup_steps": -1}),
+    ],
+)
+def test_invalid_optimizer_options(cls, options):
+    with pytest.raises(ValueError):
+        cls([torch.ones(1)], **options)

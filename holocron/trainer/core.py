@@ -8,6 +8,7 @@ from collections import defaultdict
 from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager
 from copy import copy, deepcopy
+from itertools import islice
 from pathlib import Path
 from shutil import copymode
 from tempfile import TemporaryDirectory
@@ -16,11 +17,12 @@ from typing import Any, cast, overload
 import torch
 from torch import Tensor, nn
 from torch.amp.grad_scaler import GradScaler
+from torch.nn.modules.batchnorm import _BatchNorm  # noqa: PLC2701
 from torch.optim.lr_scheduler import CosineAnnealingLR, LRScheduler, MultiplicativeLR, OneCycleLR
 from torch.utils.data import DataLoader
 from tqdm.auto import tqdm
 
-from holocron.optim import Lookahead
+from holocron.optim import AdamWScheduleFree, Lookahead, Muon, MuSGD
 
 from .utils import freeze_bn, freeze_model, resolve_device, split_normalization_params
 
@@ -93,11 +95,26 @@ class Trainer:
         self._params: tuple[ParamSeq, ParamSeq] = ([], [])
         self.lr_recorder: list[float] = []
         self.loss_recorder: list[float] = []
+        # Device moves can replace parameters. Keep explicit matrix routing by name across resets.
+        base = self._base_optimizer
+        self._muon_routes = {}
+        if isinstance(base, (Muon, MuSGD)):
+            routes = {
+                p: g["use_muon"]
+                for g in base.param_groups
+                if g["use_muon"] != base.defaults["use_muon"]
+                for p in g["params"]
+            }
+            self._muon_routes = {name: routes[p] for name, p in model.named_parameters() if p in routes}
         if device is None:
             self.set_device(gpu)
         else:
             self.set_device(gpu, device=device)
         self._reset_opt(self.optimizer.defaults["lr"])
+
+    @property
+    def _base_optimizer(self) -> torch.optim.Optimizer:
+        return self.optimizer.base_optimizer if isinstance(self.optimizer, Lookahead) else self.optimizer
 
     def set_device(self, gpu: int | None = None, *, device: str | torch.device | None = None) -> None:
         """Move the model and criterion to CPU, CUDA, or MPS.
@@ -174,7 +191,7 @@ class Trainer:
             # Backprop
             if not self.skip_nan_loss or torch.isfinite(batch_loss):
                 nan_cnt = 0
-                if self._backprop_step(batch_loss):
+                if self._backprop_step(batch_loss) and self.scheduler is not None:
                     self.scheduler.step()
             else:
                 nan_cnt += 1
@@ -183,7 +200,7 @@ class Trainer:
             pb.set_postfix_str(f"Training loss: {batch_loss.item():.4}", refresh=False)
 
             self.step += 1
-        if self._optimizer_step():
+        if self._optimizer_step() and self.scheduler is not None:
             self.scheduler.step()
         self.epoch += 1
 
@@ -300,19 +317,27 @@ class Trainer:
 
     def _reset_opt(self, lr: float, norm_weight_decay: float | None = None) -> None:
         """Reset the target params of the optimizer"""
-        optimizer = self.optimizer.base_optimizer if isinstance(self.optimizer, Lookahead) else self.optimizer
+        optimizer = self._base_optimizer
         optimizer.defaults["lr"] = lr
         optimizer.state = defaultdict(dict)
         optimizer.param_groups = []
         self._set_params(norm_weight_decay)
-        # Split it if norm layers needs custom WD
-        if norm_weight_decay is None:
-            optimizer.add_param_group({"params": self._params[0]})
-        else:
-            wd_groups = [norm_weight_decay, optimizer.defaults.get("weight_decay", 0)]
-            for params, wd in zip(self._params, wd_groups, strict=True):
-                if len(params) > 0:
-                    optimizer.add_param_group({"params": params, "weight_decay": wd})
+        if self._muon_routes:
+            default = optimizer.defaults["use_muon"]
+            routes = {p: self._muon_routes.get(n, default) for n, p in self.model.named_parameters()}
+        for params, wd in zip(self._params, (norm_weight_decay, None), strict=True):
+            options = {} if wd is None else {"weight_decay": wd}
+            if self._muon_routes:
+                for flag in dict.fromkeys(routes[p] for p in params):
+                    optimizer.add_param_group({
+                        "params": [p for p in params if routes[p] == flag],
+                        "use_muon": flag,
+                        **options,
+                    })
+            elif params:
+                optimizer.add_param_group({"params": params, **options})
+        if isinstance(optimizer, AdamWScheduleFree):
+            optimizer.train()
         if isinstance(self.optimizer, Lookahead):
             self.optimizer.reset()
         self.optimizer.zero_grad(set_to_none=True)
@@ -327,7 +352,10 @@ class Trainer:
         raise NotImplementedError
 
     def _reset_scheduler(self, lr: float, num_epochs: int, sched_type: str = "onecycle", **kwargs: Any) -> None:
-        self.scheduler: LRScheduler
+        self.scheduler: LRScheduler | None
+        if isinstance(self._base_optimizer, AdamWScheduleFree):
+            self.scheduler = None
+            return
         num_steps = num_epochs * math.ceil(len(self.train_loader) / self.gradient_acc)
         if sched_type == "onecycle":
             if "pct_start" in kwargs and num_steps * kwargs["pct_start"] == 1:
@@ -338,6 +366,19 @@ class Trainer:
         else:
             raise ValueError(f"The following scheduler type is not supported: {sched_type}")
 
+    @torch.no_grad()
+    def _refresh_bn(self, steps: int) -> None:
+        # Refresh only unfrozen statistics, without dropout, losses or optimizer steps.
+        layers = [m for m in self.model.modules() if isinstance(m, _BatchNorm) and m.training and m.track_running_stats]
+        if not layers:
+            return
+        self.model.eval()
+        for layer in layers:
+            layer.train()
+        with torch.amp.autocast(self.device.type, enabled=self.amp):
+            for x, target in islice(self.train_loader, steps):
+                self.model(self.to_cuda(x, target)[0])
+
     def fit_n_epochs(
         self,
         num_epochs: int,
@@ -345,6 +386,8 @@ class Trainer:
         freeze_until: str | None = None,
         sched_type: str = "onecycle",
         norm_weight_decay: float | None = None,
+        *,
+        bn_update_steps: int = 50,
         **kwargs: Any,
     ) -> None:
         """Train the model for a given number of epochs.
@@ -353,10 +396,16 @@ class Trainer:
             num_epochs: number of epochs to train
             lr: learning rate to be used by the scheduler
             freeze_until: last layer to freeze
-            sched_type: type of scheduler to use
+            sched_type: scheduler to use, ignored by schedule-free AdamW
             norm_weight_decay: weight decay to apply to normalization parameters
+            bn_update_steps: maximum training batches to refresh BatchNorm at schedule-free evaluation weights
             **kwargs: keyword args passed to the [`LRScheduler`][torch.optim.lr_scheduler.LRScheduler]
+
+        Raises:
+            ValueError: if the BatchNorm refresh limit is negative
         """
+        if bn_update_steps < 0:
+            raise ValueError("bn_update_steps must be non-negative")
         freeze_model(self.model.train(), freeze_until)
         # Update param groups & LR
         self._reset_opt(lr, norm_weight_decay)
@@ -366,8 +415,15 @@ class Trainer:
         if self.amp:
             self.scaler = GradScaler(self.device.type, enabled=self.device.type != "cpu")
 
+        optimizer = self._base_optimizer
         for _ in tqdm(range(num_epochs), desc="Epochs"):
+            if isinstance(optimizer, AdamWScheduleFree):
+                optimizer.train()
             self._fit_epoch()
+            if isinstance(optimizer, AdamWScheduleFree):
+                optimizer.eval()
+                if bn_update_steps:
+                    self._refresh_bn(bn_update_steps)
             eval_metrics = self.evaluate()
 
             tqdm.write(f"Epoch {self.epoch}/{self.start_epoch + num_epochs} - {self._eval_metrics_str(eval_metrics)}")
@@ -389,7 +445,7 @@ class Trainer:
         modes = [(module, module.training) for module in self.model.modules()]
         # _reset_opt replaces these containers; retain their original objects.
         original = self.optimizer
-        optimizer = original.base_optimizer if isinstance(original, Lookahead) else original
+        optimizer = self._base_optimizer
         state, groups, defaults = optimizer.state, optimizer.param_groups, optimizer.defaults.copy()
         params, grad_count = self._params, self._grad_count
         scaler = getattr(self, "scaler", None)
@@ -459,6 +515,10 @@ class Trainer:
         freeze_model(self.model.train(), freeze_until)
         # Update param groups & LR
         self._reset_opt(start_lr, norm_weight_decay)
+        if isinstance(self._base_optimizer, AdamWScheduleFree):
+            # The sweep supplies the actual step size, including the first update.
+            for group in self.optimizer.param_groups:
+                group["warmup_steps"] = 0
         num_steps = math.ceil(num_it / self.gradient_acc)
         gamma = (end_lr / start_lr) ** (1 / (num_steps - 1)) if num_steps > 1 else 1
         scheduler = MultiplicativeLR(self.optimizer, lambda step: gamma)

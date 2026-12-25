@@ -2,7 +2,76 @@
 
 ## Optimizers
 
-Reference scripts accept `--opt adan`. Use `--opt-fused` for AdamP on Metal or fused AdamW and SGD.
+Use `--opt` in classification, detection and segmentation.
+Use `--opt-fused` for AdamP on Metal or fused AdamW and SGD.
+Muon, MuSGD, schedule-free AdamW and Lion require real, dense gradients.
+For FP16 parameters, schedule-free AdamW and Muon's AdamW fallback keep Adam moments in FP32.
+
+::: holocron.optim.Muon
+    options:
+        heading_level: 3
+        members: no
+
+The scripts use AdamW for embeddings and the first and last weights of rank two or higher with
+`--opt muon`. In a custom loop, choose groups and learning rates explicitly.
+
+```python
+from holocron.optim import Muon
+
+optimizer = Muon([
+    {"params": model.features.parameters()},
+    {"params": model.head.parameters(), "use_muon": False, "lr": 3e-4},
+])
+```
+
+AdamW uses `betas=(0.9, 0.999)` and `eps=1e-8`. Set `use_muon=True` to project depthwise
+filters too. Muon batches equal shapes and normalizes each layer independently.
+
+::: holocron.optim.MuSGD
+    options:
+        heading_level: 3
+        members: no
+
+`--opt musgd` mixes both updates equally, including on depthwise kernels.
+SGD applies decay after the Muon step. Each update has its own momentum buffer.
+
+::: holocron.optim.AdamWScheduleFree
+    options:
+        heading_level: 3
+        members: no
+
+With `--opt schedulefree`, the trainer skips the scheduler and uses averaged weights for
+validation and checkpoints. `--warmup-steps` counts optimizer updates. Before validation,
+the trainer refreshes unfrozen BatchNorm statistics on up to 50 extra batches without gradients.
+Skip this pass with `--bn-update-steps 0` or `fit_n_epochs(..., bn_update_steps=0)`.
+
+In a custom loop, switch modes together.
+
+```python
+from holocron.optim import AdamWScheduleFree
+
+optimizer = AdamWScheduleFree(model.parameters(), warmup_steps=100)
+model.train()
+optimizer.train()
+optimizer.zero_grad()
+loss = criterion(model(inputs), targets)
+loss.backward()
+optimizer.step()
+
+optimizer.eval()
+# Refresh BatchNorm statistics here if needed.
+model.eval()
+```
+
+Save both state dictionaries in evaluation mode to resume averaging.
+The scripts save only model weights and trainer counters.
+
+::: holocron.optim.Lion
+    options:
+        heading_level: 3
+        members: no
+
+Use `--opt lion --lr 1e-4` to start with Lion's default learning rate.
 
 ::: holocron.optim.LARS
     options:
@@ -61,7 +130,8 @@ unverified.
         heading_level: 3
         members: no
 
-Older Adan checkpoints lack the last gradient. The first difference after loading is zero.
+Use `--opt adan` in the reference scripts. Older checkpoints lack the last gradient.
+The first difference after loading is zero.
 
 ::: holocron.optim.AdEMAMix
     options:
@@ -75,11 +145,6 @@ AdEMAMix uses decoupled decay. Optional warmups count active updates per paramet
 Pass the base optimizer to the wrapper, for example `Lookahead(AdamW(model.parameters()))`.
 
 ::: holocron.optim.Lookahead
-    options:
-        heading_level: 3
-        members: no
-
-::: holocron.optim.Scout
     options:
         heading_level: 3
         members: no

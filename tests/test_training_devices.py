@@ -291,3 +291,33 @@ def test_benchmark_cli_writes_real_results_and_rejects_overwrite(tmp_path, monke
     args.benchmark = False
     monkeypatch.setattr(train, "_train", lambda options: options)
     assert train.main(args) is args
+
+
+def test_muon_trainer_routing():
+    model = nn.Sequential(nn.Conv2d(3, 2, 1), nn.BatchNorm2d(2), nn.Conv2d(2, 2, 1), nn.Linear(2, 2))
+    opt = create_optimizer(model, Namespace(opt="muon", lr=0.01, weight_decay=0.1))
+    learner = Trainer(model, None, None, None, opt)
+    model[0].requires_grad_(False)
+    learner._reset_opt(0.01, norm_weight_decay=0)
+    for p in model.parameters():
+        p.grad = torch.ones_like(p)
+    opt.step()
+    assert model[0].weight not in opt.state
+    assert "exp_avg" in opt.state[model[3].weight]
+    assert "momentum_buffer" in opt.state[model[2].weight]
+    assert opt.param_groups[0]["weight_decay"] == 0
+
+
+def test_schedulefree_trainer(tmp_path):
+    model = nn.Sequential(nn.BatchNorm1d(2), nn.Linear(2, 2))
+    loader = [(torch.eye(2), torch.arange(2))] * 2
+    opt = create_optimizer(model, Namespace(opt="schedulefree", lr=0.01, weight_decay=0))
+    path = tmp_path / "model.pth"
+    learner = ClassificationTrainer(model, loader, loader, nn.CrossEntropyLoss(), opt, output_file=str(path))
+    learner.fit_n_epochs(2, 0.01, bn_update_steps=1)
+    assert learner.scheduler is None
+    assert opt.param_groups[0]["step"] == 4
+    assert not opt.param_groups[0]["train_mode"]
+    assert model[0].num_batches_tracked == 6
+    saved = torch.load(path, weights_only=True)
+    assert saved["model"]["0.num_batches_tracked"] == 3 * saved["epoch"]

@@ -24,11 +24,13 @@ invalid values and unsupported limits are rejected before training.
 | `test_split` | Optional held-out ImageFolder path; hashed only, never decoded or used for training/selection |
 
 Recipe keys: `data_path`, `arch`, `device`, `seed`, `epochs`, `lr`, `batch_size`,
-`workers`, `grad_acc`, `opt`, `sched`, `weight_decay`, `norm_wd`, `label_smoothing`,
+`workers`, `grad_acc`, `opt`, `sched`, `warmup_steps`, `bn_update_steps`, `weight_decay`, `norm_wd`, `label_smoothing`,
 `mixup_alpha`, `amp`, `train_crop_size`, `val_resize_size`, `val_crop_size`,
 `random_erase`, `wb`, `name`. Models use the classification catalog; preprocessing
 uses the existing Imagenette RGB/augment/crop/normalize recipe. Epochs are the only
 budget. Schedulers: `cosine` or `onecycle` (`div_factor=100`, `pct_start=0.1`; ten updates rejected).
+With `"opt": "schedulefree"`, [schedule-free AdamW](../reference/optim.md#holocron.optim.AdamWScheduleFree)
+ignores `sched`. Use `warmup_steps` for linear warmup and `bn_update_steps` to limit BatchNorm refresh batches.
 W&B needs optional training dependencies. Seed covers Python, NumPy and PyTorch;
 identical bits across runtimes are not promised.
 

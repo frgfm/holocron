@@ -16,7 +16,7 @@ from torch import nn
 from torch.optim import SGD, AdamW, Optimizer, RAdam
 from torch.utils.data import DataLoader, Dataset, RandomSampler, SequentialSampler
 
-from holocron.optim import AdaBelief, AdamP, Adan, AdEMAMix
+from holocron.optim import AdaBelief, AdamP, AdamWScheduleFree, Adan, AdEMAMix, Lion, Muon, MuSGD
 from holocron.trainer import Trainer
 from holocron.trainer.utils import resolve_device
 
@@ -28,6 +28,10 @@ OPTIMIZERS = {
     "adabelief": AdaBelief,
     "ademamix": AdEMAMix,
     "adan": Adan,
+    "lion": Lion,
+    "muon": Muon,
+    "musgd": MuSGD,
+    "schedulefree": AdamWScheduleFree,
 }
 
 
@@ -73,6 +77,9 @@ def run_training(
         )
         return
 
+    if getattr(args, "opt", None) == "schedulefree":
+        scheduler_kwargs["bn_update_steps"] = args.bn_update_steps
+        config.update(scheduler=None, warmup_steps=args.warmup_steps, bn_update_steps=args.bn_update_steps)
     run = None
     if args.wb:
         import wandb  # noqa: PLC0415
@@ -115,18 +122,29 @@ def create_optimizer(model: nn.Module, args: Namespace) -> Optimizer:
     """
     if args.opt not in OPTIMIZERS:
         raise ValueError(f"Unknown optimizer: {args.opt}")
+    if args.opt != "schedulefree" and getattr(args, "warmup_steps", 0):
+        raise ValueError("--warmup-steps requires --opt schedulefree")
     options = {}
-    if args.opt == "sgd":
+    if args.opt in {"sgd", "musgd"}:
         options["momentum"] = getattr(args, "momentum", 0.9)
-    elif args.opt not in {"adamw", "adan"}:
+    elif args.opt in {"radam", "adamp", "adabelief", "ademamix"}:
         options.update(betas=(0.95, 0.99, 0.9999) if args.opt == "ademamix" else (0.95, 0.99), eps=1e-6)
+    elif args.opt == "schedulefree":
+        options["warmup_steps"] = getattr(args, "warmup_steps", 0)
     if getattr(args, "opt_fused", False):
         if args.opt not in {"adamp", "adamw", "sgd"}:
             raise ValueError(f"--opt-fused is unavailable for {args.opt}")
         options["mps_fused" if args.opt == "adamp" else "fused"] = True
-    return OPTIMIZERS[args.opt](
-        [p for p in model.parameters() if p.requires_grad], args.lr, weight_decay=args.weight_decay, **options
-    )
+    params = [p for p in model.parameters() if p.requires_grad]
+    if args.opt == "muon":
+        # Reserve input and output weights and embeddings for AdamW.
+        weights = [p for p in model.parameters() if p.ndim >= 2]
+        fallback = {*weights[:1], *weights[-1:], *(m.weight for m in model.modules() if isinstance(m, nn.Embedding))}
+        params = [
+            {"params": [p for p in params if p not in fallback]},
+            {"params": [p for p in params if p in fallback], "use_muon": False},
+        ]
+    return OPTIMIZERS[args.opt](params, args.lr, weight_decay=args.weight_decay, **options)
 
 
 def create_loader(dataset: Dataset, args: Namespace, *, training: bool, **kwargs: Any) -> DataLoader:
@@ -151,9 +169,30 @@ def add_loading_args(parser: ArgumentParser) -> None:
     group = parser.add_argument_group("Hardware")
     group.add_argument("--device", default="auto", help="auto, cpu, cuda, cuda:N, mps, or a legacy CUDA index")
     group.add_argument("--amp", help="Use Automatic Mixed Precision", action=BooleanOptionalAction, default=False)
-    group.add_argument("--opt-fused", action="store_true", help="Use AdamP Metal fusion or PyTorch fused AdamW/SGD")
     group = parser.add_argument_group("Data loading")
     group.add_argument("-b", "--batch-size", default=32, type=int, help="batch size")
     group.add_argument(
         "-j", "--workers", default=min(os.cpu_count(), 16), type=int, help="number of data loading workers"
     )
+
+
+def add_optimization_args(parser: ArgumentParser, lr: float = 1e-3):
+    """Add common optimizer settings.
+
+    Returns:
+        The argument group for task-specific options.
+    """
+    group = parser.add_argument_group("Optimization")
+    group.add_argument("--epochs", default=20, type=int, help="number of epochs")
+    group.add_argument("--lr", default=lr, type=float, help="initial learning rate")
+    group.add_argument("--freeze-until", help="last layer to freeze")
+    group.add_argument("--grad-acc", default=1, type=int, help="batches per optimizer update")
+    group.add_argument("--opt", default="adamp", choices=OPTIMIZERS, help="optimizer")
+    group.add_argument("--opt-fused", action="store_true", help="Use AdamP Metal fusion or PyTorch fused AdamW/SGD")
+    group.add_argument("--momentum", default=0.9, type=float, help="SGD or MuSGD momentum")
+    group.add_argument("--sched", default="onecycle", choices=("onecycle", "cosine"), help="ignored by schedulefree")
+    group.add_argument("--warmup-steps", type=int, default=0, help="linear warmup updates for schedulefree")
+    group.add_argument("--bn-update-steps", type=int, default=50, help="BatchNorm refresh batches for schedulefree")
+    group.add_argument("--wd", "--weight-decay", default=0, type=float, help="weight decay", dest="weight_decay")
+    group.add_argument("--norm-wd", type=float, help="weight decay of norm parameters")
+    return group

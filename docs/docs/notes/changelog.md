@@ -4,6 +4,7 @@
 
 ### Compatibility
 
+- Remove the experimental `Scout` wrapper. Use `Lookahead` for fixed-rate synchronization.
 - Support PyTorch 2.16. Built-in and Hugging Face checkpoints saved in the format used before PyTorch 1.6 still load, and only tensors are accepted. The `coreml` extra requires PyTorch older than 2.16, because coremltools needs the removed `torch.jit.trace`.
 - Trainer checkpoints now use the current PyTorch format. PyTorch 2.16 cannot resume from older ones: load them with an earlier version and save them again with `torch.save`.
 - Require Pillow 13 or newer for its security fixes, and drop the `fastprogress` dependency.
@@ -11,6 +12,7 @@
 
 ### New features
 
+- Add convolution-aware Muon, MuSGD, Lion and schedule-free AdamW to the optimizers and reference scripts.
 - Add a model catalog: `list_models`, `get_model`, `get_model_info` and `list_checkpoints`.
 - Build a checkpoint's preprocessing in one call with `checkpoint.transforms()`.
 - Export `model_from_hf_hub` from `holocron.models`.
@@ -27,8 +29,7 @@
 - Batch adaptive updates, keep LARS and LAMB norm ratios on the device, and apply LARS clipping before momentum. Lookahead now shares the base optimizer's parameter groups with schedulers and mixed precision.
 - Trainer: restore the full training state after `find_lr`, reject invalid losses in `check_setup` before updating weights, and restore the loss reduction after `plot_top_losses` fails.
 - Trainer: let BatchNorm statistics update again after unfreezing.
-- Lookahead and Scout: save and restore complete checkpoints.
-- Scout: support parameter groups added later and weights that do not change.
+- Lookahead: save and restore complete checkpoints.
 
 ### Performance and typing
 
