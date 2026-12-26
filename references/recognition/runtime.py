@@ -495,6 +495,16 @@ def ink(image, *, scan=False):
     return np.frombuffer(data, np.uint8).reshape(-1, width)
 
 
+def sign_ink(a, field=False, minimum=0):
+    # Estimate background polarity from the top and bottom edges.
+    lo, mid, hi = np.percentile(a, [2, 50, 98] if field else [7, 50, 93])
+    if hi - lo < minimum:
+        return None
+    light = mid + 3 * a[[0, 1, -2, -1]].mean() < 2 * (lo + hi)
+    ink = a - lo if light else hi - a
+    return np.clip(ink * (255 / max(1, hi - lo)), 0, 255).astype(np.uint8)
+
+
 def fit(coverage, scale=1.0, occupancy=0.86, shift=0.0, slope=0.0, margin=4, minimum=4):
     h, w = coverage.shape
     sy = 32 * occupancy / h
@@ -792,11 +802,7 @@ class CompactOCR:
                 inset = quad.mean(0) + np.array([-x - y, x - y, x + y, y - x])
                 span = round(40 * stretch * np.linalg.norm(x) / np.linalg.norm(y))
                 a = rectified_strip(gray, inset, (max(76, span), 40))
-                lo, mid, hi = np.percentile(a, [2, 50, 98] if self.field else [7, 50, 93])
-                light = mid + 3 * a[[0, 1, -2, -1]].mean() < 2 * (lo + hi)
-                ink = a - lo if light else hi - a
-                pixels = np.clip(ink * (255 / max(1, hi - lo)), 0, 255).astype(np.uint8)
-                crops.append((pixels, inset))
+                crops.append((sign_ink(a, self.field), inset))
         if not self.field:
             crops = [(a, q) for a, q, _ in orient(crops, lambda x: self._run("direction", images=x)[0], views=counts)]
         inputs = [(fit(b)[0], q) for a, q in crops for b in ((a, 255 - a) if self.field else (a,))]

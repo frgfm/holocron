@@ -209,7 +209,7 @@ Check plate letters and digits before copying. [iPhone export](../../apps/ios/RE
 
 ### Screens and signs
 
-Continue from [Fields and plates](#fields-and-plates). Train on detected words whose four corners match the label. Replay documents to retain print accuracy.
+Use [Fields and plates](#fields-and-plates) or a refined checkpoint. Regenerate signs to train on word pairs.
 
 ```sh
 "${render[@]}" --layouts panel labels dispatch columns register graphics screen equipment \

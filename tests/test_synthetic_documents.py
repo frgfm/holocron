@@ -18,6 +18,7 @@ from references.recognition.ocr import DocumentOCR, ReceiptReader
 from references.recognition.runtime import CompactOCR, rectified_strip
 from references.recognition.synth_ocr import training_records
 from synthetic.documents import __main__ as exporter
+from synthetic.documents import lines
 from synthetic.documents.audit import audit, check_geometry, check_text
 from synthetic.documents.capture import annotations, capture
 from synthetic.documents.corpus import Corpus, document
@@ -223,13 +224,24 @@ def test_price_endings():
     assert 200 < sum(p.endswith((".00", ",00")) for p in prices) < 400
 
 
+def test_sign_neighbors():
+    a = np.array([[0, 0], [20, 0], [20, 20], [0, 20]])
+    words = [a, a * [0.25, 0.7] + [21, 3], a + 24]
+    merged = a * [1.2, 1] + [1, 0]
+    for crops, pair in [([], a * [1.3, 1]), ([merged], merged)]:
+        boxes, _ = lines._sign_boxes(words, [0, 1, 0], crops)
+        assert np.allclose(boxes, [*words, pair])
+
+
 def _check_mixed(base, train, fonts, held, engine):
     root = base.parents[1]
-    scenes, target, bundle = root / "scenes", root / "mixed", root / "cpu"
+    scenes, target, bundle, words = root / "scenes", root / "mixed", root / "cpu", root / "words"
     render = [f"--font-dir={fonts}", f"--held-out={held}", "--renderers=rust"]
     layouts = ["labels", "margin", "plates", "screen", "graphics", "vehicle", "equipment", "signs", "panel"]
     args = [*render, f"--pages={len(layouts)}", f"--output={scenes}", "--layouts", *layouts]
-    exporter.main(exporter.get_parser().parse_args(args))
+    words.write_text("café", encoding="utf-8")
+    exporter.main(exporter.get_parser().parse_args([*args, "--sign-words", str(words), str(words)]))
+    assert Corpus(scenes / "pages.jsonl").recipe["vocabulary"] == [["café"]] * 2
     assert audit(scenes / "pages.jsonl")["sources"] == len(layouts)
     common = [f"--documents={train}", f"--scenes={scenes / 'pages.jsonl'}", "--threads=1"]
     steps = [f"--font-dir={fonts}", "--detector-steps=2", "--direction-steps=2"]

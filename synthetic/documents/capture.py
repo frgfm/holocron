@@ -39,7 +39,11 @@ def capture(image, mode, seed, *, threads=4, signs=False):
         if signs:
             # Foreshortening and converging baselines on a shop front.
             dest[:, 0] += (src[:, 1] - height / 2) * rng.uniform(-0.12, 0.12)
-            dest[[0, 3] if rng.random() < 0.5 else [1, 2], 1] += rng.uniform(0, 0.34) * np.array([height, -height])
+            dest[[0, 3] if rng.random() < 0.5 else [1, 2], 1] += rng.uniform(0, 0.28) * np.array([height, -height])
+            # Seen from below, storefronts have steep baselines but nearly vertical sides.
+            if rng.random() < 0.40:
+                dest[:, 0] *= rng.uniform(0.46, 1.15)
+                dest[:, 1] += (dest[:, 0] - dest[:, 0].mean()) * rng.uniform(-0.64, 0.64)
     dest -= dest.mean(0)
     dest *= np.min((np.asarray(size) * 0.49) / np.abs(dest).max(0))
     dest += np.asarray(size) / 2
@@ -49,7 +53,7 @@ def capture(image, mode, seed, *, threads=4, signs=False):
     warped = native.warp(altered, image.size, size, inverse(matrix).ravel().tolist(), paper, True, threads)
     blur = rng.uniform(0.25, 0.85) if mode == "copy" else rng.uniform(0.12, 0.62)
     if signs and photo:
-        blur = rng.uniform(0.15, 1.45)
+        blur = rng.uniform(0.24, 1.15)
     pixels = native.blur(warped, size, blur, 2, threads)
     del altered, warped
     if mode == "copy":
@@ -67,7 +71,7 @@ def capture(image, mode, seed, *, threads=4, signs=False):
     if signs and photo:
         # Light spills beyond backlit letters. Moving reflections can also
         # cross a sign without sharing its perspective or illumination.
-        contrast = rng.uniform(0.65, 1.5)
+        contrast = rng.uniform(0.7, 1.65)
         light *= rng.uniform(1, 1.35)
         noise = rng.uniform(0.8, 6)
         radius = rng.uniform(2, 6)
@@ -80,7 +84,7 @@ def capture(image, mode, seed, *, threads=4, signs=False):
         else:
             b = np.frombuffer(native.blur(pixels, size, radius, 2, threads), np.uint8)
         exposed = a.astype(np.float32)
-        exposed += (exposed - b) * rng.uniform(-0.5, 0.46)
+        exposed += (exposed - b) * rng.uniform(-0.46, 0.62)
         if rng.random() < 0.4:
             # Flares and shadows on glass signs need smooth transitions.
             grid = rng.integers(256, size=(rng.integers(2, 14), rng.integers(3, 25)), dtype=np.uint8)

@@ -7,6 +7,7 @@
 
 import hashlib
 from contextlib import nullcontext
+from functools import partial
 
 from .capture import CAPTURES, _corners, _project, annotations, capture
 from .layout import ALL_LAYOUTS, LAYOUTS, SCENES, compose
@@ -26,6 +27,7 @@ def variants(
     languages=("en", "fr"),
     detail="word",
     threads=4,
+    vocabulary=(),
 ):
     """Yield (PIL image, annotations) pairs, independent of iteration order and shard boundaries.
 
@@ -51,11 +53,12 @@ def variants(
     ]:
         if not chosen or len(set(chosen)) != len(chosen) or set(chosen) - set(available):
             raise ValueError(f"expected unique choices from {available}")
+    render_scene = partial(scene, vocabulary=vocabulary)
     with browser() if set(renderers).intersection(BROWSER_RENDERERS) else nullcontext() as session:
         for index in range(seed, seed + count):
             layout = layouts[index % len(layouts)]
             lang = languages[index // len(layouts) % len(languages)]
-            planner = receipt if layout in {"receipt", "register"} else scene if layout in SCENES else compose
+            planner = receipt if layout in {"receipt", "register"} else render_scene if layout in SCENES else compose
             plan = planner(records, index, layout, lang)
             fields = (
                 {s.kind: s.text for s in plan.slots if s.kind in {"company", "date", "total"}}
