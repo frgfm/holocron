@@ -6,15 +6,14 @@
 from collections import OrderedDict
 from collections.abc import Callable
 from enum import Enum
-from typing import Any, cast
+from typing import Any
 
-import torch
-from torch import Tensor, nn
+from torch import nn
 
 from holocron.nn import GlobalAvgPool2d, init
 
 from ..checkpoints import Checkpoint, _handle_legacy_pretrained
-from ..utils import _checkpoint, _configure_model, _imagenette_recipe, conv_sequence, fuse_conv_bn
+from ..utils import _check_eval, _checkpoint, _configure_model, _imagenette_recipe, _RepBranches, conv_sequence
 
 __all__ = [
     "MobileOne",
@@ -29,8 +28,8 @@ __all__ = [
 ]
 
 
-class DepthConvBlock(nn.ModuleList):
-    """Implements a reparametrizeable depth-wise convolutional block"""
+class DepthConvBlock(_RepBranches):
+    """Implements a reparameterizable depth-wise convolutional block"""
 
     def __init__(
         self,
@@ -43,62 +42,25 @@ class DepthConvBlock(nn.ModuleList):
             norm_layer = nn.BatchNorm2d
 
         layers = [norm_layer(channels)] if stride == 1 else []
-        layers.append(
-            nn.Sequential(
-                *conv_sequence(channels, channels, kernel_size=1, stride=stride, norm_layer=norm_layer, groups=channels)
-            ),
-        )
         layers.extend([
             nn.Sequential(
                 *conv_sequence(
                     channels,
                     channels,
-                    kernel_size=3,
-                    padding=1,
+                    kernel_size=k,
+                    padding=k // 2,
                     stride=stride,
                     norm_layer=norm_layer,
                     groups=channels,
                 )
             )
-            for _ in range(num_blocks)
+            for k in [1, *([3] * num_blocks)]
         ])
         super().__init__(layers)
 
-    def forward(self, x: Tensor) -> Tensor:
-        return sum(mod(x) for mod in self)
 
-    def reparametrize(self) -> nn.Conv2d:
-        chans = cast(nn.Sequential, self[1])[0].in_channels
-        # Fuse the conv & BN
-        conv = nn.Conv2d(
-            chans, chans, 3, padding=1, bias=True, stride=cast(nn.Sequential, self[1])[0].stride, groups=chans
-        ).to(cast(nn.Sequential, self[1])[0].weight.data.device)
-        conv.weight.data.zero_()
-        conv.bias.data.zero_()  # type: ignore[union-attr]
-        bn_idx, conv1_idx, branch_idx = (None, 0, 1) if isinstance(self[0], nn.Sequential) else (0, 1, 2)
-        # BN branch
-        if isinstance(bn_idx, int):
-            bn = self[bn_idx]
-            scale_factor = bn.weight.data / torch.sqrt(bn.running_var + bn.eps)
-            conv.bias.data += bn.bias.data - scale_factor * bn.running_mean  # type: ignore[union-attr]
-            conv.weight.data[..., 1, 1] += scale_factor.unsqueeze(1)
-
-        # Conv 1x1 branch
-        k, b = fuse_conv_bn(cast(nn.Sequential, self[conv1_idx])[0], cast(nn.Sequential, self[conv1_idx])[1])
-        conv.bias.data += b  # type: ignore[union-attr]
-        conv.weight.data[..., 1:2, 1:2] += k
-
-        # Conv 3x3 branches
-        for mod_idx in range(branch_idx, len(self)):
-            k, b = fuse_conv_bn(cast(nn.Sequential, self[mod_idx])[0], cast(nn.Sequential, self[mod_idx])[1])
-            conv.bias.data += b  # type: ignore[union-attr]
-            conv.weight.data += k
-
-        return conv
-
-
-class PointConvBlock(nn.ModuleList):
-    """Implements a reparametrizeable point-wise convolutional block"""
+class PointConvBlock(_RepBranches):
+    """Implements a reparameterizable point-wise convolutional block"""
 
     def __init__(
         self,
@@ -116,36 +78,6 @@ class PointConvBlock(nn.ModuleList):
         ])
         super().__init__(layers)
 
-    def forward(self, x: Tensor) -> Tensor:
-        return sum(mod(x) for mod in self)
-
-    def reparametrize(self) -> nn.Conv2d:
-        seq_idx = 1 if not isinstance(self[0], nn.Sequential) else 0
-        in_chans, out_chans = (
-            cast(nn.Sequential, self[seq_idx])[0].in_channels,
-            cast(nn.Sequential, self[seq_idx])[0].out_channels,
-        )
-        # Fuse the conv & BN
-        conv = nn.Conv2d(in_chans, out_chans, 1, bias=True).to(cast(nn.Sequential, self[seq_idx])[0].weight.data.device)
-        conv.weight.data.zero_()
-        conv.bias.data.zero_()  # type: ignore[union-attr]
-        bn_idx, branch_idx = (None, 0) if isinstance(self[0], nn.Sequential) else (0, 1)
-        # BN branch
-        if isinstance(bn_idx, int):
-            bn = self[bn_idx]
-            scale_factor = bn.weight.data / torch.sqrt(bn.running_var + bn.eps)
-            conv.bias.data += bn.bias.data - scale_factor * bn.running_mean  # type: ignore[union-attr]
-            for chan_idx in range(conv.weight.data.shape[0]):
-                conv.weight.data[chan_idx, chan_idx] += scale_factor[chan_idx]
-
-        # Conv branches
-        for mod_idx in range(branch_idx, len(self)):
-            k, b = fuse_conv_bn(cast(nn.Sequential, self[mod_idx])[0], cast(nn.Sequential, self[mod_idx])[1])
-            conv.bias.data += b  # type: ignore[union-attr]
-            conv.weight.data += k
-
-        return conv
-
 
 class MobileOneBlock(nn.Sequential):
     """Implements the bottleneck block of MobileOne"""
@@ -159,8 +91,6 @@ class MobileOneBlock(nn.Sequential):
         act_layer: nn.Module | None = None,
         norm_layer: Callable[[int], nn.Module] | None = None,
     ) -> None:
-        super().__init__()
-
         if norm_layer is None:
             norm_layer = nn.BatchNorm2d
         if act_layer is None:
@@ -175,8 +105,9 @@ class MobileOneBlock(nn.Sequential):
 
     def reparametrize(self) -> None:
         """Reparametrize the depth-wise & point-wise blocks"""
-        self[0] = self[0].reparametrize()
-        self[2] = self[2].reparametrize()
+        if isinstance(self[0], DepthConvBlock):
+            self[0] = self[0].reparametrize()
+            self[2] = self[2].reparametrize()
 
 
 class MobileOne(nn.Sequential):
@@ -228,11 +159,9 @@ class MobileOne(nn.Sequential):
 
     def reparametrize(self) -> None:
         """Reparametrize the block by fusing convolutions and BN in each branch, then fusing all branches"""
-        self.features: nn.Sequential
-        # Stem
-        self.features[0].reparametrize()
-        for stage in self.features[1:]:
-            for block in stage:
+        _check_eval(self)
+        for block in self.modules():
+            if isinstance(block, MobileOneBlock):
                 block.reparametrize()
 
 
@@ -273,7 +202,7 @@ def mobileone_s0(
     ["An Improved One millisecond Mobile Backbone"](https://arxiv.org/pdf/2206.04040.pdf)
 
     Args:
-        pretrained: If True, returns a model pre-trained on ImageNet
+        pretrained: If True, returns a model pre-trained on Imagenette
         checkpoint: If specified, the model's parameters will be set to the checkpoint's values
         progress: If True, displays a progress bar of the download to stderr
         kwargs: keyword args of [`MobileOne`][holocron.models.MobileOne]
@@ -289,7 +218,7 @@ def mobileone_s0(
     checkpoint = _handle_legacy_pretrained(
         pretrained,
         checkpoint,
-        MobileOne_S0_Checkpoint.DEFAULT,  # type: ignore[arg-type]
+        MobileOne_S0_Checkpoint.DEFAULT.value,
     )
     return _mobileone(checkpoint, progress, [0.75, 1.0, 1.0, 2.0], 4, **kwargs)
 
@@ -319,7 +248,7 @@ def mobileone_s1(
     ["An Improved One millisecond Mobile Backbone"](https://arxiv.org/pdf/2206.04040.pdf)
 
     Args:
-        pretrained: If True, returns a model pre-trained on ImageNet
+        pretrained: If True, returns a model pre-trained on Imagenette
         checkpoint: If specified, the model's parameters will be set to the checkpoint's values
         progress: If True, displays a progress bar of the download to stderr
         kwargs: keyword args of [`MobileOne`][holocron.models.MobileOne]
@@ -335,7 +264,7 @@ def mobileone_s1(
     checkpoint = _handle_legacy_pretrained(
         pretrained,
         checkpoint,
-        MobileOne_S1_Checkpoint.DEFAULT,  # type: ignore[arg-type]
+        MobileOne_S1_Checkpoint.DEFAULT.value,
     )
     return _mobileone(checkpoint, progress, [1.5, 1.5, 2.0, 2.5], 1, **kwargs)
 
@@ -365,7 +294,7 @@ def mobileone_s2(
     ["An Improved One millisecond Mobile Backbone"](https://arxiv.org/pdf/2206.04040.pdf)
 
     Args:
-        pretrained: If True, returns a model pre-trained on ImageNet
+        pretrained: If True, returns a model pre-trained on Imagenette
         checkpoint: If specified, the model's parameters will be set to the checkpoint's values
         progress: If True, displays a progress bar of the download to stderr
         kwargs: keyword args of [`MobileOne`][holocron.models.classification.mobileone.MobileOne]
@@ -381,7 +310,7 @@ def mobileone_s2(
     checkpoint = _handle_legacy_pretrained(
         pretrained,
         checkpoint,
-        MobileOne_S2_Checkpoint.DEFAULT,  # type: ignore[arg-type]
+        MobileOne_S2_Checkpoint.DEFAULT.value,
     )
     return _mobileone(checkpoint, progress, [1.5, 2.0, 2.5, 4.0], 1, **kwargs)
 
@@ -411,7 +340,7 @@ def mobileone_s3(
     ["An Improved One millisecond Mobile Backbone"](https://arxiv.org/pdf/2206.04040.pdf)
 
     Args:
-        pretrained: If True, returns a model pre-trained on ImageNet
+        pretrained: If True, returns a model pre-trained on Imagenette
         checkpoint: If specified, the model's parameters will be set to the checkpoint's values
         progress: If True, displays a progress bar of the download to stderr
         kwargs: keyword args of [`MobileOne`][holocron.models.classification.mobileone.MobileOne]
@@ -427,6 +356,6 @@ def mobileone_s3(
     checkpoint = _handle_legacy_pretrained(
         pretrained,
         checkpoint,
-        MobileOne_S3_Checkpoint.DEFAULT,  # type: ignore[arg-type]
+        MobileOne_S3_Checkpoint.DEFAULT.value,
     )
     return _mobileone(checkpoint, progress, [2.0, 2.5, 3.0, 4.0], 1, **kwargs)

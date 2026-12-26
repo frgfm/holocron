@@ -166,7 +166,10 @@ def test_onnx_verification_catches_frozen_image(arch, tmp_path):
 def test_onnx_repeated_export(arch, tmp_path):
     model = models.get_model(arch, num_classes=3).eval()
     export_model(model, torch.rand(1, 3, 64, 64), tmp_path / "model.onnx")
+    assert any(isinstance(m, nn.BatchNorm2d) for m in model.modules())
     model.reparametrize()
+    graph = onnx.load(tmp_path / "model.onnx").graph
+    assert sum(n.op_type == "Conv" for n in graph.node) == sum(isinstance(m, nn.Conv2d) for m in model.modules())
     export_model(model, torch.rand(1, 3, 64, 96), tmp_path / "model.onnx")
     export_model(model, torch.rand(1, 3, 64, 64), tmp_path / "model.onnx")
 

@@ -98,7 +98,7 @@ An architecture may be available without pretrained weights. See the
 for classification datasets, metrics and weight compatibility, and the
 [support status](https://docs.fgfm.dev/holocron/reference/models/models/#support-status)
 for other tasks. Most classification checkpoints target Imagenette (10 classes);
-selected ReXNet variants also provide ImageNet-1K weights (1,000 classes).
+RepViT and selected ReXNet variants also provide ImageNet-1K weights (1,000 classes).
 
 Use the checkpoint's preprocessing and category metadata, as shown above.
 A matching model name does not make torchvision or `timm` weights compatible.
@@ -130,7 +130,7 @@ This needs a clone of the repository, uv and stable Rust, which builds one of it
 
 `PolyLoss` expects raw logits and either `torch.int64` class indices or soft
 class probabilities. See the [loss input guide and runnable example](https://docs.fgfm.dev/holocron/reference/nn/#loss-functions)
-for tensor shapes, target types and the current `ignore_index` limitations.
+for tensor shapes, target types and `ignore_index` behavior.
 
 
 ## Installation
@@ -167,7 +167,7 @@ pip install -e Holocron/.
 - Attention: [SAM](https://arxiv.org/abs/1807.06521), [LambdaLayer](https://openreview.net/forum?id=xTJEN-ggl1b), [TripletAttention](https://arxiv.org/abs/2010.03045)
 
 ### Models for vision tasks
-- Image Classification: [Res2Net](https://arxiv.org/abs/1904.01169) (based on the great [implementation](https://github.com/rwightman/pytorch-image-models/blob/master/timm/models/res2net.py) from Ross Wightman), [Darknet-24](https://pjreddie.com/media/files/papers/yolo_1.pdf), [Darknet-19](https://pjreddie.com/media/files/papers/YOLO9000.pdf), [Darknet-53](https://pjreddie.com/media/files/papers/YOLOv3.pdf), [CSPDarknet-53](<https://arxiv.org/abs/1911.11929>), [ResNet](https://arxiv.org/abs/1512.03385), [ResNeXt](https://arxiv.org/abs/1611.05431), [TridentNet](https://arxiv.org/abs/1901.01892), [PyConvResNet](https://arxiv.org/abs/2006.11538), [ReXNet](https://arxiv.org/abs/2007.00992), [SKNet](https://arxiv.org/abs/1903.06586), [RepVGG](https://arxiv.org/abs/2101.03697), [ConvNeXt](https://arxiv.org/abs/2201.03545), [MobileOne](https://arxiv.org/abs/2206.04040).
+- Image Classification: [Res2Net](https://arxiv.org/abs/1904.01169) (based on the great [implementation](https://github.com/rwightman/pytorch-image-models/blob/master/timm/models/res2net.py) from Ross Wightman), [Darknet-24](https://pjreddie.com/media/files/papers/yolo_1.pdf), [Darknet-19](https://pjreddie.com/media/files/papers/YOLO9000.pdf), [Darknet-53](https://pjreddie.com/media/files/papers/YOLOv3.pdf), [CSPDarknet-53](<https://arxiv.org/abs/1911.11929>), [ResNet](https://arxiv.org/abs/1512.03385), [ResNeXt](https://arxiv.org/abs/1611.05431), [TridentNet](https://arxiv.org/abs/1901.01892), [PyConvResNet](https://arxiv.org/abs/2006.11538), [ReXNet](https://arxiv.org/abs/2007.00992), [SKNet](https://arxiv.org/abs/1903.06586), [RepVGG](https://arxiv.org/abs/2101.03697), [ConvNeXt](https://arxiv.org/abs/2201.03545), [MobileOne](https://arxiv.org/abs/2206.04040), [RepViT](https://arxiv.org/abs/2307.09283).
 - Object Detection: [YOLOv1](https://pjreddie.com/media/files/papers/yolo_1.pdf), [YOLOv2](https://pjreddie.com/media/files/papers/YOLO9000.pdf), [YOLOv4](https://arxiv.org/abs/2004.10934)
 - Semantic Segmentation: [U-Net](https://arxiv.org/abs/1505.04597), [UNet++](https://arxiv.org/abs/1807.10165), [UNet3+](https://arxiv.org/abs/2004.08790)
 
@@ -237,7 +237,7 @@ Pareto-optimal Imagenette checkpoints for accuracy and latency, on CPU or GPU:
 | `rexnet2_2x` | 95.44% | 16.7M | 43.8 | 8.6 |
 
 Median batch-1 latency per architecture at 224×224 on an Apple M3 Pro (one CPU thread, or its GPU via MPS), PyTorch 2.13.
-See the [checkpoint table](https://docs.fgfm.dev/holocron/reference/models/models/#available-checkpoints) for all 31 checkpoints
+See the [checkpoint table](https://docs.fgfm.dev/holocron/reference/models/models/#available-checkpoints) for the available checkpoints
 and the [measurement guide](https://docs.fgfm.dev/holocron/reference/models/models/#local-inference-measurements) to reproduce on your hardware:
 
 ```bash

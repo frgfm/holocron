@@ -564,6 +564,22 @@ def test_classification_trainer_few_classes():
     assert learner.evaluate()["acc5"] == 0
 
 
+@pytest.mark.parametrize("binary", [False, True])
+def test_validation_partial_batch(binary):
+    cls = trainer.BinaryClassificationTrainer if binary else trainer.ClassificationTrainer
+    model = nn.Linear(1, 1 if binary else 2)
+    criterion = (
+        nn.BCEWithLogitsLoss() if binary else nn.CrossEntropyLoss(weight=torch.tensor([1.0, 0.0]), label_smoothing=0.1)
+    )
+    learner = cls(model, None, None, criterion, torch.optim.SGD(model.parameters()))
+    x = torch.arange(3.0).view(-1, 1)
+    y = torch.tensor([[1.0], [1.0], [0.0]]) if binary else torch.tensor([1, -100, 0])
+    expected = criterion(model(x), y).item()
+    for size in (1, 2, 3):
+        learner.val_loader = DataLoader(TensorDataset(x, y), batch_size=size)
+        assert learner.evaluate()["val_loss"] == pytest.approx(expected)
+
+
 def test_classification_validation_rejects_partial_nonfinite_loss():
     model = nn.Linear(1, 2)
     with torch.no_grad():

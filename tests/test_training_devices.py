@@ -157,6 +157,20 @@ def test_mixup_loader_works_with_spawn():
     assert not loader.pin_memory
 
 
+def test_classifier_transfer(monkeypatch):
+    from references.classification import train  # noqa: PLC0415
+
+    monkeypatch.setattr("holocron.models.utils.load_pretrained_params", lambda *_args, **_kwargs: None)
+    args = train.get_parser().parse_args([".", "--arch", "rexnet1_0x", "--pretrained"])
+    with torch.device("meta"):
+        model = train._classifier(args, train.IMAGENETTE.classes)
+        assert model.default_cfg.meta.categories == train.IMAGENETTE.classes
+        assert train._classifier(args, ["a", "b"]).head[-1].out_features == 2
+        args.test_only = True
+        with pytest.raises(ValueError, match="classes"):
+            train._classifier(args, ["a", "b"])
+
+
 def test_reference_optimizer_options():
     model = nn.Linear(1, 1)
     args = Namespace(opt="adan", lr=0.001, weight_decay=0)
@@ -229,7 +243,9 @@ def test_benchmark_cli_writes_real_results_and_rejects_overwrite(tmp_path, monke
     original_loader = train.create_loader
 
     def checked_loader(dataset, *args, **kwargs):
-        normalize = next(op for op in dataset.transform.transforms if isinstance(op, train.T.Compose))
+        normalize = kwargs.get("normalize") or next(
+            op for op in dataset.transform.transforms if isinstance(op, train.T.Compose)
+        )
         image = torch.arange(192, dtype=torch.float32).reshape(8, 8, 3).permute(2, 0, 1) / 255
         # Only deserialize the transform created by this test.
         actual = pickle.loads(pickle.dumps(normalize))(image)  # noqa: S301 # nosec B301

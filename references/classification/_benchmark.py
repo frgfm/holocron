@@ -191,20 +191,21 @@ def run_benchmark(args, train, *, trial=None):
 def _profile(learner, shape, result, amp):
     """Measure the selected model's fused deployment form."""
     device = learner.device
-    unfused = copy.deepcopy(learner.model).cpu().eval()
-    fused = copy.deepcopy(unfused)
+    fused = copy.deepcopy(learner.model).cpu().eval()
+    params = sum(p.numel() for p in fused.parameters())
+    macs = count_macs(fused, shape)
+    result["fusion_cpu_max_absolute_error"] = 0.0
+    result["macs"] = {"training": macs, "deployment": macs}
     if hasattr(fused, "reparametrize"):
-        fused.reparametrize()
-    with torch.inference_mode():
-        example = torch.randn(shape)
-        original_output, fused_output = unfused(example), fused(example)
-        torch.testing.assert_close(original_output, fused_output, atol=1e-4, rtol=1e-4)
-        result["fusion_cpu_max_absolute_error"] = (original_output - fused_output).abs().max().item()
-    result["parameters"] = {
-        "training": sum(parameter.numel() for parameter in unfused.parameters()),
-        "deployment": sum(parameter.numel() for parameter in fused.parameters()),
-    }
-    result["macs"] = {"training": count_macs(unfused, shape), "deployment": count_macs(fused, shape)}
+        with torch.no_grad():
+            example = torch.randn(shape)
+            expected = fused(example)
+            fused.reparametrize()
+            actual = fused(example)
+            torch.testing.assert_close(actual, expected, atol=1e-4, rtol=1e-4)
+            result["fusion_cpu_max_absolute_error"] = (actual - expected).abs().max().item()
+        result["macs"]["deployment"] = count_macs(fused, shape)
+    result["parameters"] = {"training": params, "deployment": sum(p.numel() for p in fused.parameters())}
     learner.model = fused.to(device)
     result["deployment_metrics"] = learner.evaluate()
     image = torch.randn(shape, device=device)

@@ -69,7 +69,7 @@ alternate runs with identical settings; run the baseline twice first to gauge no
 
 | Task | Architectures | Published checkpoints | Training | ONNX | Status |
 |---|---|---|---|---|---|
-| Classification | 15 families | Imagenette checkpoints with top-1/top-5 metrics; selected ReXNet ImageNet-1K checkpoints | [Reference script](https://github.com/frgfm/holocron/blob/main/references/classification/train.py) | [CPU inference parity](#onnx-export) tested for all factories | **Validated** |
+| Classification | 15 families | Imagenette checkpoints with top-1/top-5 metrics; RepViT and selected ReXNet ImageNet-1K checkpoints | [Reference script](https://github.com/frgfm/holocron/blob/main/references/classification/train.py) | [CPU inference parity](#onnx-export) tested for all factories | **Validated** |
 | Semantic segmentation | U-Net, U-Net++, UNet3+, [YOLO26 nano](segmentation/yolo26.md) | Only the legacy `unet_rexnet13` weights; dataset and metric are not documented | [Reference script](https://github.com/frgfm/holocron/blob/main/references/segmentation/train.py) | [CPU inference parity](#onnx-export) tested for all factories | **Unbenchmarked** on standard benchmarks; YOLO26 small-data learning checks available |
 | Object detection | YOLOv1, YOLOv2, YOLOv4, YOLO26 nano | None | [Reference script](https://github.com/frgfm/holocron/blob/main/references/detection/train.py) | [CPU inference parity](#onnx-export) tested for all factories | **Experimental**; [YOLOv4 learning check verified](#yolo-training-validation) |
 | [Character and line recognition](recognition.md) | Shared glyph CNN, BiGRU/CTC | Local training only | [Synthetic curriculum](https://github.com/frgfm/holocron/tree/main/references/recognition) | Not validated | **Experimental** on synthetic text |
@@ -122,10 +122,8 @@ Dynamic shapes and quantization remain future work. For Apple applications, see 
 For a custom architecture, call `export_model(model, images, path)` from
 `scripts.export_to_onnx.py` with an evaluation model on CPU and FP32 inputs. It accepts the same
 tensor or detection-list outputs as the built-in models and raises on incompatible export or
-runtime differences. The helper puts the model in evaluation mode; it leaves its inference
-branches intact, so the same model can be exported again. For a smaller deployment graph,
-optionally call the architecture's `reparametrize()` or `fuse()` method first. YOLO26 detection
-uses its independent `to_deploy()` copy automatically.
+runtime differences. ONNX and Core ML automatically fold MobileOne, RepVGG and RepViT
+branches on an evaluation copy. ONNX also uses YOLO26 detection's independent `to_deploy()` copy.
 CI discovers vision factories through `list_models()` and exercises every factory with three
 classes and fixed inputs (64 pixels, or 448 for YOLOv1). Fixtures with nearly constant outputs
 get up to two blank/random BatchNorm calibration batches. Each fixture must respond to its input
@@ -256,14 +254,14 @@ The output represents the classification scores for each output classes.
 ### Available checkpoints
 
 Most classification checkpoints were trained on [Imagenette](https://github.com/fastai/imagenette),
-a ten-class subset of ImageNet. Selected ReXNet variants also provide ImageNet-1K
+a ten-class subset of ImageNet. RepViT and selected ReXNet variants also provide ImageNet-1K
 weights with 1,000 output classes. Choose a checkpoint by its dataset, not just
 its architecture name. Accuracy values from these two datasets are not comparable.
 
 Pass a `Checkpoint` object, for example
 `rexnet1_0x(checkpoint=ReXNet1_0x_Checkpoint.IMAGENETTE.value)`, to select weights
-explicitly. For models with checkpoint enums, `pretrained=True`
-selects `DEFAULT.value`; it does not always select Imagenette. The checkpoint
+explicitly. Use `pretrained=True` for the default weights of each variant.
+RepViT uses the [authors’ ImageNet-1K checkpoints](classification/repvit.md#paper-evidence). The checkpoint
 defines the preprocessing (`checkpoint.transforms()`), output categories and evaluation metrics. See the
 [quick start](../../index.md#quick-start) for inference and the
 [transfer-learning guide](../../getting-started/classification.md) to replace the

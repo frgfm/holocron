@@ -168,7 +168,8 @@ def test_model_catalog():
     assert get_model_info("yolo26n_sem").task == "segmentation"
     assert get_model_info("unet_rexnet13").pretrained
     assert list_checkpoints("convnext_atto")[0].meta.arch == "convnext_atto"
-    assert list_checkpoints("unet_rexnet13") == list_checkpoints("repvit_m0_9") == ()
+    assert list_checkpoints("unet_rexnet13") == list_checkpoints("convnext_femto") == ()
+    assert list_checkpoints("repvit_m0_9")[0].meta.arch == "repvit_m0_9"
     with pytest.raises(ValueError, match="unknown task"):
         list_models(task="missing")
     with pytest.raises(ValueError, match="unknown model"):
@@ -193,10 +194,13 @@ def test_get_model(monkeypatch):
     with pytest.raises(ValueError, match="does not accept typed checkpoints"):
         get_model("darknet24", checkpoint=legacy)
 
-    model = get_model("resnet34", pretrained=True, progress=False)
-    checkpoint = list_checkpoints("resnet34")[0]
-    assert model.default_cfg is checkpoint
-    assert calls[-1] == (model, checkpoint.meta.url, {"progress": False})
+    with torch.device("meta"):
+        for name in ("resnet34", *(f"mobileone_s{i}" for i in range(4)), "rexnet2_2x"):
+            model = get_model(name, pretrained=True, progress=False)
+            checkpoint = list_checkpoints(name)[0]
+            assert model.default_cfg is checkpoint
+            assert calls[-1] == (model, checkpoint.meta.url, {"progress": False})
+        assert model.head[-1].out_features == 10
 
 
 @pytest.mark.parametrize(

@@ -4,8 +4,7 @@
 # See LICENSE or go to <https://www.apache.org/licenses/LICENSE-2.0> for full license details.
 
 from collections.abc import Callable
-from math import ceil, floor
-from typing import cast
+from math import floor
 
 import torch
 import torch.nn.functional as F
@@ -59,6 +58,28 @@ def nl_relu(x: Tensor, beta: float = 1.0, inplace: bool = False) -> Tensor:
     return torch.log(1 + beta * F.relu(x))
 
 
+def _accumulate(x: Tensor) -> Tensor:
+    return x.float() if x.dtype in {torch.float16, torch.bfloat16} else x
+
+
+def _target_logp(x: Tensor, target: Tensor, ignore_index: int) -> tuple[Tensor, Tensor, Tensor]:
+    if target.dtype != torch.long:
+        raise TypeError("target dtype is expected to be torch.int64")
+    if target.shape != x.shape[:1] + x.shape[2:]:
+        raise ValueError("invalid target shape")
+    valid = target != ignore_index
+    indices = target.masked_fill(~valid, 0)
+    logp = _accumulate(x).log_softmax(1).gather(1, indices.unsqueeze(1)).squeeze(1)
+    return logp, indices, valid
+
+
+def _reduce_loss(loss: Tensor, valid: Tensor, reduction: str) -> Tensor:
+    loss = loss.masked_fill(~valid, 0)
+    if reduction == "mean":
+        return loss.sum() / valid.sum().clamp_min(1)
+    return loss.sum() if reduction == "sum" else loss
+
+
 def focal_loss(
     x: Tensor,
     target: Tensor,
@@ -81,40 +102,14 @@ def focal_loss(
     Returns:
         loss reduced with `reduction` method
     """
-    # Accumulate dense losses in float32 for low-precision logits.
-    if x.dtype in {torch.float16, torch.bfloat16}:
-        x = x.float()
-    # log(P[class]) = log_softmax(score)[class]
-    logpt = F.log_softmax(x, dim=1)
-
-    # Compute pt and logpt only for target classes (the remaining will have a 0 coefficient)
-    valid_idxs = target.reshape(-1) != ignore_index
-    safe_target = target.reshape(-1).masked_fill(~valid_idxs, 0)
-    logpt = logpt.transpose(1, 0).flatten(1).gather(0, safe_target.unsqueeze(0)).squeeze(0)
-
-    # Get P(class)
-    pt = logpt.exp()
-
-    # Weight
-    if isinstance(weight, Tensor):
-        # Tensor type
-        if weight.type() != x.data.type():
-            weight = weight.type_as(x.data)
-        logpt = weight.gather(0, safe_target) * logpt
-
-    # Loss
-    loss = cast(Tensor, -1 * (1 - pt) ** gamma * logpt).masked_fill(~valid_idxs, 0)
-
-    # Loss reduction
-    if reduction == "sum":
-        loss = loss[valid_idxs].sum()
-    elif reduction == "mean":
-        loss = loss.sum() / valid_idxs.sum().clamp_min(1)
-    else:
-        # if no reduction, reshape tensor like target
-        loss = loss.view(*target.shape)
-
-    return loss
+    logp, indices, valid = _target_logp(x, target, ignore_index)
+    delta = -logp.expm1()
+    if 0 < gamma < 1:
+        delta = delta.clamp_min(torch.finfo(logp.dtype).tiny)
+    loss = -logp * delta.pow(gamma)
+    if weight is not None:
+        loss = loss * weight.to(logp)[indices]
+    return _reduce_loss(loss, valid, reduction)
 
 
 def concat_downsample2d(x: Tensor, scale_factor: int) -> Tensor:
@@ -293,57 +288,29 @@ def mutual_channel_loss(
     Raises:
         ValueError: if the number of channels is not a multiple of a positive xi
     """
-    # Accumulate dense losses in float32 for low-precision logits.
-    if x.dtype in {torch.float16, torch.bfloat16}:
-        x = x.float()
-    # Flatten spatial dimension
     b, c = x.shape[:2]
-    spatial_dims = x.shape[2:]
-    if xi < 1 or c % xi != 0:
+    if xi < 1 or c % xi:
         raise ValueError("The number of channels must be a multiple of a positive xi")
-    cnum = c // xi
-    x = x.reshape(b, cnum, xi, -1)
+    x = _accumulate(x).reshape(b, c // xi, xi, -1)
     valid = target != ignore_index
 
-    # CWA
-    discr_out = x
-    if training:
-        base_mask = torch.zeros(xi, device=x.device)
-        base_mask[: ceil(xi / 2)] = 1
-        chan_mask = torch.zeros((cnum, xi), device=x.device)
-        for idx in range(cnum):
-            chan_mask[idx] = base_mask[torch.randperm(xi, device=x.device)]
-        discr_out = x.masked_fill(chan_mask.view(1, cnum, xi, 1) == 0, torch.finfo(x.dtype).min)
-    # CCMP
-    discr_out = discr_out.max(dim=2).values
-    discr_out = discr_out.view(b, cnum, *spatial_dims)
-    # Weight casting
-    if isinstance(weight, torch.Tensor) and weight.type() != x.data.type():
-        weight = weight.type_as(x.data)
+    # A random permutation per class drops exactly floor(xi / 2) channels.
+    discr = x
+    if training and xi > 1:
+        mask = torch.rand(c // xi, xi, device=x.device).argsort(1) < xi // 2
+        discr = x.masked_fill(mask[None, :, :, None], torch.finfo(x.dtype).min)
+    logits = discr.max(2).values.reshape(b, c // xi, *target.shape[1:])
+    if weight is not None:
+        weight = weight.to(x)
+    ce = F.cross_entropy(logits, target, weight, ignore_index=ignore_index, reduction="none")
+    spatial = x.masked_fill(~valid.reshape(b, 1, 1, -1), torch.finfo(x.dtype).min)
+    diversity = spatial.softmax(-1).max(2).values.mean(1).view_as(target)
 
-    if valid.any():
-        discr_loss = F.cross_entropy(discr_out, target, weight, ignore_index=ignore_index, reduction=reduction)
-    else:
-        discr_loss = (discr_out * 0).sum(dim=1)
-        if reduction != "none":
-            discr_loss = discr_loss.sum()
-
-    # Softmax
-    spatial_valid = valid.reshape(b, 1, 1, -1)
-    div_out = F.softmax(x.masked_fill(~spatial_valid, torch.finfo(x.dtype).min), dim=-1)
-    # CCMP
-    div_out = div_out.max(dim=2).values
-
-    diversity_loss = div_out.mean(dim=1).masked_fill(~valid.reshape(b, -1), 0)
-
-    if reduction == "sum":
-        diversity_loss = diversity_loss.sum()
-    elif reduction == "mean":
-        diversity_loss = diversity_loss.sum() / valid.sum().clamp_min(1)
-    else:
-        diversity_loss = diversity_loss.view(b, *spatial_dims)
-
-    return discr_loss - alpha * diversity_loss
+    # Only weighted cross-entropy uses a different denominator from diversity.
+    if weight is not None and reduction == "mean":
+        total = weight[target.masked_fill(~valid, 0)].masked_fill(~valid, 0).sum()
+        return ce.sum() / total.clamp_min(torch.finfo(x.dtype).tiny) - alpha * _reduce_loss(diversity, valid, reduction)
+    return _reduce_loss(ce - alpha * diversity, valid, reduction)
 
 
 def _xcorr2d(
@@ -551,23 +518,24 @@ def dice_loss(
         eps: epsilon to balance the loss and avoids division by zero
 
     Returns:
-        loss reduced with `reduction` method
+        Weighted mean Dice loss.
+
+    Raises:
+        ValueError: if gamma or eps is non-positive
     """
-    inter = gamma * (x * target).flatten(2).sum((0, 2))
-    cardinality = (x + gamma * target).flatten(2).sum((0, 2))
-
-    dice_coeff = (inter + eps) / (cardinality + eps)
-
-    # Weight
+    if gamma <= 0 or eps <= 0:
+        raise ValueError("gamma and eps must be positive")
+    x, target = _accumulate(x), _accumulate(target)
+    dims = (0, *range(2, x.ndim))
+    inter = (x * target).sum(dims)
+    pred, truth = x.sum(dims), target.sum(dims)
+    total = pred + gamma * truth
+    # Both-empty channels are perfect matches with zero gradient.
+    loss = ((pred - inter + gamma * (truth - inter)) / (total + eps)).masked_fill(total == 0, 0)
     if weight is None:
-        loss = 1 - (1 + 1 / gamma) * dice_coeff.mean()
-    else:
-        # Tensor type
-        if weight.type() != x.data.type():
-            weight = weight.type_as(x.data)
-        loss = 1 - (1 + 1 / gamma) * (weight * dice_coeff).sum() / weight.sum()
-
-    return loss
+        return loss.mean()
+    weight = weight.to(loss)
+    return (weight * loss).sum() / weight.sum().clamp_min(torch.finfo(loss.dtype).tiny)
 
 
 def poly_loss(
@@ -586,66 +554,31 @@ def poly_loss(
             class probabilities with the same shape as x
         eps: epsilon 1 from the paper
         weight: manual rescaling of each class of shape [K]
-        ignore_index: class index excluded from sum/mean reduction; for hard targets it must be in
-            [0, K) if present in target. Out-of-range hard targets, including -100, raise RuntimeError
-        reduction: reduction method; with hard targets, "none" returns a flat tensor and does not
-            zero ignored positions
+        ignore_index: ignored label for hard targets or excluded class for soft targets
+        reduction: "none" returns shape [N, ...] with ignored hard labels zeroed
 
     Returns:
         loss reduced with `reduction` method
 
     Raises:
-        TypeError: if hard class-index targets do not have dtype torch.int64
         ValueError: if the target shape is invalid
     """
-    # log(P[class]) = log_softmax(score)[class]
-    # Shape (N, K, ...)
-    logpt = F.log_softmax(x, dim=1)
-
-    # Hard label
     if target.ndim == x.ndim - 1:
-        if target.dtype != torch.long:
-            raise TypeError("target dtype is expected to be torch.int64")
-        # Compute pt and logpt only for target classes (the remaining will have a 0 coefficient)
-        # Shape (N, ...)
-        logpt = logpt.transpose(1, 0).flatten(1).gather(0, target.view(1, -1)).squeeze(0)
-    else:
-        if target.ndim != x.ndim or target.shape[0] != x.shape[0] or target.shape[1] != x.shape[1]:
-            raise ValueError("invalid target shape")
-        # Shape (N, K, ...)
-        logpt = target * logpt
+        logp, indices, valid = _target_logp(x, target, ignore_index)
+        loss = -logp - eps * logp.expm1()
+        if weight is not None:
+            loss = loss * weight.to(logp)[indices]
+        return _reduce_loss(loss, valid, reduction)
+    if target.shape != x.shape:
+        raise ValueError("invalid target shape")
 
-    # Get P(class)
-    loss = -1 * logpt + eps * (1 - logpt.exp())
-
-    # Weight
-    if isinstance(weight, Tensor):
-        # Tensor type
-        if weight.type() != x.data.type():
-            weight = weight.type_as(x.data)
-        if target.ndim == x.ndim - 1:
-            loss = weight.gather(0, target.data.view(-1)) * loss
-        else:
-            loss = weight.reshape(1, -1) * loss
-
-    # Ignore index (set loss contribution to 0)
-    if target.ndim == x.ndim - 1:
-        valid_idxs = torch.ones(target.view(-1).shape[0], dtype=torch.bool, device=x.device)
-        if ignore_index >= 0 and ignore_index < x.shape[1]:
-            valid_idxs[target.view(-1) == ignore_index] = False
-    else:
-        valid_idxs = torch.ones(target.shape[1], dtype=torch.bool, device=x.device)
-        if ignore_index >= 0 and ignore_index < x.shape[1]:
-            valid_idxs[ignore_index] = False
-
-    # Loss reduction
-    if reduction == "sum":
-        loss = loss[valid_idxs].sum() if target.ndim == x.ndim - 1 else loss[:, valid_idxs].sum()
-    elif reduction == "mean":
-        loss = loss[valid_idxs].mean() if target.ndim == x.ndim - 1 else loss[:, valid_idxs].sum(1).mean()
-    # if no reduction, reshape tensor like target
-    # (N, ...)
-    elif target.ndim == x.ndim:
-        loss = loss[:, valid_idxs].sum(1)
-
-    return loss
+    logp = _accumulate(x).log_softmax(1)
+    loss = target * (-logp - eps * logp.expm1())
+    if weight is not None:
+        loss = loss * weight.to(logp).view(1, -1, *([1] * (x.ndim - 2)))
+    if 0 <= ignore_index < x.shape[1]:
+        loss[:, ignore_index] = 0
+    loss = loss.sum(1)
+    if reduction == "mean":
+        return loss.mean()
+    return loss.sum() if reduction == "sum" else loss

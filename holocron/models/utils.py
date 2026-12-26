@@ -6,8 +6,10 @@
 import io
 import json
 import logging
+import operator
 import pickle  # noqa: S403
 from collections.abc import Callable
+from functools import reduce
 from pathlib import Path
 from types import ModuleType
 from typing import TYPE_CHECKING, Any, TypeVar, cast
@@ -59,7 +61,7 @@ def conv_sequence(
 
     from torch import nn
     from holocron.models.utils import conv_sequence
-    layers = conv_sequence(3, 32, nn.ReLU(), norm_layer=nn.Batchnorm2d(32), kernel_size=3, blurpool=True)
+    layers = conv_sequence(3, 32, nn.ReLU(), norm_layer=nn.BatchNorm2d(32), kernel_size=3, blurpool=True)
 
     Args:
         in_channels: number of channels of the input tensor
@@ -163,8 +165,8 @@ def fuse_conv_bn(conv: nn.Conv2d, bn: nn.BatchNorm2d) -> tuple[torch.Tensor, tor
     """Fuse convolution and batch normalization layers into a convolution with bias.
 
     from torch import nn
-    from holocron.utils import fuse_conv_bn
-    fuse_conv_bn(nn.Conv2d(3, 32, 3), nn.Batchnorm2d(32))
+    from holocron.models.utils import fuse_conv_bn
+    fuse_conv_bn(nn.Conv2d(3, 32, 3), nn.BatchNorm2d(32))
 
     Args:
         conv: the convolutional layer
@@ -176,21 +178,49 @@ def fuse_conv_bn(conv: nn.Conv2d, bn: nn.BatchNorm2d) -> tuple[torch.Tensor, tor
     Raises:
         AssertionError: if the number of output channels is not the same for both `conv` and `bn`
     """
-    # Check compatibility of both layers
-    if bn.bias.data.shape[0] != conv.weight.data.shape[0]:
+    if bn.num_features != conv.out_channels:
         raise AssertionError("expected same number of output channels for both `conv` and `bn`")
+    kernel, bias = nn.utils.fusion.fuse_conv_bn_weights(
+        conv.weight, conv.bias, bn.running_mean, bn.running_var, bn.eps, bn.weight, bn.bias
+    )
+    return kernel.detach(), bias.detach()
 
-    scale_factor = bn.weight.data / torch.sqrt(bn.running_var + bn.eps)  # type: ignore[operator, arg-type]
 
-    # Compute the new bias
-    fused_bias = bn.bias.data - scale_factor * bn.running_mean
-    if conv.bias is not None:
-        logger.warning("convolution layers placed before batch normalization should not have a bias.")
-        fused_bias += scale_factor * conv.bias.data
-    # Scale the kernel
-    fused_kernel = scale_factor.view(-1, 1, 1, 1) * conv.weight.data
+def _check_eval(model: nn.Module) -> None:
+    if model.training or any(m.training for m in model.modules() if isinstance(m, (nn.BatchNorm1d, nn.BatchNorm2d))):
+        raise ValueError("call eval() before reparametrizing")
 
-    return fused_kernel, fused_bias
+
+class _RepBranches(nn.ModuleList):
+    """Sum parallel convolutions and an optional normalized identity."""
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return reduce(operator.add, (branch(x) for branch in self))
+
+    @torch.no_grad()
+    def reparametrize(self) -> nn.Conv2d:
+        """Fold the branches into the largest convolution.
+
+        Returns:
+            Equivalent evaluation convolution.
+        """
+        main = max((b for b in self if isinstance(b, nn.Sequential)), key=lambda b: b[0].kernel_size)
+        conv = nn.utils.fuse_conv_bn_eval(*main)
+        center = conv.kernel_size[0] // 2
+        for branch in self:
+            if branch is main:
+                continue
+            if isinstance(branch, nn.Sequential):
+                kernel, bias = fuse_conv_bn(*branch)
+                view = conv.weight if kernel.shape == conv.weight.shape else conv.weight[..., 1:2, 1:2]
+                view.add_(kernel)
+                conv.bias.add_(bias)
+            else:
+                scale = branch.weight / (branch.running_var + branch.eps).sqrt()
+                kernel = conv.weight[..., center, center]
+                (kernel.diagonal() if conv.groups == 1 else kernel[:, 0]).add_(scale)
+                conv.bias.add_(branch.bias - scale * branch.running_mean)
+        return conv
 
 
 def model_from_hf_hub(repo_id: str, **kwargs: Any) -> nn.Module:
@@ -291,7 +321,7 @@ def _checkpoint(
     arch: str,
     url: str,
     acc1: float,
-    acc5: float,
+    acc5: float | None,
     sha256: str,
     size: int,
     num_params: int,
@@ -300,17 +330,17 @@ def _checkpoint(
     dataset: Dataset = Dataset.IMAGENETTE,
 ) -> Checkpoint:
     preset = IMAGENETTE if dataset == Dataset.IMAGENETTE else IMAGENET
+    results = {Metric.TOP1_ACC: acc1}
+    if acc5 is not None:
+        results[Metric.TOP5_ACC] = acc5
     return Checkpoint(
-        evaluation=Evaluation(
-            dataset=dataset,
-            results={Metric.TOP1_ACC: acc1, Metric.TOP5_ACC: acc5},
-        ),
+        evaluation=Evaluation(dataset, results),
         meta=LoadingMeta(
             url=url, sha256=sha256, size=size, num_params=num_params, arch=arch, categories=preset.classes
         ),
-        # ImageNet-1K weights are timm ports, evaluated with bicubic resizing and crop_pct 0.875
+        # ImageNet-1K uses bicubic resizing and a crop fraction of 0.875.
         pre_processing=PreProcessing((3, 224, 224), preset.mean, preset.std, resize_size=_IMAGENETTE_VAL_RESIZE)
         if dataset == Dataset.IMAGENETTE
         else PreProcessing((3, 224, 224), preset.mean, preset.std, InterpolationMode.BICUBIC, resize_size=256),
-        recipe=TrainingRecipe(commit=commit, script="references/classification/train.py", args=train_args),
+        recipe=TrainingRecipe(commit, "references/classification/train.py" if train_args else None, train_args),
     )

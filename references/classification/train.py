@@ -11,19 +11,18 @@ import time
 from argparse import ArgumentDefaultsHelpFormatter, ArgumentParser
 from pathlib import Path
 
-import numpy as np
 import torch
 from torch import nn
-from torch.utils.data._utils.collate import default_collate
-from torchvision.datasets import CIFAR10, CIFAR100, ImageFolder
+from torch.utils.data import DataLoader
+from torchvision.datasets import CIFAR10, CIFAR100, ImageFolder, Imagenette
 from torchvision.transforms import v2 as T
 from torchvision.transforms.v2.functional import InterpolationMode, to_pil_image
 
 from holocron.experiments import evaluation_transform
-from holocron.models import get_model
+from holocron.models import get_model, get_model_info, list_checkpoints
+from holocron.models.presets import _CIFAR100, IMAGENETTE
 from holocron.models.presets import CIFAR10 as CIF10
-from holocron.models.presets import IMAGENETTE
-from holocron.trainer import ClassificationTrainer
+from holocron.trainer import ClassificationTrainer, resolve_device
 from holocron.utils.data import Mixup
 from holocron.utils.misc import find_image_size
 from references._common import (
@@ -44,23 +43,62 @@ logger.addHandler(handler)
 logger.setLevel(logging.ERROR)
 
 
-def worker_init_fn(worker_id: int) -> None:
-    np.random.default_rng((worker_id + torch.initial_seed()) % np.iinfo(np.int32).max)
+class _TrainLoader(DataLoader):
+    def __init__(self, *args, normalize, mixup, device, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.normalize, self.mixup = normalize, mixup
+        self.device = device if self.pin_memory else torch.device("cpu")
+
+    def __iter__(self):
+        # Keep prefetched batches in uint8 unless erasing needs per-image normalized pixels.
+        for batch, target in super().__iter__():
+            images = batch.to(self.device, non_blocking=True)
+            labels = target.to(self.device, non_blocking=True)
+            if images.dtype == torch.uint8:
+                images = self.normalize(images.float().mul_(1 / 255))
+            yield self.mixup(images, labels) if self.mixup else (images, labels)
 
 
-def plot_samples(images, targets, num_samples=8):
+def _classifier(args, classes):
+    if not args.pretrained or args.resume:
+        return get_model(args.arch, num_classes=len(classes))
+    if not get_model_info(args.arch).pretrained:
+        raise ValueError(f"No pretrained weights available for {args.arch}")
+    if classes == sorted(Imagenette._WNID_TO_CLASS):
+        classes = IMAGENETTE.classes
+    match = next((c for c in list_checkpoints(args.arch) if c.meta.categories == classes), None)
+    model = get_model(args.arch, pretrained=True, checkpoint=match)
+    if match is None and (not isinstance(model.default_cfg, dict) or model.default_cfg["classes"] != classes):
+        if args.test_only:
+            raise ValueError("pretrained classes differ from validation classes")
+        # Replace only the final projection, even for equal-sized but unrelated label sets.
+        if hasattr(model, "classifier"):
+            head = model.classifier
+            model.classifier = (
+                nn.Conv2d(head.in_channels, len(classes), 1)
+                if isinstance(head, nn.Conv2d)
+                else nn.Linear(head.in_features, len(classes))
+            )
+        elif isinstance(model.head, nn.Sequential):
+            model.head[-1] = nn.Linear(model.head[-1].in_features, len(classes))
+        else:
+            model.head = nn.Linear(model.head.in_features, len(classes))
+    return model
+
+
+def plot_samples(
+    images, targets, num_samples=8, *, classes=IMAGENETTE.classes, mean=IMAGENETTE.mean, std=IMAGENETTE.std
+):
     # Unnormalize image
     import matplotlib.pyplot as plt  # noqa: PLC0415
 
     nb_samples = min(num_samples, images.shape[0])
     num_cols = min(nb_samples, 4)
     num_rows = math.ceil(nb_samples / num_cols)
-    _, axes = plt.subplots(num_rows, num_cols, figsize=(20, 5))
+    _, axes = plt.subplots(num_rows, num_cols, figsize=(20, 5), squeeze=False)
+    samples = images[:nb_samples] * torch.tensor(std)[:, None, None] + torch.tensor(mean)[:, None, None]
     for idx in range(nb_samples):
-        img = images[idx]
-        img *= torch.tensor(IMAGENETTE.std).view(-1, 1, 1)
-        img += torch.tensor(IMAGENETTE.mean).view(-1, 1, 1)
-        img = to_pil_image(img)
+        img = to_pil_image(samples[idx])
 
         row = int(idx / num_cols)
         col = idx - row * num_cols
@@ -68,10 +106,10 @@ def plot_samples(images, targets, num_samples=8):
         axes[row][col].imshow(img)
         axes[row][col].axis("off")
         if targets.ndim == 1:
-            axes[row][col].set_title(IMAGENETTE.classes[targets[idx].item()])
+            axes[row][col].set_title(classes[targets[idx].item()])
         else:
             class_idcs = torch.where(targets[idx] > 0)[0]
-            info = [f"{IMAGENETTE.classes[idx_.item()]} ({targets[idx, idx_]:.2f})" for idx_ in class_idcs]
+            info = [f"{classes[idx_.item()]} ({targets[idx, idx_]:.2f})" for idx_ in class_idcs]
             axes[row][col].set_title(" ".join(info))
 
     plt.show()
@@ -96,47 +134,40 @@ def _train(args, on_epoch_end=None, on_setup=None, *, model=None):
     # Data loading
     train_loader, val_loader = None, None
 
-    normalize = T.Compose([
-        T.Lambda(torch.Tensor.contiguous),
-        T.Normalize(
-            mean=IMAGENETTE.mean if args.dataset.lower() == "imagenette" else CIF10.mean,
-            std=IMAGENETTE.std if args.dataset.lower() == "imagenette" else CIF10.std,
-        ),
-    ])
-
+    imagenette = args.dataset.lower() == "imagenette"
+    cifar = CIFAR100 if args.dataset.lower() == "cifar100" else CIFAR10
+    mean, std = IMAGENETTE.mean, IMAGENETTE.std
+    if not imagenette:
+        mean, std = (CIF10.mean, CIF10.std) if cifar is CIFAR10 else (_CIFAR100["mean"], _CIFAR100["std"])
+    normalize = T.Compose([T.Lambda(torch.Tensor.contiguous), T.Normalize(mean, std, inplace=True)])
     interpolation = InterpolationMode.BILINEAR
-
-    num_classes = None
+    prefetch = 1 if args.workers else None
+    classes = None
     if not args.test_only:
         st = time.time()
-        if args.dataset.lower() == "imagenette":
-            train_set = ImageFolder(
-                Path(args.data_path).joinpath("train"),
-                T.Compose([
-                    T.RandomResizedCrop(args.train_crop_size, scale=(0.3, 1.0), interpolation=interpolation),
-                    T.RandomHorizontalFlip(),
-                    T.TrivialAugmentWide(interpolation=interpolation),
-                    T.PILToTensor(),
-                    T.ConvertImageDtype(torch.float32),
-                    normalize,
-                    T.RandomErasing(p=args.random_erase, scale=(0.02, 0.2), value="random"),
-                ]),
+        transforms = [
+            T.RandomHorizontalFlip(),
+            T.TrivialAugmentWide(interpolation=interpolation),
+            T.PILToTensor(),
+        ]
+        if imagenette:
+            transforms.insert(
+                0, T.RandomResizedCrop(args.train_crop_size, scale=(0.3, 1.0), interpolation=interpolation)
             )
-        else:
-            cifar_version = CIFAR100 if args.dataset.lower() == "cifar100" else CIFAR10
-            train_set = cifar_version(
-                args.data_path,
-                True,
-                T.Compose([
-                    T.RandomHorizontalFlip(),
-                    T.TrivialAugmentWide(interpolation=interpolation),
-                    T.PILToTensor(),
-                    T.ConvertImageDtype(torch.float32),
-                    normalize,
-                    T.RandomErasing(p=args.random_erase, value="random"),
-                ]),
-                download=True,
-            )
+        if args.random_erase:
+            transforms.extend([
+                T.ToDtype(torch.float32, scale=True),
+                normalize,
+                T.RandomErasing(
+                    p=args.random_erase, scale=(0.02, 0.2 if imagenette else 0.33), value="random", inplace=True
+                ),
+            ])
+        transform = None if args.find_size else T.Compose(transforms)
+        train_set = (
+            ImageFolder(Path(args.data_path) / "train", transform)
+            if imagenette
+            else cifar(args.data_path, True, transform, download=True)
+        )
 
         # Suggest size
         if args.find_size:
@@ -144,12 +175,16 @@ def _train(args, on_epoch_end=None, on_setup=None, *, model=None):
             find_image_size(train_set)
             return None
 
-        num_classes = len(train_set.classes)
-        collate_fn = default_collate
-        if args.mixup_alpha > 0:
-            collate_fn = Mixup(len(train_set.classes), alpha=args.mixup_alpha).collate
+        classes = train_set.classes
         train_loader = create_loader(
-            train_set, args, training=True, worker_init_fn=worker_init_fn, collate_fn=collate_fn
+            train_set,
+            args,
+            training=True,
+            loader_cls=_TrainLoader,
+            device=resolve_device(args.device),
+            prefetch_factor=prefetch,
+            normalize=normalize,
+            mixup=Mixup(len(classes), args.mixup_alpha) if args.mixup_alpha else None,
         )
 
         print(
@@ -158,32 +193,33 @@ def _train(args, on_epoch_end=None, on_setup=None, *, model=None):
 
     if args.show_samples:
         x, target = next(iter(train_loader))
-        plot_samples(x, target)
+        plot_samples(x.cpu(), target.cpu(), classes=classes, mean=mean, std=std)
         return None
 
     if not (args.find_lr or args.check_setup):
         st = time.time()
-        if args.dataset.lower() == "imagenette":
+        if imagenette:
             val_set = ImageFolder(
                 Path(args.data_path).joinpath("val"),
                 evaluation_transform(args.val_resize_size, args.val_crop_size),
             )
         else:
-            cifar_version = CIFAR100 if args.dataset.lower() == "cifar100" else CIFAR10
-            val_set = cifar_version(
+            val_set = cifar(
                 args.data_path,
                 False,
                 T.Compose([T.PILToTensor(), T.ConvertImageDtype(torch.float32), normalize]),
                 download=True,
             )
-        num_classes = len(val_set.classes)
+        if train_loader is not None and train_set.class_to_idx != val_set.class_to_idx:
+            raise ValueError("training and validation classes must match in order")
+        classes = val_set.classes
 
-        val_loader = create_loader(val_set, args, training=False, worker_init_fn=worker_init_fn)
+        val_loader = create_loader(val_set, args, training=False, prefetch_factor=prefetch)
 
         print(f"Validation set loaded in {time.time() - st:.2f}s ({len(val_set)} samples in {len(val_loader)} batches)")
 
     if model is None:
-        model = get_model(args.arch, pretrained=args.pretrained, num_classes=num_classes)
+        model = _classifier(args, classes)
 
     criterion = nn.CrossEntropyLoss(label_smoothing=args.label_smoothing)
 
@@ -211,7 +247,7 @@ def _train(args, on_epoch_end=None, on_setup=None, *, model=None):
 
     if args.plot_loss and not args.test_only:
         print("Checking top losses")
-        trainer.plot_top_losses(IMAGENETTE["mean"], IMAGENETTE["std"], IMAGENETTE["classes"])
+        trainer.plot_top_losses(mean, std, classes)
         return None
 
     run_training(
@@ -255,6 +291,7 @@ def get_parser():
     group.add_argument("--resume", default="", help="resume from checkpoint")
     group.add_argument("--seed", default=0, type=int, help="random seed")
     add_loading_args(parser)
+    parser.set_defaults(workers=2)
     parser.add_argument("--threads", type=int, help="CPU intra-op threads; defaults to PyTorch's current setting")
     # Transformations
     group = parser.add_argument_group("Transformations")

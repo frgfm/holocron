@@ -7,26 +7,21 @@ import math
 
 import torch
 from torch import Tensor
-from torchvision.ops.boxes import box_area, box_iou
+from torchvision.ops.boxes import box_area
 
 __all__ = ["box_giou", "ciou_loss", "diou_loss"]
 
 
-def _box_iou(boxes1: Tensor, boxes2: Tensor) -> tuple[Tensor, Tensor]:
-    # from https://github.com/facebookresearch/detr/blob/master/util/box_ops.py
-    area1 = box_area(boxes1)
-    area2 = box_area(boxes2)
-
-    lt = torch.max(boxes1[:, None, :2], boxes2[:, :2])  # [N,M,2]
-    rb = torch.min(boxes1[:, None, 2:], boxes2[:, 2:])  # [N,M,2]
-
-    wh = (rb - lt).clamp(min=0)  # [N,M,2]
-    inter = wh[:, :, 0] * wh[:, :, 1]  # [N,M]
-
-    union = area1[:, None] + area2 - inter
-
-    iou = inter / union
-    return iou, union
+def _geometry(boxes1: Tensor, boxes2: Tensor, aligned: bool = False) -> tuple[Tensor, Tensor, Tensor]:
+    area1, area2 = box_area(boxes1), box_area(boxes2)
+    if not aligned:
+        boxes1, area1 = boxes1[:, None], area1[:, None]
+    lo1, hi1 = boxes1.split(2, -1)
+    lo2, hi2 = boxes2.split(2, -1)
+    inter = (torch.minimum(hi1, hi2) - torch.maximum(lo1, lo2)).clamp_min(0).prod(-1)
+    union = area1 + area2 - inter
+    extent = torch.maximum(hi1, hi2) - torch.minimum(lo1, lo2)
+    return inter / union.masked_fill(union == 0, 1), union, extent
 
 
 def box_giou(boxes1: Tensor, boxes2: Tensor) -> Tensor:
@@ -58,15 +53,15 @@ def box_giou(boxes1: Tensor, boxes2: Tensor) -> Tensor:
     # so do an early check
     if torch.any(boxes1[:, 2:] < boxes1[:, :2]) or torch.any(boxes2[:, 2:] < boxes2[:, :2]):
         raise AssertionError("Incorrect coordinate format")
-    iou, union = _box_iou(boxes1, boxes2)
+    iou, union, extent = _geometry(_upcast(boxes1), _upcast(boxes2))
+    area = extent.prod(-1)
+    return iou - (area - union) / area.masked_fill(area == 0, 1)
 
-    lt = torch.min(boxes1[:, None, :2], boxes2[:, :2])
-    rb = torch.max(boxes1[:, None, 2:], boxes2[:, 2:])
 
-    wh = (rb - lt).clamp(min=0)  # [N,M,2]
-    area = wh[:, :, 0] * wh[:, :, 1]
-
-    return iou - (area - union) / area
+def _penalty(boxes1: Tensor, boxes2: Tensor, extent: Tensor) -> Tensor:
+    delta = (boxes1[..., :2] + boxes1[..., 2:]) - (boxes2[..., :2] + boxes2[..., 2:])
+    diagonal = extent.square().sum(-1)
+    return delta.square().sum(-1) / (4 * diagonal.masked_fill(diagonal == 0, 1))
 
 
 def iou_penalty(boxes1: Tensor, boxes2: Tensor) -> Tensor:
@@ -79,31 +74,8 @@ def iou_penalty(boxes1: Tensor, boxes2: Tensor) -> Tensor:
     Returns:
         penalty term of shape [M, N]
     """
-    # Diagonal length of the smallest enclosing box
-    c2 = torch.zeros((boxes1.shape[0], boxes2.shape[0], 2), device=boxes1.device)
-    # Assign bottom right coords
-    c2[..., 0] = torch.max(boxes1[:, 2].unsqueeze(-1), boxes2[:, 2].unsqueeze(-2))
-    c2[..., 1] = torch.max(boxes1[:, 3].unsqueeze(-1), boxes2[:, 3].unsqueeze(-2))
-    # Subtract top left coords
-    c2[..., 0].sub_(torch.min(boxes1[:, 0].unsqueeze(-1), boxes2[:, 0].unsqueeze(-2)))
-    c2[..., 1].sub_(torch.min(boxes1[:, 1].unsqueeze(-1), boxes2[:, 1].unsqueeze(-2)))
-
-    c2.pow_(2)
-    c2 = c2.sum(dim=-1)
-
-    # L2 - distance between box centers
-    center_dist2 = torch.zeros((boxes1.shape[0], boxes2.shape[0], 2), device=boxes1.device)
-    # Centers of boxes1
-    center_dist2[..., 0] = boxes1[:, [0, 2]].sum(dim=1).unsqueeze(1)
-    center_dist2[..., 1] = boxes1[:, [1, 3]].sum(dim=1).unsqueeze(1)
-    # Centers of boxes2
-    center_dist2[..., 0].sub_(boxes2[:, [0, 2]].sum(dim=1).unsqueeze(0))
-    center_dist2[..., 1].sub_(boxes2[:, [1, 3]].sum(dim=1).unsqueeze(0))
-
-    center_dist2.pow_(2)
-    center_dist2 = center_dist2.sum(dim=-1) / 4
-
-    return center_dist2 / c2
+    extent = torch.maximum(boxes1[:, None, 2:], boxes2[:, 2:]) - torch.minimum(boxes1[:, None, :2], boxes2[:, :2])
+    return _penalty(boxes1[:, None], boxes2, extent)
 
 
 def diou_loss(boxes1: Tensor, boxes2: Tensor) -> Tensor:
@@ -122,7 +94,7 @@ def diou_loss(boxes1: Tensor, boxes2: Tensor) -> Tensor:
 
     where $\IoU$ is the Intersection over Union,
     $b$ and $b^{GT}$ are the centers of the box and the ground truth box respectively,
-    $c$ c is the diagonal length of the smallest enclosing box covering the two boxes,
+    $c$ is the diagonal length of the smallest enclosing box covering the two boxes,
     and $\rho(.)$ is the Euclidean distance.
 
     Args:
@@ -132,7 +104,13 @@ def diou_loss(boxes1: Tensor, boxes2: Tensor) -> Tensor:
     Returns:
         Distance-IoU loss of shape [M, N]
     """
-    return 1 - box_iou(boxes1, boxes2) + iou_penalty(boxes1, boxes2)
+    boxes1, boxes2 = _upcast(boxes1), _upcast(boxes2)
+    iou, _, extent = _geometry(boxes1, boxes2)
+    return 1 - iou + _penalty(boxes1[:, None], boxes2, extent)
+
+
+def _upcast(boxes: Tensor) -> Tensor:
+    return boxes if boxes.dtype in {torch.float32, torch.float64} else boxes.float()
 
 
 def aspect_ratio(boxes: Tensor) -> Tensor:
@@ -144,27 +122,26 @@ def aspect_ratio(boxes: Tensor) -> Tensor:
     Returns:
         aspect ratio of shape [N]
     """
-    return torch.atan((boxes[:, 2] - boxes[:, 0]) / (boxes[:, 3] - boxes[:, 1]))
+    w, h = (boxes[..., 2:] - boxes[..., :2]).unbind(-1)
+    return torch.atan2(w, h.masked_fill((w == 0) & (h == 0), 1))
 
 
-def aspect_ratio_consistency(boxes1: Tensor, boxes2: Tensor) -> Tensor:
+def aspect_ratio_consistency(boxes1: Tensor, boxes2: Tensor, *, aligned: bool = False) -> Tensor:
     """Computes the aspect ratio consistency from the complete IoU loss
 
     Args:
         boxes1: bounding boxes of shape [M, 4]
         boxes2: bounding boxes of shape [N, 4]
+        aligned: compare corresponding pairs only (M = N), returning shape [N]
 
     Returns:
         aspect ratio consistency of shape [M, N]
     """
-    v = aspect_ratio(boxes1).unsqueeze(-1) - aspect_ratio(boxes2).unsqueeze(-2)
-    v.pow_(2)
-    v.mul_(4 / math.pi**2)
-
-    return v
+    a = aspect_ratio(boxes1)
+    return ((a if aligned else a[:, None]) - aspect_ratio(boxes2)).square() * (4 / math.pi**2)
 
 
-def ciou_loss(boxes1: Tensor, boxes2: Tensor) -> Tensor:
+def ciou_loss(boxes1: Tensor, boxes2: Tensor, *, aligned: bool = False) -> Tensor:
     r"""Computes the Complete IoU loss as described in ["Distance-IoU Loss: Faster and Better Learning for
     Bounding Box Regression"](https://arxiv.org/pdf/1911.08287.pdf).
 
@@ -176,7 +153,7 @@ def ciou_loss(boxes1: Tensor, boxes2: Tensor) -> Tensor:
 
     where $\IoU$ is the Intersection over Union,
     $b$ and $b^{GT}$ are the centers of the box and the ground truth box respectively,
-    $c$ c is the diagonal length of the smallest enclosing box covering the two boxes,
+    $c$ is the diagonal length of the smallest enclosing box covering the two boxes,
     $\rho(.)$ is the Euclidean distance,
     $\alpha$ is a positive trade-off parameter,
     and $v$ is the aspect ratio consistency.
@@ -196,26 +173,27 @@ def ciou_loss(boxes1: Tensor, boxes2: Tensor) -> Tensor:
     Args:
         boxes1: bounding boxes of shape [M, 4]
         boxes2: bounding boxes of shape [N, 4]
+        aligned: compare corresponding pairs only (M = N), returning shape [N]
 
     Returns:
         Complete IoU loss of shape [M, N]
 
+    Raises:
+        ValueError: if aligned boxes have different shapes
+
     Example:
         ```python
         import torch
-        from holocron.ops.boxes import box_ciou
+        from holocron.ops.boxes import ciou_loss
         boxes1 = torch.tensor([[0, 0, 100, 100], [100, 100, 200, 200]], dtype=torch.float32)
         boxes2 = torch.tensor([[50, 50, 150, 150]], dtype=torch.float32)
-        box_ciou(boxes1, boxes2)
+        ciou_loss(boxes1, boxes2)
         ```
     """
-    # Keep normalized-box geometry and its gradients safe under AMP.
-    if boxes1.dtype in {torch.float16, torch.bfloat16}:
-        boxes1 = boxes1.float()
-    if boxes2.dtype in {torch.float16, torch.bfloat16}:
-        boxes2 = boxes2.float()
-    iou = box_iou(boxes1, boxes2)
-    v = aspect_ratio_consistency(boxes1, boxes2)
-
-    aspect_denominator = (1 - iou + v).clamp_min(torch.finfo(v.dtype).tiny)
-    return 1 - iou + iou_penalty(boxes1, boxes2) + v.square() / aspect_denominator
+    if aligned and boxes1.shape != boxes2.shape:
+        raise ValueError("aligned boxes must have the same shape")
+    boxes1, boxes2 = _upcast(boxes1), _upcast(boxes2)
+    iou, _, extent = _geometry(boxes1, boxes2, aligned)
+    v = aspect_ratio_consistency(boxes1, boxes2, aligned=aligned)
+    penalty = _penalty(boxes1 if aligned else boxes1[:, None], boxes2, extent)
+    return 1 - iou + penalty + v.square() / (1 - iou + v).clamp_min(torch.finfo(v.dtype).tiny)

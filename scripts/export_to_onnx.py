@@ -9,6 +9,7 @@ Holocron model ONNX export
 
 import argparse
 import inspect
+from copy import deepcopy
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -79,11 +80,15 @@ def export_model(model, images, path):
     Raises:
         ValueError: if either runtime produces non-finite outputs
     """
+    if hasattr(model, "reparametrize"):
+        model = deepcopy(model)
     model.eval()
     samples = (images, torch.zeros_like(images), torch.rand_like(images))
     references = [_outputs(model(sample)) for sample in samples]
     if hasattr(model, "to_deploy"):
         model = model.to_deploy()
+    elif hasattr(model, "reparametrize"):
+        model.reparametrize()
     path = Path(path)
     with TemporaryDirectory(dir=path.parent) as directory:
         candidate = Path(directory) / path.name

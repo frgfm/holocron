@@ -261,18 +261,18 @@ class YoloLayer(nn.Module):
     ) -> dict[str, Tensor]:
         target_boxes, target_scores, obj_mask, noobj_mask = self._build_targets(pred_boxes, b_o, b_scores, target)
 
-        bbox_loss = pred_boxes.flatten()[:0].sum()
-        if torch.any(obj_mask):
-            matched_boxes = target_boxes[obj_mask]
-            areas = (matched_boxes[:, 2] - matched_boxes[:, 0]) * (matched_boxes[:, 3] - matched_boxes[:, 1])
-            bbox_loss = ((2 - areas) * ciou_loss(pred_boxes[obj_mask], matched_boxes).diagonal()).sum()
+        matched_boxes = target_boxes[obj_mask]
+        areas = (matched_boxes[:, 2:] - matched_boxes[:, :2]).prod(1)
+        bbox_loss = ((2 - areas) * ciou_loss(pred_boxes[obj_mask], matched_boxes, aligned=True)).sum()
+        obj_logits = b_o[obj_mask]
+        bg_logits = b_o[noobj_mask]
 
         return {
             "obj_loss": self.lambda_obj
-            * F.binary_cross_entropy_with_logits(b_o[obj_mask], torch.ones_like(b_o[obj_mask]), reduction="sum")
+            * F.binary_cross_entropy_with_logits(obj_logits, torch.ones_like(obj_logits), reduction="sum")
             / b_o.shape[0],
             "noobj_loss": self.lambda_noobj
-            * F.binary_cross_entropy_with_logits(b_o[noobj_mask], torch.zeros_like(b_o[noobj_mask]), reduction="sum")
+            * F.binary_cross_entropy_with_logits(bg_logits, torch.zeros_like(bg_logits), reduction="sum")
             / b_o.shape[0],
             "bbox_loss": self.lambda_coords * bbox_loss / b_o.shape[0],
             "clf_loss": self.lambda_class
