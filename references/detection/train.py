@@ -27,6 +27,7 @@ from holocron.trainer import DetectionTrainer
 from holocron.utils.misc import find_image_size
 from references._common import (
     add_loading_args,
+    add_optimization_args,
     create_loader,
     create_optimizer,
     load_checkpoint,
@@ -227,17 +228,7 @@ def get_parser():
     # Transformations
     group = parser.add_argument_group("Transformations")
     group.add_argument("--img-size", default=416, type=int, help="image size")
-    # Optimization
-    group = parser.add_argument_group("Optimization")
-    group.add_argument("--epochs", default=20, type=int, help="number of total epochs to run")
-    group.add_argument("--lr", default=0.1, type=float, help="initial learning rate")
-    group.add_argument("--freeze-until", default=None, type=str, help="Last layer to freeze")
-    group.add_argument("--grad-acc", default=1, type=int, help="Number of batches to accumulate the gradient of")
-    group.add_argument("--opt", default="adamp", type=str, help="optimizer")
-    group.add_argument("--momentum", default=0.9, type=float, help="SGD momentum")
-    group.add_argument("--sched", default="onecycle", type=str, help="Scheduler to be used")
-    group.add_argument("--wd", "--weight-decay", default=0, type=float, help="weight decay", dest="weight_decay")
-    group.add_argument("--norm-wd", default=None, type=float, help="weight decay of norm parameters")
+    add_optimization_args(parser, lr=0.1)
     # Actions
     group = parser.add_argument_group("Actions")
     group.add_argument("--find-lr", action="store_true", help="Should you run LR Finder")

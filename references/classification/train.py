@@ -27,8 +27,8 @@ from holocron.trainer import ClassificationTrainer
 from holocron.utils.data import Mixup
 from holocron.utils.misc import find_image_size
 from references._common import (
-    OPTIMIZERS,
     add_loading_args,
+    add_optimization_args,
     create_loader,
     create_optimizer,
     load_checkpoint,
@@ -203,7 +203,9 @@ def _train(args, on_epoch_end=None, on_setup=None, *, model=None):
         on_epoch_end=on_epoch_end,
     )
     load_checkpoint(trainer, args.resume)
-    scheduler_kwargs = {"div_factor": 100, "pct_start": 0.1} if args.sched == "onecycle" else {}
+    scheduler_kwargs = (
+        {"div_factor": 100, "pct_start": 0.1} if args.sched == "onecycle" and args.opt != "schedulefree" else {}
+    )
     if on_setup is not None:
         on_setup(trainer, scheduler_kwargs)
 
@@ -261,16 +263,7 @@ def get_parser():
     group.add_argument("--val-crop-size", default=224, type=int, help="validation image size")
     group.add_argument("--random-erase", default=0.0, type=float, help="probability to do random erasing")
     group.add_argument("--mixup-alpha", default=0.2, type=float, help="Mixup alpha factor")
-    # Optimization
-    group = parser.add_argument_group("Optimization")
-    group.add_argument("--epochs", default=20, type=int, help="number of total epochs to run")
-    group.add_argument("--lr", default=1e-3, type=float, help="initial learning rate")
-    group.add_argument("--freeze-until", default=None, type=str, help="Last layer to freeze")
-    group.add_argument("--grad-acc", default=1, type=int, help="Number of batches to accumulate the gradient of")
-    group.add_argument("--opt", default="adamp", type=str, choices=OPTIMIZERS, help="optimizer")
-    group.add_argument("--sched", default="onecycle", type=str, help="Scheduler to be used")
-    group.add_argument("--wd", "--weight-decay", default=0, type=float, help="weight decay", dest="weight_decay")
-    group.add_argument("--norm-wd", default=None, type=float, help="weight decay of norm parameters")
+    group = add_optimization_args(parser)
     group.add_argument("--label-smoothing", default=0.1, type=float, help="label smoothing to apply")
     # Actions
     group = parser.add_argument_group("Actions")

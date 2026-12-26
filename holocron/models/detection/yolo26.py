@@ -160,8 +160,8 @@ class YOLO26(nn.Module):
     NMS by default. Inputs must have equal dimensions divisible by 32.
 
     This is an original architecture implementation, not a reproduction of the
-    released weights. The full MuSGD, STAL and Progressive Loss training recipe
-    is not included. See the reference guide before comparing COCO results.
+    released weights. MuSGD is available separately. The training recipe omits
+    STAL and Progressive Loss. See the reference guide before comparing COCO results.
 
     Args:
         num_classes: number of foreground classes (no background class).

@@ -174,11 +174,18 @@ pip install -e Holocron/.
 ### Vision-related operations
 - boxes: [Distance-IoU & Complete-IoU losses](https://arxiv.org/abs/1911.08287)
 
-### Trying something else than Adam
-- Optimizer: [LARS](https://arxiv.org/abs/1708.03888), [Lamb](https://arxiv.org/abs/1904.00962), [TAdam](https://arxiv.org/abs/2003.00179), [AdamP](https://arxiv.org/abs/2006.08217), [AdaBelief](https://arxiv.org/abs/2010.07468), [Adan](https://arxiv.org/abs/2208.06677), and customized versions (RaLars), [AdEMAMix](https://arxiv.org/abs/2409.03137)
-- Optimizer wrapper: [Lookahead](https://arxiv.org/abs/1907.08610), Scout (experimental)
+### Optimizers
 
+The classification, detection and segmentation scripts accept these [optimizers](https://docs.fgfm.dev/holocron/reference/optim/).
 
+| Option | Update |
+|---|---|
+| `--opt muon` | [Muon](https://kellerjordan.github.io/posts/muon/) treats convolution filters as matrix rows and uses AdamW for biases, depthwise filters and selected input and output weights. |
+| `--opt musgd` | [MuSGD](https://docs.ultralytics.com/reference/optim/muon/) combines Muon and SGD on matrices and filters. Scalars and vectors use SGD. |
+| `--opt schedulefree` | [Schedule-free AdamW](https://arxiv.org/abs/2405.15682) replaces the external scheduler. Use `--warmup-steps` for linear warmup. |
+| `--opt lion` | [Lion](https://arxiv.org/abs/2302.06675) updates weights by sign and keeps one momentum tensor per parameter. |
+
+Also available in `holocron.optim` are [LARS](https://arxiv.org/abs/1708.03888), RaLars, [LAMB](https://arxiv.org/abs/1904.00962), [TAdam](https://arxiv.org/abs/2003.00179), [AdamP](https://arxiv.org/abs/2006.08217), [AdaBelief](https://arxiv.org/abs/2010.07468), [Adan](https://arxiv.org/abs/2208.06677), [AdEMAMix](https://arxiv.org/abs/2409.03137) and the [Lookahead](https://arxiv.org/abs/1907.08610) wrapper.
 
 ## More goodies
 

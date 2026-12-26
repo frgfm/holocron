@@ -86,6 +86,7 @@ def run_benchmark(args, train, *, trial=None):
         },
         "recipe": {
             **vars(args),
+            "sched": None if args.opt == "schedulefree" else args.sched,
             "effective_batch_size": args.batch_size * args.grad_acc,
             "autocast_dtype": str(torch.get_autocast_dtype(device.type)) if args.amp else "torch.float32",
             "selection": "minimum validation loss; final and selected metrics reported separately",

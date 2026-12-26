@@ -102,8 +102,9 @@ guards give small or initially missed objects a regression signal. They are
 not the published STAL method. Predicted widths and heights also have a small
 positive numerical floor before loss calculation.
 
-The full **STAL, Progressive Loss, MuSGD, augmentation search, and Objects365
-pretraining recipe are not implemented**. The two branch losses have equal
+Pass `--opt musgd` to use [MuSGD](../../optim.md#holocron.optim.MuSGD) in the detection script.
+The full recipe still lacks **STAL, Progressive Loss, augmentation search and Objects365
+pretraining**. The two branch losses have equal
 weight throughout training. The reference check uses AdamW from random weights.
 No compatibility with upstream checkpoint keys or export formats is claimed.
 

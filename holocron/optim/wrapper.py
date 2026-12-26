@@ -9,7 +9,7 @@ from typing import Any
 import torch
 from torch.optim.optimizer import Optimizer
 
-__all__ = ["Lookahead", "Scout"]
+__all__ = ["Lookahead"]
 
 
 class Lookahead(Optimizer):
@@ -128,76 +128,3 @@ class Lookahead(Optimizer):
                 if sync_rate > 0:
                     torch._foreach_lerp_(slow, group["params"], sync_rate)
                 torch._foreach_copy_(group["params"], slow)
-
-
-class Scout(Lookahead):
-    """Implements a new optimizer wrapper based on ["Lookahead Optimizer: k steps forward, 1 step back"](https://arxiv.org/pdf/1907.08610.pdf).
-
-    Example:
-        ```python
-        from torch.optim import AdamW
-        from holocron.optim.wrapper import Scout
-        model = ...
-        opt = AdamW(model.parameters(), lr=3e-4)
-        opt_wrapper = Scout(opt)
-        ```
-
-    Args:
-        base_optimizer: base parameter optimizer
-        sync_rate: rate of weight synchronization
-        sync_period: number of step performed on fast weights before weight synchronization
-    """
-
-    def reset(self) -> None:  # noqa: D102
-        super().reset()
-        self.buffer = [p.unsqueeze(0) for group in self.slow_params for p in group]
-
-    def add_param_group(self, param_group: dict[str, Any]) -> None:  # noqa: D102
-        super().add_param_group(param_group)
-        if hasattr(self, "base_optimizer"):
-            self.buffer.extend(p.unsqueeze(0) for p in self.slow_params[-1])
-
-    def state_dict(self) -> dict[str, Any]:  # noqa: D102
-        return dict(**super().state_dict(), buffer=self.buffer)
-
-    def load_state_dict(self, state_dict: dict[str, Any]) -> None:  # noqa: D102
-        super().load_state_dict(state_dict)
-        params = [p for group in self.param_groups for p in group["params"]]
-        self.buffer = [saved.to(p).clone() for p, saved in zip(params, state_dict["buffer"], strict=True)]
-
-    def step(self, closure: Callable[[], float] | None = None) -> float | None:  # type: ignore[override]
-        """Performs a single optimization step.
-
-        Arguments:
-            closure: A closure that reevaluates the model and returns the loss.
-
-        Returns:
-            loss value
-        """
-        # Update fast params
-        loss = self.base_optimizer.step(closure)
-        self.fast_steps += 1
-        # Add it to buffer
-        idx = 0
-        for group in self.base_optimizer.param_groups:
-            for p in group["params"]:
-                self.buffer[idx] = torch.cat((self.buffer[idx], p.data.clone().detach().unsqueeze(0)))
-                idx += 1
-        # Synchronization every sync_period steps on fast params
-        if self.fast_steps % self.defaults["sync_period"] == 0:
-            # Compute STD of updates
-            update_similarity = []
-            for _ in range(len(self.buffer)):
-                p = self.buffer.pop()
-                update = p[1:] - p[:-1]
-                max_dev = (update - torch.mean(update, dim=0)).abs().max(dim=0).values
-                update_similarity.append(torch.where(max_dev == 0, 0, torch.std(update, dim=0) / max_dev).mean().item())
-            update_coherence = sum(update_similarity) / len(update_similarity)
-
-            sync_rate = max(1 - update_coherence, self.defaults["sync_rate"])
-            # sync_rate = self.defaults['sync_rate']
-            self.sync_params(sync_rate)
-            # Reset buffer
-            self.buffer = [p.unsqueeze(0) for group in self.slow_params for p in group]
-
-        return loss

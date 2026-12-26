@@ -9,7 +9,8 @@ This is an original implementation of the published nano architecture. Its
 80-class parameter counts match the public configuration: **2,572,280** during
 training and **2,408,932** after conversion to one fused inference branch.
 There are no Holocron pretrained weights. This does not reproduce the paper's
-full STAL, Progressive Loss, MuSGD, augmentation, or pretraining recipe.
+full STAL, Progressive Loss, augmentation, or pretraining recipe. The VOC
+training script supports MuSGD with `--opt musgd`.
 
 The [model documentation](../../docs/docs/reference/models/detection/yolo26.md)
 describes the loss, local numerical guards, input format, and architecture
