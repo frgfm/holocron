@@ -20,8 +20,8 @@ from torchvision.transforms.v2.functional import InterpolationMode, to_pil_image
 
 from holocron.experiments import evaluation_transform
 from holocron.models import get_model, get_model_info, list_checkpoints
-from holocron.models.presets import _CIFAR100, IMAGENETTE
 from holocron.models.presets import CIFAR10 as CIF10
+from holocron.models.presets import IMAGENETTE
 from holocron.trainer import ClassificationTrainer, resolve_device
 from holocron.utils.data import Mixup
 from holocron.utils.misc import find_image_size
@@ -128,9 +128,9 @@ def _train(args, on_epoch_end=None, on_setup=None, *, model=None):
 
     imagenette = args.dataset.lower() == "imagenette"
     cifar = CIFAR100 if args.dataset.lower() == "cifar100" else CIFAR10
-    mean, std = IMAGENETTE.mean, IMAGENETTE.std
-    if not imagenette:
-        mean, std = (CIF10.mean, CIF10.std) if cifar is CIFAR10 else (_CIFAR100["mean"], _CIFAR100["std"])
+    # Keep the shared CIFAR normalization used by existing checkpoints.
+    preset = IMAGENETTE if imagenette else CIF10
+    mean, std = preset.mean, preset.std
     normalize = T.Compose([T.Lambda(torch.Tensor.contiguous), T.Normalize(mean, std, inplace=True)])
     interpolation = InterpolationMode.BILINEAR
     prefetch = 1 if args.workers else None
@@ -138,22 +138,20 @@ def _train(args, on_epoch_end=None, on_setup=None, *, model=None):
     if not args.test_only:
         st = time.time()
         transforms = [
+            *(
+                [T.RandomResizedCrop(args.train_crop_size, scale=(0.3, 1.0), interpolation=interpolation)]
+                if imagenette
+                else []
+            ),
             T.RandomHorizontalFlip(),
             T.TrivialAugmentWide(interpolation=interpolation),
             T.PILToTensor(),
+            *([T.ToDtype(torch.float32, scale=True), normalize] if args.random_erase else []),
+            # Even at p=0, this draw keeps the following crops and flips reproducible.
+            T.RandomErasing(
+                p=args.random_erase, scale=(0.02, 0.2 if imagenette else 0.33), value="random", inplace=True
+            ),
         ]
-        if imagenette:
-            transforms.insert(
-                0, T.RandomResizedCrop(args.train_crop_size, scale=(0.3, 1.0), interpolation=interpolation)
-            )
-        if args.random_erase:
-            transforms.extend([
-                T.ToDtype(torch.float32, scale=True),
-                normalize,
-                T.RandomErasing(
-                    p=args.random_erase, scale=(0.02, 0.2 if imagenette else 0.33), value="random", inplace=True
-                ),
-            ])
         transform = None if args.find_size else T.Compose(transforms)
         train_set = (
             ImageFolder(Path(args.data_path) / "train", transform)

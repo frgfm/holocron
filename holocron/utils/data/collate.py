@@ -53,10 +53,12 @@ class Mixup(torch.nn.Module):
             if targets.ndim == 1:
                 targets = targets[:, None]
         if self.alpha:
-            lam = 1 - _beta(self.alpha, self.alpha).sample().item()
+            lam = _beta(self.alpha, self.alpha).sample()
             index = torch.randperm(len(inputs), device=inputs.device)
-            inputs.lerp_(inputs.index_select(0, index), lam)
-            targets.lerp_(targets.index_select(0, index), lam)
+            other = inputs.index_select(0, index).mul_(1 - lam)
+            inputs.mul_(lam).add_(other)
+            other = targets.index_select(0, index).mul_(1 - lam)
+            targets.mul_(lam).add_(other)
         return inputs, targets
 
     def collate(self, batch: list[tuple[Tensor, int]]) -> tuple[Tensor, Tensor]:

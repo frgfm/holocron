@@ -157,7 +157,9 @@ class ClassBalancedWrapper(nn.Module):
         self.criterion = deepcopy(criterion)
         self.beta = beta
         counts = num_samples.float()
-        weights = (1 - beta) / -torch.expm1(counts * log(beta)) if beta else torch.ones_like(counts)
+        # Near one, beta can round to one in float32.
+        denom = 1 - beta**counts if 1 - beta > torch.finfo(counts.dtype).eps else -torch.expm1(counts * log(beta))
+        weights = (1 - beta) / denom
         if self.criterion.weight is not None:
             weights = weights.to(self.criterion.weight.device) * self.criterion.weight
         self.criterion.weight = weights

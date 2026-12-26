@@ -103,13 +103,12 @@ def focal_loss(
         loss reduced with `reduction` method
     """
     logp, indices, valid = _target_logp(x, target, ignore_index)
-    delta = -logp.expm1()
+    delta = 1 - logp.exp()
     if 0 < gamma < 1:
         delta = delta.clamp_min(torch.finfo(logp.dtype).tiny)
-    loss = -logp * delta.pow(gamma)
     if weight is not None:
-        loss = loss * weight.to(logp)[indices]
-    return _reduce_loss(loss, valid, reduction)
+        logp = weight.to(logp)[indices] * logp
+    return _reduce_loss(-delta.pow(gamma) * logp, valid, reduction)
 
 
 def concat_downsample2d(x: Tensor, scale_factor: int) -> Tensor:
@@ -568,7 +567,7 @@ def poly_loss(
     """
     if target.ndim == x.ndim - 1:
         logp, indices, valid = _target_logp(x, target, ignore_index)
-        loss = -logp - eps * logp.expm1()
+        loss = -logp + eps * (1 - logp.exp())
         if weight is not None:
             loss = loss * weight.to(logp)[indices]
         return _reduce_loss(loss, valid, reduction)
@@ -576,7 +575,7 @@ def poly_loss(
         raise ValueError("invalid target shape")
 
     logp = _accumulate(x).log_softmax(1)
-    loss = target * (-logp - eps * logp.expm1())
+    loss = target * (-logp + eps * (1 - logp.exp()))
     if weight is not None:
         loss = loss * weight.to(logp).view(1, -1, *([1] * (x.ndim - 2)))
     if 0 <= ignore_index < x.shape[1]:
