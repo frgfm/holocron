@@ -97,3 +97,12 @@ def test_fitted_size():
     assert torch.equal(T.RandomZoomOut((4, 4), (1, 1))(x), padded)
     with pytest.raises(ValueError):
         T.RandomZoomOut((4, 4), (0, 1))
+
+
+def test_padded_resize_filters_high_frequencies():
+    x = (torch.arange(20) % 2).float().expand(1, 10, 20)
+    padded = T.Resize((4, 4), ResizeMethod.PAD, antialias=False)(x)[:, 1:3]
+    unfiltered = T.Resize((2, 4), antialias=False)(x)
+    assert torch.equal(padded, T.Resize((2, 4))(x))
+    assert not torch.equal(padded, unfiltered)
+    assert torch.equal(T.RandomZoomOut((4, 4), (1, 1), antialias=False)(x)[:, 1:3], unfiltered)

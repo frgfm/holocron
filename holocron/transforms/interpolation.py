@@ -41,7 +41,8 @@ class Resize(T.Resize):
         size: the desired height and width of the image in pixels
         mode: the resizing scheme ("squish" is similar to PyTorch, "pad" will preserve the aspect ratio and pad)
         pad_mode: padding mode when `mode` is "pad"
-        kwargs: the keyword arguments of [`torchvision.transforms.v2.Resize`][torchvision.transforms.v2.Resize]
+        kwargs: options for [`torchvision.transforms.v2.Resize`][torchvision.transforms.v2.Resize].
+            `antialias` applies to squish mode. Padded bilinear and bicubic resizing always use antialiasing.
     """
 
     def __init__(
@@ -56,6 +57,8 @@ class Resize(T.Resize):
         if not isinstance(size, (tuple, list)) or len(size) != 2 or any(not isinstance(s, int) or s <= 0 for s in size):
             raise ValueError("size is expected to be a sequence of 2 positive integers")
         super().__init__(size, **kwargs)
+        if mode == ResizeMethod.PAD:
+            self.antialias = True
         self.mode: ResizeMethod = mode
         self.pad_mode: str = pad_mode
         self.size: tuple[int, int]
@@ -104,6 +107,8 @@ class RandomZoomOut(Resize):
         super().__init__(size, ResizeMethod.PAD, **kwargs)
         if len(scale) != 2 or not 0 < scale[0] <= scale[1] <= 1:
             raise ValueError("expected 0 < scale[0] <= scale[1] <= 1")
+        # Zoom has always honored the caller's interpolation settings.
+        self.antialias = kwargs.get("antialias", True)
         self.scale = scale
 
     def get_params(self, image: Image.Image | torch.Tensor) -> tuple[int, int]:  # noqa: D102
