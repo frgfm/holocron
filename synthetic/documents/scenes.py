@@ -250,7 +250,7 @@ def sign_word(rng, fr, vocabulary=()):
         text = terms[int(len(terms) * rng.random() ** 2)]
         if rng.random() < 0.07:
             text = rng.choice(("#", "&", "@", "")) + text + rng.choice((".", "!", "?", "'s", "&", "-"))
-    return rng.choice((text.upper(),) * 4 + (text.title(), text))
+    return rng.choice((text.upper(),) * 4 + (text.capitalize() if text.endswith("'s") else text.title(), text))
 
 
 def _signs(plan, rng, records, vocabulary):
@@ -315,7 +315,6 @@ def _signs(plan, rng, records, vocabulary):
             plan.background.paste(paper, (0, 0, *layer.size), layer)
         for j in range(n):
             dy = (j - (n - 1) / 2) * pitch
-            # Adjacent words share a sign and baseline but retain separate corners.
             count = rng.randint(1, min(4, max(1, round(w / (2.15 * size)))))
             words = [sign_word(rng, plan.language == "fr", vocabulary) for _ in range(count)]
             gap = max(2, round(size * rng.uniform(0.11, 0.58)))
@@ -325,9 +324,8 @@ def _signs(plan, rng, records, vocabulary):
             for k, (text, span) in enumerate(zip(words, spans, strict=True)):
                 dx = start + span / 2
                 left, top = round(x + c * dx - si * dy - span / 2), round(y + si * dx + c * dy - size / 2)
-                plan.slots.append(
-                    Slot(text, left, top, span, face, "sign", i, "center", column=k, angle=angle, ink=ink)
-                )
+                slot = Slot(text, left, top, span, face, "sign", i, "center", column=k, angle=angle, ink=ink)
+                plan.slots.append(slot)
                 start += span + gap
     # Mix coarse reflections and fine texture at several distances.
     noise = np.random.default_rng(rng.getrandbits(64))

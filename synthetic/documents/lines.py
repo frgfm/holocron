@@ -306,7 +306,7 @@ def _sign_strip(data, text, rng):
     matrix[:, 2] -= matrix[:, :2] @ (left, top)
     a = warp(a, matrix, (width + left + right, height + top + bottom), threads=1)
     if rng.random() < 0.43:
-        # A second exposure displaced along the dominant motion axis.
+        # A displaced second exposure.
         delta = rng.randint(1, max(2, round(height * 0.16)))
         axis = rng.choice((0, 1, 1))
         shifted = a.take(np.arange(a.shape[axis]) - delta, axis=axis, mode="clip")
@@ -316,11 +316,9 @@ def _sign_strip(data, text, rng):
         shadow = noise.integers(0, rng.randint(36, 166), size=(3, 5), dtype=np.uint8)
         a = np.minimum(a.astype(np.uint16) + resize(shadow, a.shape[::-1], threads=1), 255).astype(np.uint8)
     if rng.random() < 0.33:
-        # Bloom or sharpening.
         b = a.astype(np.float32)
         a = (b + (b - _blur(a, 1.3)) * rng.uniform(-0.52, 1.1)).clip(0, 255).astype(np.uint8)
     if rng.random() < 0.24:
-        # Glare across a letter.
         i = rng.randrange(a.shape[1])
         span = slice(i, i + rng.randint(1, max(2, height // 5)))
         a = a.copy()
@@ -339,28 +337,35 @@ def _sign_strip(data, text, rng):
     return strip_tensor(a, rng if rng.random() < 0.36 else None, text=text)[0], text
 
 
+def _sign_boxes(quads, columns, regions):
+    # Enclose all eight corners in the sign's frame.
+    pairs = np.flatnonzero(np.diff(np.maximum(columns, 0)) == 1)
+    boxes = np.asarray(quads, float)
+    a, b = boxes[pairs], boxes[pairs + 1]
+    frame = np.stack((b.mean(1) - a.mean(1), a[:, 3] - a[:, 0] + b[:, 2] - b[:, 1]), 1)
+    points = np.concatenate((a, b), 1) @ np.linalg.inv(frame)
+    both = np.where([[0, 0], [1, 0], [1, 1], [0, 1]], points.max(1)[:, None], points.min(1)[:, None])
+    boxes = np.concatenate((boxes, both @ frame))
+    if len(regions):
+        # One label per proposal.
+        regions = np.asarray(regions)
+        dist = np.linalg.norm(boxes[:, None] - regions, axis=3).max(2)
+        i, j = dist.argmin(1), np.arange(len(boxes))
+        use = (dist[j, i] < 0.46 * axes(boxes)[3]) & (dist.argmin(0)[i] == j)
+        boxes[use] = regions[i[use]]
+    return boxes, pairs
+
+
 def _sign_crops(pages, rng, propose):
     for page in pages:
         if page.layout != "signs" or not page.lines:
             continue
         image = np.asarray(page.image)
-        regions = np.asarray(propose(image))
-        # A merged crop needs both words. Columns restart on each sign row.
-        boxes = np.asarray(page.quads)
+        boxes, pairs = _sign_boxes(page.quads, [line.column for line in page.lines], propose(image))
         texts = [line.text for line in page.lines]
-        pairs = np.flatnonzero([line.column > 0 for line in page.lines[1:]])
-        both = boxes[pairs]
-        both[:, 1:3] = boxes[pairs + 1, 1:3]
-        boxes = np.concatenate((boxes, both))
         texts += [texts[i] + " " + texts[i + 1] for i in pairs]
-        if len(regions):
-            dist = np.linalg.norm(boxes[:, None] - regions, axis=3).max(2)
-            # Only mutual matches give one label per crop.
-            i, j = dist.argmin(1), np.arange(len(boxes))
-            use = (dist[j, i] < 0.46 * axes(boxes)[3]) & (dist.argmin(0)[i] == j)
-            boxes[use] = regions[i[use]]
         for text, box, u, v, w, h in zip(texts, boxes, *axes(boxes), strict=True):
-            if h < 6 or not 0.72 * h < w < 16 * h:
+            if h < 6 or not 0.72 * h < w < 32 * h:
                 continue
             left, right = (rng.uniform(-0.09, 0.14) * h / w for _ in range(2))
             y = rng.uniform(-0.10, 0.11)

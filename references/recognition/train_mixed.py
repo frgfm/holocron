@@ -518,9 +518,8 @@ def _train_signs(args, base, pages, scenes, fonts):
     detector.oriented.requires_grad_(True)
     word_rng = random.Random(args.seed + 1)  # noqa: S311
 
-    direction = None
-    if args.field_steps and base.get("rectify"):
-        direction = CropDirection().eval()
+    direction = CropDirection().eval() if args.field_steps and base.get("rectify") else None
+    if direction:
         direction.load_state_dict(base["direction"])
 
     @torch.no_grad()
@@ -532,9 +531,9 @@ def _train_signs(args, base, pages, scenes, fonts):
         detector.oriented.eval()
         out = detector.orientation(pixels[None, None].to(device))[1][0].cpu().numpy()
         boxes = list(islice(regions(out, np.array([w, h]) / size, strong=3, signs=True), 64))
-        if direction and boxes:
-            return adjust(image, boxes, lambda x: direction(torch.from_numpy(x)).numpy())
-        return boxes
+        if not (direction and boxes):
+            return boxes
+        return adjust(image, boxes, lambda x: direction(torch.from_numpy(x)).numpy())
 
     if not args.field_steps:
         if args.detector_steps:

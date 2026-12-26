@@ -209,7 +209,7 @@ Check plate letters and digits before copying. [iPhone export](../../apps/ios/RE
 
 ### Screens and signs
 
-Start from [Fields and plates](#fields-and-plates) or a refined checkpoint. Train both networks on signs and replay documents. A crop can cover one word or two neighbors.
+Use [Fields and plates](#fields-and-plates) or a refined checkpoint. Regenerate signs to train on word pairs.
 
 ```sh
 "${render[@]}" --layouts panel labels dispatch columns register graphics screen equipment \

@@ -114,8 +114,7 @@ def export(checkpoint: Path, output: Path) -> None:
 
         def convert(name, inputs, outputs, examples):
             model = getattr(net, name)
-            threshold = 512
-            deployed = pack_reader(model, threshold) if name == "reader" and version >= 5 else model
+            deployed = pack_reader(model, 512) if name == "reader" and version >= 5 else model
             if name == "detector" and net.metadata.get("signs"):
                 traced = torch.jit.script(SceneDetector(model, examples[0][0]))
                 inputs.append(ct.TensorType("skip", shape=(1,), dtype=np.float32))
@@ -131,9 +130,9 @@ def export(checkpoint: Path, output: Path) -> None:
                 compute_units=ct.ComputeUnit.CPU_ONLY,
             )
             if name != "layout":
-                # Keep the small projections in FP16. Their rounding errors compound across the reader profiles.
-                limit = 8192 if name == "reader" and net.metadata.get("signs") else threshold
-                quantizer = opt.OpLinearQuantizerConfig(mode="linear_symmetric", weight_threshold=limit)
+                # Keep small sign projections in FP16 without changing fusion.
+                threshold = 8192 if name == "reader" and net.metadata.get("signs") else 512
+                quantizer = opt.OpLinearQuantizerConfig(mode="linear_symmetric", weight_threshold=threshold)
                 program = opt.linear_quantize_weights(program, config=opt.OptimizationConfig(global_config=quantizer))
             path = folder / f"{name}.mlpackage"
             program.save(str(path))
