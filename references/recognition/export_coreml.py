@@ -131,7 +131,9 @@ def export(checkpoint: Path, output: Path) -> None:
                 compute_units=ct.ComputeUnit.CPU_ONLY,
             )
             if name != "layout":
-                quantizer = opt.OpLinearQuantizerConfig(mode="linear_symmetric", weight_threshold=threshold)
+                # Keep the small projections in FP16. Their rounding errors compound across the reader profiles.
+                limit = 8192 if name == "reader" and net.metadata.get("signs") else threshold
+                quantizer = opt.OpLinearQuantizerConfig(mode="linear_symmetric", weight_threshold=limit)
                 program = opt.linear_quantize_weights(program, config=opt.OptimizationConfig(global_config=quantizer))
             path = folder / f"{name}.mlpackage"
             program.save(str(path))

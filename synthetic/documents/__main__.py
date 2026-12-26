@@ -30,6 +30,7 @@ def get_parser():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--font-dir", required=True, type=Path)
     parser.add_argument("--manifest", type=Path)
+    parser.add_argument("--sign-words", type=Path, nargs=2, metavar=("EN", "FR"), help="ranked word lists for signs")
     parser.add_argument("--held-out", nargs="+", default=["Noto Serif", "Ubuntu"])
     parser.add_argument("--split", choices=("train", "held"), default="train")
     parser.add_argument("--layouts", nargs="+", choices=ALL_LAYOUTS, default=LAYOUTS)
@@ -75,8 +76,18 @@ def main(args):
         "versions": versions,
         "fonts": fonts,
         "sources": manifest["source_revisions"] if manifest else {},
-        "configuration": {k: v for k, v in vars(args).items() if k not in {"output", "manifest", "font_dir"}},
+        "configuration": {
+            k: v for k, v in vars(args).items() if k not in {"output", "manifest", "font_dir", "sign_words"}
+        },
     }
+    if args.sign_words:
+        words = [path.read_text(encoding="utf-8").split() for path in args.sign_words]
+        if "signs" not in args.layouts or not all(words):
+            raise ValueError("--sign-words requires signs and two nonempty lists")
+        allowed = set(DOCUMENT_ALPHABET)
+        if any(len(w) > 24 or set(w + w.upper() + w.title()) - allowed for group in words for w in group):
+            raise ValueError("use words up to 24 characters in the document alphabet")
+        recipe["vocabulary"] = words
     examples = variants(
         selected,
         args.seed,
@@ -87,6 +98,7 @@ def main(args):
         renderers=args.renderers,
         detail=args.detail,
         threads=args.threads,
+        vocabulary=recipe.get("vocabulary", ()),
     )
     args.output.mkdir(parents=True, exist_ok=True)
     if any(args.output.iterdir()):

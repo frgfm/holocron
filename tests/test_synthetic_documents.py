@@ -18,6 +18,7 @@ from references.recognition.ocr import DocumentOCR, ReceiptReader
 from references.recognition.runtime import CompactOCR, rectified_strip
 from references.recognition.synth_ocr import training_records
 from synthetic.documents import __main__ as exporter
+from synthetic.documents import lines
 from synthetic.documents.audit import audit, check_geometry, check_text
 from synthetic.documents.capture import annotations, capture
 from synthetic.documents.corpus import Corpus, document
@@ -221,6 +222,13 @@ def test_price_endings():
     prices = [receipt_text(rng, 6) for _ in range(1000)]
     assert 400 < sum(p.endswith("0") for p in prices) < 700
     assert 200 < sum(p.endswith((".00", ",00")) for p in prices) < 400
+
+
+def test_sign_neighbors(records):
+    args = {"layouts": ["signs"], "captures": ["clean"], "vocabulary": [["east"], ["ouest"]]}
+    page = document(*next(variants(records, 8, 1, **args)))
+    crops = lines._sign_crops([page], random.Random(1), lambda _: [])  # noqa: S311
+    assert [t for _, t in crops if " " in t] == ["east NERWASU", "EAST EAST"]
 
 
 def _check_mixed(base, train, fonts, held, engine):

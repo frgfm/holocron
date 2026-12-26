@@ -45,7 +45,7 @@ Add `--layouts labels margin dispatch plates` to the [generation command](#fast-
 
 [Field training](../references/recognition/COMPACT.md#fields-and-plates) uses `screen`, text-free `graphics`, `equipment` labels and `vehicle` plates.
 
-Use `panel` for one or two columns or `--layouts signs --captures photo` for [angled storefronts](../references/recognition/COMPACT.md#screens-and-signs). Words share a sign’s `block` but keep individual corners.
+Use `panel` for one or two columns or `--layouts signs --captures photo` for [angled storefronts](../references/recognition/COMPACT.md#screens-and-signs). Words share a sign’s `block`. Their `column` resets per row. Optional `--sign-words en.txt fr.txt` saves both UTF-8 lists in the recipe. Put common words first.
 
 Only `dispatch` needs the optional ZXing-C++ encoder (`uv sync --locked --only-group ocr-symbols`). Choose **Graphics and codes** in the viewer to inspect charts, icons, plates and codes. Printed captions stay in the transcript. Encoded values stay in the annotations, even after simulated damage.
 
