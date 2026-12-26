@@ -201,6 +201,7 @@ def test_get_model(monkeypatch):
             assert model.default_cfg is checkpoint
             assert calls[-1] == (model, checkpoint.meta.url, {"progress": False})
         assert model.head[-1].out_features == 10
+        assert get_model("mobileone_s0", pretrained=True, num_classes=3).head.out_features == 3
 
 
 @pytest.mark.parametrize(

@@ -54,63 +54,56 @@ class _TrainLoader(DataLoader):
         for batch, target in super().__iter__():
             images = batch.to(self.device, non_blocking=True)
             labels = target.to(self.device, non_blocking=True)
-            if images.dtype == torch.uint8:
+            if self.normalize is not None:
                 images = self.normalize(images.float().mul_(1 / 255))
             yield self.mixup(images, labels) if self.mixup else (images, labels)
 
 
 def _classifier(args, classes):
     if not args.pretrained or args.resume:
-        return get_model(args.arch, num_classes=len(classes))
+        kwargs = {"legacy": args.legacy_resnet152} if args.arch == "resnet152" else {}
+        return get_model(args.arch, num_classes=len(classes), **kwargs)
     if not get_model_info(args.arch).pretrained:
         raise ValueError(f"No pretrained weights available for {args.arch}")
     if classes == sorted(Imagenette._WNID_TO_CLASS):
         classes = IMAGENETTE.classes
     match = next((c for c in list_checkpoints(args.arch) if c.meta.categories == classes), None)
     model = get_model(args.arch, pretrained=True, checkpoint=match)
-    if match is None and (not isinstance(model.default_cfg, dict) or model.default_cfg["classes"] != classes):
-        if args.test_only:
-            raise ValueError("pretrained classes differ from validation classes")
-        # Replace only the final projection, even for equal-sized but unrelated label sets.
-        if hasattr(model, "classifier"):
-            head = model.classifier
-            model.classifier = (
-                nn.Conv2d(head.in_channels, len(classes), 1)
-                if isinstance(head, nn.Conv2d)
-                else nn.Linear(head.in_features, len(classes))
-            )
-        elif isinstance(model.head, nn.Sequential):
-            model.head[-1] = nn.Linear(model.head[-1].in_features, len(classes))
-        else:
-            model.head = nn.Linear(model.head.in_features, len(classes))
+    if match or (isinstance(model.default_cfg, dict) and model.default_cfg["classes"] == classes):
+        return model
+    if args.test_only:
+        raise ValueError("pretrained classes differ from validation classes")
+    # Replace the projection even for equal-sized but unrelated label sets.
+    name = "classifier" if hasattr(model, "classifier") else "head"
+    head = model.get_submodule(name)
+    if isinstance(head, nn.Sequential):
+        name += f".{len(head) - 1}"
+        head = head[-1]
+    model.set_submodule(
+        name,
+        nn.Conv2d(head.in_channels, len(classes), 1)
+        if isinstance(head, nn.Conv2d)
+        else nn.Linear(head.in_features, len(classes)),
+    )
     return model
 
 
 def plot_samples(
     images, targets, num_samples=8, *, classes=IMAGENETTE.classes, mean=IMAGENETTE.mean, std=IMAGENETTE.std
 ):
-    # Unnormalize image
     import matplotlib.pyplot as plt  # noqa: PLC0415
 
     nb_samples = min(num_samples, images.shape[0])
-    num_cols = min(nb_samples, 4)
-    num_rows = math.ceil(nb_samples / num_cols)
-    _, axes = plt.subplots(num_rows, num_cols, figsize=(20, 5), squeeze=False)
-    samples = images[:nb_samples] * torch.tensor(std)[:, None, None] + torch.tensor(mean)[:, None, None]
-    for idx in range(nb_samples):
-        img = to_pil_image(samples[idx])
-
-        row = int(idx / num_cols)
-        col = idx - row * num_cols
-
-        axes[row][col].imshow(img)
-        axes[row][col].axis("off")
-        if targets.ndim == 1:
-            axes[row][col].set_title(classes[targets[idx].item()])
+    cols = min(nb_samples, 4)
+    _, axes = plt.subplots(math.ceil(nb_samples / cols), cols, figsize=(20, 5), squeeze=False)
+    images = images[:nb_samples] * torch.tensor(std)[:, None, None] + torch.tensor(mean)[:, None, None]
+    for ax, img, label in zip(axes.flat, images, targets, strict=False):
+        ax.imshow(to_pil_image(img))
+        ax.axis("off")
+        if label.ndim:
+            ax.set_title(" ".join(f"{classes[i]} ({label[i]:.2f})" for i in torch.where(label > 0)[0]))
         else:
-            class_idcs = torch.where(targets[idx] > 0)[0]
-            info = [f"{classes[idx_.item()]} ({targets[idx, idx_]:.2f})" for idx_ in class_idcs]
-            axes[row][col].set_title(" ".join(info))
+            ax.set_title(classes[label.item()])
 
     plt.show()
 
@@ -131,7 +124,6 @@ def _train(args, on_epoch_end=None, on_setup=None, *, model=None):
     torch.manual_seed(args.seed)
     torch.backends.cudnn.benchmark = True
 
-    # Data loading
     train_loader, val_loader = None, None
 
     imagenette = args.dataset.lower() == "imagenette"
@@ -183,7 +175,7 @@ def _train(args, on_epoch_end=None, on_setup=None, *, model=None):
             loader_cls=_TrainLoader,
             device=resolve_device(args.device),
             prefetch_factor=prefetch,
-            normalize=normalize,
+            normalize=None if args.random_erase else normalize,
             mixup=Mixup(len(classes), args.mixup_alpha) if args.mixup_alpha else None,
         )
 
@@ -223,7 +215,6 @@ def _train(args, on_epoch_end=None, on_setup=None, *, model=None):
 
     criterion = nn.CrossEntropyLoss(label_smoothing=args.label_smoothing)
 
-    # Create the contiguous parameters.
     optimizer = create_optimizer(model, args)
 
     trainer = ClassificationTrainer(
@@ -286,12 +277,12 @@ def get_parser():
     group.add_argument("data_path", type=str, help="path to dataset folder")
     group.add_argument("--dataset", default="imagenette", type=str, help="dataset to train on")
     group.add_argument("--arch", default="darknet19", type=str, help="architecture to use")
+    group.add_argument("--legacy-resnet152", action="store_true", help="Restore an 86-block third stage")
     group.add_argument("--pretrained", action="store_true", help="Use pre-trained models from the modelzoo")
     group.add_argument("--output-file", default="./checkpoints/checkpoint.pth", help="path where to save")
     group.add_argument("--resume", default="", help="resume from checkpoint")
     group.add_argument("--seed", default=0, type=int, help="random seed")
     add_loading_args(parser)
-    parser.set_defaults(workers=2)
     parser.add_argument("--threads", type=int, help="CPU intra-op threads; defaults to PyTorch's current setting")
     # Transformations
     group = parser.add_argument_group("Transformations")

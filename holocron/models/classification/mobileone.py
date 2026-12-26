@@ -13,7 +13,7 @@ from torch import nn
 from holocron.nn import GlobalAvgPool2d, init
 
 from ..checkpoints import Checkpoint, _handle_legacy_pretrained
-from ..utils import _check_eval, _checkpoint, _configure_model, _imagenette_recipe, _RepBranches, conv_sequence
+from ..utils import _check_eval, _checkpoint, _configure_model, _imagenette_recipe, _RepBranches
 
 __all__ = [
     "MobileOne",
@@ -44,17 +44,9 @@ class DepthConvBlock(_RepBranches):
         layers = [norm_layer(channels)] if stride == 1 else []
         layers.extend([
             nn.Sequential(
-                *conv_sequence(
-                    channels,
-                    channels,
-                    kernel_size=k,
-                    padding=k // 2,
-                    stride=stride,
-                    norm_layer=norm_layer,
-                    groups=channels,
-                )
+                nn.Conv2d(channels, channels, k, stride, k // 2, groups=channels, bias=False), norm_layer(channels)
             )
-            for k in [1, *([3] * num_blocks)]
+            for k in [1] + [3] * num_blocks
         ])
         super().__init__(layers)
 
@@ -73,7 +65,7 @@ class PointConvBlock(_RepBranches):
             norm_layer = nn.BatchNorm2d
         layers = [norm_layer(out_channels)] if out_channels == in_channels else []
         layers.extend([
-            nn.Sequential(*conv_sequence(in_channels, out_channels, kernel_size=1, norm_layer=norm_layer))
+            nn.Sequential(nn.Conv2d(in_channels, out_channels, 1, bias=False), norm_layer(out_channels))
             for _ in range(num_blocks)
         ])
         super().__init__(layers)
@@ -91,8 +83,6 @@ class MobileOneBlock(nn.Sequential):
         act_layer: nn.Module | None = None,
         norm_layer: Callable[[int], nn.Module] | None = None,
     ) -> None:
-        if norm_layer is None:
-            norm_layer = nn.BatchNorm2d
         if act_layer is None:
             act_layer = nn.ReLU(inplace=True)
 
@@ -121,8 +111,6 @@ class MobileOne(nn.Sequential):
         act_layer: nn.Module | None = None,
         norm_layer: Callable[[int], nn.Module] | None = None,
     ) -> None:
-        if norm_layer is None:
-            norm_layer = nn.BatchNorm2d
         if act_layer is None:
             act_layer = nn.ReLU(inplace=True)
 
@@ -133,11 +121,8 @@ class MobileOne(nn.Sequential):
         # Stem
         layers: list[nn.Module] = [MobileOneBlock(in_channels, in_planes, overparam_factor, 2, act_layer, norm_layer)]
 
-        # Consecutive convolutional blocks
         for num_blocks_, planes_ in zip(num_blocks, planes, strict=True):
-            # Stride & channel changes
             stage = [MobileOneBlock(in_planes, planes_, overparam_factor, 2, act_layer, norm_layer)]
-            # Depth
             stage.extend([
                 MobileOneBlock(planes_, planes_, overparam_factor, 1, act_layer, norm_layer)
                 for _ in range(num_blocks_ - 1)
@@ -154,7 +139,6 @@ class MobileOne(nn.Sequential):
             ])
         )
 
-        # Init all layers
         init.init_module(self, nonlinearity="relu")
 
     def reparametrize(self) -> None:
@@ -172,9 +156,13 @@ def _mobileone(
     overparam_factor: int,
     **kwargs: Any,
 ) -> MobileOne:
-    # Build the model
-    model = MobileOne([2, 8, 10, 1], width_multipliers, overparam_factor, **kwargs)
-    return _configure_model(model, checkpoint, progress=progress)
+    outputs = len(checkpoint.meta.categories) if checkpoint else kwargs.get("num_classes", 10)
+    classes = kwargs.pop("num_classes", outputs)
+    model = MobileOne([2, 8, 10, 1], width_multipliers, overparam_factor, outputs, **kwargs)
+    _configure_model(model, checkpoint, progress=progress)
+    if classes != outputs:
+        model[-1] = nn.Linear(model[-1].in_features, classes)
+    return model
 
 
 class MobileOne_S0_Checkpoint(Enum):

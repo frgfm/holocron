@@ -230,9 +230,7 @@ def _rexnet(
     depth_mult: float,
     **kwargs: Any,
 ) -> ReXNet:
-    if checkpoint is None:
-        return _configure_model(ReXNet(width_mult, depth_mult, **kwargs), None)
-    outputs = len(checkpoint.meta.categories)
+    outputs = len(checkpoint.meta.categories) if checkpoint else kwargs.get("num_classes", 1000)
     classes = kwargs.pop("num_classes", outputs)
     model = ReXNet(width_mult, depth_mult, num_classes=outputs, **kwargs)
     _configure_model(model, checkpoint, progress=progress)

@@ -4,12 +4,17 @@
 # See LICENSE or go to <https://www.apache.org/licenses/LICENSE-2.0> for full license details.
 
 
+from functools import lru_cache
+
 import torch
 from torch import Tensor
 from torch.distributions.beta import Beta
 from torch.utils.data import default_collate
 
 __all__ = ["Mixup"]
+
+
+_beta = lru_cache(maxsize=1)(Beta)
 
 
 class Mixup(torch.nn.Module):
@@ -35,9 +40,8 @@ class Mixup(torch.nn.Module):
         super().__init__()
         self.num_classes: int = num_classes
         if alpha < 0:
-            raise ValueError("`alpha` only takes positive values")
+            raise ValueError("`alpha` must be non-negative")
         self.alpha = alpha
-        self._beta = Beta(alpha, alpha) if alpha else None
 
     def forward(self, inputs: Tensor, targets: Tensor) -> tuple[Tensor, Tensor]:  # noqa: D102
         if targets.ndim == 1 and self.num_classes > 1:
@@ -48,8 +52,8 @@ class Mixup(torch.nn.Module):
             targets = targets.to(inputs)
             if targets.ndim == 1:
                 targets = targets[:, None]
-        if self._beta is not None:
-            lam = 1 - self._beta.sample().item()
+        if self.alpha:
+            lam = 1 - _beta(self.alpha, self.alpha).sample().item()
             index = torch.randperm(len(inputs), device=inputs.device)
             inputs.lerp_(inputs.index_select(0, index), lam)
             targets.lerp_(targets.index_select(0, index), lam)

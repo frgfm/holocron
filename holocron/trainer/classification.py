@@ -74,7 +74,12 @@ class ClassificationTrainer(Trainer):
         stats = torch.zeros(5, device=self.device)
         total, normalizer, count, top1, top5 = stats.unbind()
         with self._evaluation() as (criterion, reduction):
-            weight = criterion.weight if isinstance(criterion, (nn.CrossEntropyLoss, nn.NLLLoss)) else None
+            # For class logits, mutual-channel diversity is one per valid example.
+            weight = (
+                criterion.weight
+                if isinstance(criterion, (nn.CrossEntropyLoss, nn.NLLLoss, MutualChannelLoss))
+                else None
+            )
             mean = getattr(criterion, "reduction", "mean") == "mean"
             for x, target in self.val_loader:
                 x, target = self.to_cuda(x, target)
@@ -141,6 +146,9 @@ class ClassificationTrainer(Trainer):
         """
         import matplotlib.pyplot as plt  # noqa: PLC0415
 
+        if not self.is_binary and classes is None:
+            raise AssertionError("arg 'classes' must be specified for multi-class classification")
+
         # Rank scalar losses on the host. Copy only new winners and keep at most num_samples.
         best = [torch.empty(0)] * 4
         with self._evaluation("none") as (criterion, _):
@@ -161,9 +169,6 @@ class ClassificationTrainer(Trainer):
                         torch.cat((old[keep], new[add].cpu())) if previous else new[add].cpu()
                         for old, new in zip(best, batch, strict=True)
                     ]
-
-        if not self.is_binary and classes is None:
-            raise AssertionError("arg 'classes' must be specified for multi-class classification")
 
         losses, images, logits, targets = best
         if not len(losses):

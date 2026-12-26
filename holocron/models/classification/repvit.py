@@ -49,10 +49,7 @@ class _ConvNorm(nn.Sequential):
         norm = nn.BatchNorm2d(out_channels)
         super().__init__(conv, norm)
 
-        if norm.weight is not None:
-            nn.init.constant_(norm.weight, bn_weight_init)
-        if norm.bias is not None:
-            nn.init.zeros_(norm.bias)
+        nn.init.constant_(norm.weight, bn_weight_init)
 
     @torch.no_grad()
     def reparametrize(self) -> nn.Conv2d:
@@ -104,17 +101,9 @@ class _RepVGGDW(nn.Module):
     @torch.no_grad()
     def reparametrize(self) -> nn.Conv2d:
         conv3 = self.conv3.reparametrize()
-        conv3_bias, conv1_bias = cast(Tensor, conv3.bias), cast(Tensor, self.conv1.bias)
-
         conv3.weight[..., 1, 1].add_(self.conv1.weight[..., 0, 0]).add_(1)
-        conv3_bias.add_(conv1_bias)
-
-        norm_weight, norm_bias = cast(Tensor, self.norm.weight), cast(Tensor, self.norm.bias)
-        running_mean, running_var = cast(Tensor, self.norm.running_mean), cast(Tensor, self.norm.running_var)
-        scale = norm_weight / torch.sqrt(running_var + self.norm.eps)
-        conv3.weight.mul_(scale.view(-1, 1, 1, 1))
-        conv3_bias.sub_(running_mean).mul_(scale).add_(norm_bias)
-        return conv3.train(self.training)
+        cast(Tensor, conv3.bias).add_(self.conv1.bias)
+        return nn.utils.fuse_conv_bn_eval(conv3, self.norm)
 
 
 class _RepViTBlock(nn.Module):
@@ -147,16 +136,10 @@ class _RepViTBlock(nn.Module):
         return self.channel_mixer(self.token_mixer(x))
 
     def reparametrize(self) -> None:
-        token_mixer = self.token_mixer
-        first = token_mixer[0]
-        if isinstance(first, (_ConvNorm, _RepVGGDW)):
-            token_mixer[0] = first.reparametrize()
-        if isinstance(token_mixer[-1], _ConvNorm):
-            token_mixer[-1] = token_mixer[-1].reparametrize()
-
-        channel_mixer = cast(nn.Sequential, self.channel_mixer.block)
-        channel_mixer[0] = cast(_ConvNorm, channel_mixer[0]).reparametrize()
-        channel_mixer[-1] = cast(_ConvNorm, channel_mixer[-1]).reparametrize()
+        for mixer in (self.token_mixer, self.channel_mixer.block):
+            for i, layer in enumerate(mixer):
+                if isinstance(layer, (_ConvNorm, _RepVGGDW)):
+                    mixer[i] = layer.reparametrize()
 
 
 class RepViT(nn.Sequential):

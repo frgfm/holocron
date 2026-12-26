@@ -291,6 +291,7 @@ def mutual_channel_loss(
     b, c = x.shape[:2]
     if xi < 1 or c % xi:
         raise ValueError("The number of channels must be a multiple of a positive xi")
+    spatial_dims = x.shape[2:]
     x = _accumulate(x).reshape(b, c // xi, xi, -1)
     valid = target != ignore_index
 
@@ -299,7 +300,7 @@ def mutual_channel_loss(
     if training and xi > 1:
         mask = torch.rand(c // xi, xi, device=x.device).argsort(1) < xi // 2
         discr = x.masked_fill(mask[None, :, :, None], torch.finfo(x.dtype).min)
-    logits = discr.max(2).values.reshape(b, c // xi, *target.shape[1:])
+    logits = discr.max(2).values.reshape(b, c // xi, *spatial_dims)
     if weight is not None:
         weight = weight.to(x)
     ce = F.cross_entropy(logits, target, weight, ignore_index=ignore_index, reduction="none")
@@ -521,8 +522,10 @@ def dice_loss(
         Weighted mean Dice loss.
 
     Raises:
-        ValueError: if gamma or eps is non-positive
+        ValueError: if shapes differ, lack spatial dimensions, or gamma or eps is non-positive
     """
+    if x.ndim < 3 or x.shape != target.shape:
+        raise ValueError("expected matching probability maps of shape (N, K, ...)")
     if gamma <= 0 or eps <= 0:
         raise ValueError("gamma and eps must be positive")
     x, target = _accumulate(x), _accumulate(target)

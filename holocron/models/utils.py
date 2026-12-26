@@ -101,7 +101,7 @@ def conv_sequence(
     if callable(attention_layer):
         conv_seq.append(attention_layer(bn_channels))
     if callable(drop_layer):
-        conv_seq.append(drop_layer(inplace=True))
+        conv_seq.append(drop_layer(inplace=act_layer is None and attention_layer is None))
 
     return conv_seq
 

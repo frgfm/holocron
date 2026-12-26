@@ -147,6 +147,7 @@ def test_success_and_independent_reader(configuration, monkeypatch, scheduler):
     assert type(provenance["source"]["dirty"]) is bool
     assert provenance["packages"]["torch"]
     assert "RandomResizedCrop" in provenance["preprocessing"]["train"]
+    assert "Normalize" in provenance["preprocessing"]["train"]
     assert len(provenance["initialization"]["state_dict_sha256"]) == 64
     assert (result["state"], result["exit_code"], result["actual_device"]) == ("completed", 0, "cpu")
     assert result["finished_at"]

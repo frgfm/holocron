@@ -4,7 +4,7 @@
 
 ### Compatibility
 
-- `resnet152()` now uses 36 blocks in stage three. Pass `legacy=True` to load previous 86-block checkpoints.
+- `resnet152()` now uses 36 blocks in stage three. Pass `legacy=True` or `--legacy-resnet152` in the classification and ONNX scripts for earlier checkpoints.
 - `PolyLoss(reduction="none")` now preserves the hard target shape and zeros ignored positions. Soft labels weight the whole Poly1 term.
 - The classification reference now uses CIFAR-10 statistics for CIFAR-10. Earlier runs used CIFAR-100 statistics.
 

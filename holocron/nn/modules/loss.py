@@ -159,7 +159,7 @@ class ClassBalancedWrapper(nn.Module):
         counts = num_samples.float()
         weights = (1 - beta) / -torch.expm1(counts * log(beta)) if beta else torch.ones_like(counts)
         if self.criterion.weight is not None:
-            weights = weights.to(self.criterion.weight) * self.criterion.weight
+            weights = weights.to(self.criterion.weight.device) * self.criterion.weight
         self.criterion.weight = weights
 
     def forward(self, x: Tensor, target: Tensor) -> Tensor:

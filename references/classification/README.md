@@ -19,7 +19,7 @@ From there, you can run your training with the following command
 uv run --project ../.. --no-sync python train.py imagenette2-320/ --arch darknet53 --lr 5e-3 -b 32 -j 16 --epochs 40 --opt adamp --sched onecycle
 ```
 
-Use `--pretrained` for transfer. The script selects a matching checkpoint when available and replaces the final projection for different classes. Train and validation folders must agree. For limited RAM, use `-j 0` to disable the two default workers. With random erasing off, workers queue byte images and normalization runs once per batch.
+Use `--pretrained` for transfer. The script selects a matching checkpoint when available and replaces the final projection for different classes. Train and validation folders must agree. For limited RAM, use `-j 0` to disable worker processes. With random erasing off, workers queue byte images and normalization runs once per batch.
 
 ## Synthetic character classification
 
