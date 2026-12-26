@@ -154,15 +154,7 @@ class CropDirection(torch.nn.Module):
         features = self.bank(images)
         # Pool offsets by the two ends of the word. Height and shear use the interior.
         a = self.fit(features[:, :20]).mean(2)
-        offsets = torch.stack(
-            (
-                a[:, 0, :4].mean(1),
-                a[:, 1, -4:].mean(1),
-                a[:, 2, 1:5].mean(1),
-                a[:, 2, 7:11].mean(1),
-                a[:, 3, 1:-1].mean(1),
-                a[:, 4, 1:-1].mean(1),
-            ),
-            1,
-        )
-        return torch.cat((self.head(features), offsets), 1)
+        # The two vertical offsets share a channel.
+        left, right, slope, height, shear = a.unbind(1)
+        offsets = (left[:, :4], right[:, -4:], slope[:, 1:5], slope[:, -5:-1], height[:, 1:-1], shear[:, 1:-1])
+        return torch.cat((self.head(features), *(v.mean(1, keepdim=True) for v in offsets)), 1)

@@ -384,12 +384,15 @@ def order_features(quads, size):
     ).astype(np.float32)
 
 
-def sensors(image, quads):
-    # Leave about half a line height at each end for clipped letters.
-    q = np.asarray(quads)
-    u, v = q[:, 1] - q[:, 0], q[:, 3] - q[:, 0]
-    h = np.linalg.norm(v, axis=1)
-    x = u * (0.6 * h / np.linalg.norm(u, axis=1))[:, None]
+def axes(q):
+    u, v = q[..., 1, :] - q[..., 0, :], q[..., 3, :] - q[..., 0, :]
+    return u, v, np.linalg.norm(u, axis=-1), np.linalg.norm(v, axis=-1)
+
+
+def sensors(image, q):
+    # Allow for clipped letters at both ends.
+    u, v, w, h = axes(q)
+    x = u * (0.6 * h / w)[:, None]
     y = v * 0.2
     wide = q + np.stack((-x - y, x - y, x + y, y - x), 1)
     pictures = np.stack([rectified_strip(image, box, (96, 16)) for box in wide])
@@ -400,7 +403,8 @@ def sensors(image, quads):
 
 
 def adjust(image, words, direction):
-    q, u, v, w, h = map(np.asarray, zip(*words, strict=True))
+    q = np.asarray(words)
+    u, v, w, h = axes(q)
     sensor = sensors(image, q)
     z = direction(sensor[:, None].astype(np.float32) / 255)[:, 5:]
     left, r, a, b, d, s = np.clip(
@@ -415,4 +419,4 @@ def adjust(image, words, direction):
     width, height = 2 * np.linalg.norm(x, axis=1), 2 * np.linalg.norm(y, axis=1)
     boxes = center[:, None] + np.stack((-x - y, x - y, x + y, y - x), 1)
     valid = (height >= 6) & (width > 0.72 * height) & (width < 32 * height)
-    return [(boxes[i], 2 * x[i], 2 * y[i], width[i], height[i]) if ok else words[i] for i, ok in enumerate(valid)]
+    return np.where(valid[:, None, None], boxes, q)

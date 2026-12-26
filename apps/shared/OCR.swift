@@ -376,9 +376,10 @@ struct OCR {
         var reader = self
         reader.field = true
         let frame = CGRect(x: 0, y: 0, width: w, height: h)
-        let padded = boxes.map { $0.insetBy(dx: -2, dy: -2).intersection(frame) }
-        let crops = try await Self.concurrent(padded) { [reader] box in
-            [0.81, 0.74, 0.69].map { reader.strip(box, page, w, occupancy: $0) }
+        let crops = try await Self.concurrent(boxes) { [reader] box -> [Strip] in
+            let padded = box.insetBy(dx: -2, dy: -2).intersection(frame)
+            guard let (ink, tight) = reader.crop(padded, page, w) else { return [] }
+            return ink.fields(padded, tight)
         }
         let lines = try await reader.best(crops, threshold: 0.7)
         return lines.count == boxes.count ? lines : nil
@@ -637,9 +638,8 @@ struct OCR {
                box.height < 0.8 * Double(image.height),
                abs(2 * box.midY - Double(image.height)) < box.height,
                rows.allSatisfy({ y in ink.data[(y * ink.pitch) ..< ((y + 1) * ink.pitch)].contains { $0 > 85 } }),
-               let line = try await best([[0.81, 0.74, 0.69].map {
-                   ink.fit(local: box, frame: box, transform: .identity, occupancy: $0)
-               }], threshold: 0.85).first, short || line.text.count >= 4 { return ([line], []) }
+               let line = try await best([ink.fields(box, box)], threshold: 0.85).first,
+               short || line.text.count >= 4 { return ([line], []) }
         }
         if field, textured, found.isEmpty, max(image.width, image.height) < 10 * min(image.width, image.height) {
             let plate = Array(maps.art.suffix(area))
@@ -1086,7 +1086,7 @@ struct OCR {
     }
 
     // Contrast, tight ink bounds and bilinear sampling match the training coordinates.
-    private func strip(_ box: CGRect, _ page: [UInt8], _ stride: Int, occupancy: Double? = nil) -> Strip {
+    private func crop(_ box: CGRect, _ page: [UInt8], _ stride: Int) -> (Ink, CGRect)? {
         let pad = Int((box.height * 0.06).rounded())
         let l = max(0, Int(box.minX) - pad), r = min(stride, Int(box.maxX) + pad)
         let w = r - l, h = Int(box.height)
@@ -1098,16 +1098,7 @@ struct OCR {
         let ink = Ink(a, width: w)
         let tight = ink.bounds.offsetBy(dx: CGFloat(l), dy: box.minY)
         let rule = tight.height <= CGFloat(max(3, page.count / stride / 250)) && tight.width > 65 * tight.height
-        if rule || tight.isEmpty {
-            return Strip(
-                local: box,
-                transform: .identity,
-                pixels: [Float](repeating: 1, count: 384),
-                ink: box,
-                width: 4
-            )
-        }
-        return ink.fit(local: box, frame: tight, transform: .identity, occupancy: occupancy ?? (field ? 0.81 : 0.86))
+        return rule || tight.isEmpty ? nil : (ink, tight)
     }
 
     struct Ink {
@@ -1139,18 +1130,19 @@ struct OCR {
                 dark = mid + 3 * edge < 2 * (lo + hi)
             } else { dark = bright ?? (hi - mid > 2 * (mid - lo)) }
             if dark { (lo, mid, hi) = (255 - hi, 255 - mid, 255 - lo) }
-            if h > 32 && bright == nil && !sign { hi = min(hi, mid + max(2, (mid - lo) / 16)) }
+            let trim = bright == nil && !sign
+            if trim && h > 32 { hi = min(hi, mid + max(2, (mid - lo) / 16)) }
             var x0 = w, y0 = h, x1 = 0, y1 = 0
             for i in a.indices {
                 a[i] = UInt8(clamping: (hi - Int(dark ? 255 - a[i] : a[i])) * 255 / (hi - lo))
-                if a[i] > 85 {
+                if trim && a[i] > 85 {
                     x0 = min(x0, i % w); x1 = max(x1, i % w + 1)
                     y0 = min(y0, i / w); y1 = max(y1, i / w + 1)
                 }
             }
             data = a
             pitch = w
-            bounds = bright != nil || sign ? CGRect(x: 0, y: 0, width: w, height: h) :
+            bounds = !trim ? CGRect(x: 0, y: 0, width: w, height: h) :
                 x1 > x0 && y1 > y0 ? CGRect(x: x0, y: y0, width: x1 - x0, height: y1 - y0) : .zero
         }
 
@@ -1168,6 +1160,10 @@ struct OCR {
             let a = pixel(x, y) * (1 - u) + pixel(x + 1, y) * u
             let b = pixel(x, y + 1) * (1 - u) + pixel(x + 1, y + 1) * u
             return (1 - v) * a + v * b
+        }
+
+        func fields(_ box: CGRect, _ frame: CGRect) -> [Strip] {
+            [0.81, 0.74, 0.69].map { fit(local: box, frame: frame, transform: .identity, occupancy: $0) }
         }
 
         func fit(local: CGRect, frame: CGRect, transform: CGAffineTransform, flip: Int = 0, occupancy: Double = 0.86) -> Strip {
@@ -1407,7 +1403,12 @@ struct OCR {
     }
 
     private func upright(_ boxes: [CGRect], _ page: [UInt8], _ width: Int) async throws -> [Line] {
-        let crops = try await Self.concurrent(boxes) { strip($0, page, width) }
+        let crops = try await Self.concurrent(boxes) { box in
+            guard let (ink, tight) = crop(box, page, width) else {
+                return Strip(local: box, transform: .identity, pixels: [Float](repeating: 1, count: 384), ink: box, width: 4)
+            }
+            return ink.fit(local: box, frame: tight, transform: .identity, occupancy: field ? 0.81 : 0.86)
+        }
         return try await read(crops).compactMap { $0 }.filter { $0.confidence >= 0.7 }
     }
 

@@ -14,6 +14,7 @@ extension OCR {
         var height: Double { 2 * length(y) }
         var axis: Vec { normalize(x) }
         var down: Vec { normalize(y) }
+        var isWord: Bool { height >= 6 && width > 0.72 * height && width < 32 * height }
         var origin: Vec { center - x - y }
 
         func sample(_ page: [UInt8], _ stride: Int, size: (Int, Int)? = nil) -> (data: [UInt8], width: Int) {
@@ -296,12 +297,12 @@ extension OCR {
             let e = Vec(cos(theta), sin(theta)), normal = Vec(-e.y, e.x) + skew * e
             let x = e * (0.5 * w + 0.375 * h * (r - l + 0.08 * dy))
             let out = Region(center: center, x: x, y: normal * (h * (0.125 + 0.52125 * dy)))
-            return out.width > 0.72 * out.height && out.height >= 6 && out.width < 32 * out.height ? out : q
+            return out.isWord ? out : q
         }
     }
 
     func signs(_ regions: [Region], _ page: [UInt8], _ width: Int) async throws -> [Line] {
-        let words = regions.filter { $0.height >= 6 && $0.width > 0.72 * $0.height && $0.width < 32 * $0.height }
+        let words = regions.lazy.filter(\.isWord)
         // Try both polarities on selected words. In a street scene a sloped
         // baseline can belong to upright letters on a receding storefront.
         let views: [(Double, Double, Double)] = field

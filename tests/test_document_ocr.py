@@ -63,12 +63,16 @@ def test_detection_targets_round_trip_without_merging_columns():
 
 
 def test_sign_offsets():
-    # Reverse the corners of a slanted word. A neighboring proposal must stay unmatched.
+    # One reversed word and one unrelated proposal.
     quad = [[(31, 18), (71, 18), (69, 10), (29, 10)]]
     x = np.array([[40, 0], [40, 0]])
     offsets, keep = crop_targets(np.array([[48, 14], [108, 14]]), x, x[:, ::-1] / 4, quad)
     assert keep.tolist() == [True, False]
     np.testing.assert_allclose(offsets[0], [0.2, 0.2, 0, 0, np.log(0.8), 0.25], atol=1e-6)
+    box = np.array([[(28, 9), (68, 9), (68, 19), (28, 19)]])
+    pred = np.pad(offsets[:1] * [3, 3, 7, 7, 3, 3], ((0, 0), (5, 0)))
+    (q,) = ocr.adjust(np.zeros((32, 96), np.uint8), box, lambda _: pred)
+    np.testing.assert_allclose(q[[0, 2]], [[27.905, 8.58], [71.095, 19.42]])
 
 
 def test_narrow_detector_crop_keeps_padding_empty():
@@ -159,8 +163,10 @@ def test_field_masks_preserve_words_and_ignore_weak_chart_text():
     assert CompactOCR._single(engine, gray, art)[0] == "12 € HT"
     button = Line("Open", lines[0].box, "")
     assert CompactOCR._scene(engine, [button], gray, art, 8, {("Open", button.box): 1}) == [button]
-    engine._read = lambda crops, _, **_kw: [("EXIT", 0.9 if i >= len(crops) // 2 else 0.7) for i in range(len(crops))]
+    # Weak duplicates must not outvote the tight, reversed crop.
+    engine._read = lambda crops, _, **_kw: [("STOP", 0.61)] * (len(crops) - 1) + [("EXIT", 0.62)]
     (sign,) = engine._signs(gray.T, None)
+    assert (sign.text, sign.box) == ("EXIT", (5, 5, 27, 155))
     assert sign.quad[0][1] > sign.quad[1][1]
 
 

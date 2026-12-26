@@ -40,8 +40,8 @@ from synthetic.imaging import inverse, project, resize, warp
 
 
 def oriented_targets(points, side, signs=False):
-    # Score the central 40% of each strip at half resolution. Double angles
-    # encode the undirected axis continuously across the 180 degree boundary.
+    # Double angles encode the undirected axis across the 180 degree boundary.
+    end, band, margin = (0.18, 0.27, 0.15) if signs else (0.12, 0.21, 0.1)
     target = np.zeros((4, side, side), np.float32)
     lo = np.floor(points.min(1) / 2).astype(int).clip(0, side)
     hi = np.ceil(points.max(1) / 2).astype(int).clip(0, side)
@@ -57,10 +57,9 @@ def oriented_targets(points, side, signs=False):
         right, bottom = hi[i]
         xs = np.arange(left, right, dtype=np.float32) * 2 + 1 - center[0]
         ys = np.arange(top, bottom, dtype=np.float32)[:, None] * 2 + 1 - center[1]
-        end, band = (0.18, 0.27) if signs else (0.12, 0.21)
         # A receding sign need not have perpendicular sides. Project onto
         # the baseline along the sides so adjacent words stay separate.
-        span = w / 2 - min((0.15 if signs else 0.1) * w, end * h)
+        span = w / 2 - min(margin * w, end * h)
         inside = (abs(vy * xs - vx * ys) < span * h) & (abs(ys * x - xs * y) < band * h)
         target[:, top:bottom, left:right][:, inside] = np.float32([1, math.log(h / 16), x * x - y * y, 2 * x * y])[
             :, None
@@ -148,8 +147,7 @@ def _geometry_loss(out, target):
 
 
 def _sign_loss(net, prior, pixels, target):
-    # The first two patches are documents. Preserve their original masks and
-    # angle estimates while learning the new street crops on the same weights.
+    # Preserve the masks and angles of the two document patches.
     net.oriented.train()
     out = net.orientation(pixels)[1]
     ref = prior.orientation(pixels[:2])[1]
@@ -167,7 +165,7 @@ def _sign_loss(net, prior, pixels, target):
     return _geometry_loss(out, target) + 0.4 * gap / (label.sum() + 1) + 1.6 * replay + 0.35 * error
 
 
-def _train(model, batches, loss, steps, stage, device="cpu"):
+def _train(model, batches, loss, steps, stage, device="cpu", groups=None):
     model.to(device)
     prior = deepcopy(model).eval().requires_grad_(False) if stage == "signs" else None
     with ThreadPoolExecutor(max_workers=1) as pool:
@@ -175,8 +173,12 @@ def _train(model, batches, loss, steps, stage, device="cpu"):
 
         def step(net):
             nonlocal pending
-            x, y = pending.result()
-            pending = pool.submit(next, batches, None)
+            batch = pending.result()
+            if batch is not None:
+                pending = pool.submit(next, batches, None)
+            if stage == "joint":
+                return loss(batch)
+            x, y = batch
             if isinstance(x, tuple):
                 image, lengths, profile = x
                 return loss(net(image.to(device), lengths, profile), lengths, y)
@@ -184,8 +186,9 @@ def _train(model, batches, loss, steps, stage, device="cpu"):
                 return loss(net, prior, x.to(device), y.to(device))
             return loss(net(x.to(device)), y.to(device))
 
-        lr = {"fields": 0.002, "signs": 0.00125}.get(stage, 0.003)
-        return optimize(model, step, lr, steps, stage, warmup=True, update_stats=stage not in {"fields", "signs"})
+        lr = {"fields": 0.002, "signs": 0.00125, "joint": 0.000115}.get(stage, 0.003)
+        update = stage not in {"fields", "signs", "joint"}
+        return optimize(model, step, lr, steps, stage, warmup=True, update_stats=update, groups=groups)
 
 
 @torch.inference_mode()
@@ -297,9 +300,7 @@ def get_parser():
     parser.add_argument("--refine-steps", type=int, default=0, help="learn sign crop offsets on a sign checkpoint")
     parser.add_argument("--direction-steps", type=int, default=22000)
     parser.add_argument("--code-steps", type=int, default=0, help="also fit a barcode and QR localization head")
-    parser.add_argument(
-        "--field-steps", type=int, default=0, help="adapt short fields and plates or refine scene words"
-    )
+    parser.add_argument("--field-steps", type=int, default=0, help="train fields and plates or scene words")
     parser.add_argument("--device", default="cpu", help="device for code and field training")
     parser.add_argument("--threads", type=int, default=2)
     parser.add_argument("--seed", type=int, default=783)
@@ -426,21 +427,14 @@ def crop_targets(center, x, y, quads):
         np.log(height / h),
         dot(u, v) / width / height,
     ))
-    valid = (
-        (abs(target) < [0.56, 0.56, 0.27, 0.27, 0.79, 0.78]).all(1)
-        & (height > 0.48 * h)
-        & (height > 5)
-        & (w < 14 * h)
-        & (w > h)
-        & (width > 0.55 * w)
-    )
+    valid = (abs(target) < [0.56, 0.56, 0.27, 0.27, 0.79, 0.78]).all(1)
+    valid &= (height > np.maximum(5, 0.48 * h)) & (width > 0.55 * w) & (h < w) & (w < 14 * h)
     return target.astype(np.float32), valid
 
 
 def _calibration(pages, scenes, propose):
     def pairs():
-        for entry in scenes.offsets[:2048]:
-            page = scenes._read(entry)
+        for page in map(scenes._read, scenes.offsets[:2048]):
             gray = np.asarray(page.image)
             boxes = np.asarray(propose(gray)[:64])
             if len(boxes) and len(page.quads):
@@ -450,7 +444,7 @@ def _calibration(pages, scenes, propose):
                 if ok.any():
                     yield sensors(gray, boxes[ok]), target[ok]
 
-    groups, _ = lines._crops(pages._read(entry) for entry in pages.offsets[:64])
+    groups, _ = lines._crops(map(pages._read, pages.offsets[:64]))
     replay = [thumbnail(a) for a, _ in chain.from_iterable(groups)]
     samples = list(pairs())
     if not samples or not replay:
@@ -463,8 +457,9 @@ def _refine(base, images, targets, replay, device, steps, seed):
     torch.manual_seed(seed)
     rng = np.random.default_rng(seed)
     direction = direction_classifier()
-    direction.load_state_dict(base["direction"])
-    net = CropDirection(direction).to(device)
+    net = CropDirection(direction)
+    (net if base.get("rectify") else direction).load_state_dict(base["direction"])
+    net.to(device)
     prior = deepcopy(net).eval().requires_grad_(False)
     base["parameters"]["direction"] = sum(p.numel() for p in net.parameters())
     if sum(base["parameters"].values()) >= 350000:
@@ -497,9 +492,8 @@ def _refine(base, images, targets, replay, device, steps, seed):
             kl + 0.12 * F.smooth_l1_loss(pose, ref, beta=0.9)
         )
 
-    groups = [
-        {"params": m.parameters(), "lr": lr} for m, lr in ((net.bank, 0.0003), (net.fit, 0.009), (net.head, 0.0006))
-    ]
+    rates = ((net.bank, 0.0003), (net.fit, 0.009), (net.head, 0.0006))
+    groups = [{"params": m.parameters(), "lr": lr} for m, lr in rates]
     base["history"] += optimize(net, step, 0.0003, steps, "rectify", warmup=True, update_stats=False, groups=groups)
     base.update(rectify=True, direction=net.cpu().state_dict())
 
@@ -508,11 +502,10 @@ def _train_signs(args, base, pages, scenes, fonts):
     device = resolve_device(args.device)
     torch.manual_seed(args.seed)
     detector = MixedDetector(scenes=True, signs=True)
-    weights = base["detector"]
-    key = "oriented.encoder.0.0.weight"
     if not base.get("signs"):
-        weights[key] = F.pad(weights[key], (0, 0, 0, 0, 0, 4))
-    detector.load_state_dict(weights)
+        key = "oriented.encoder.0.0.weight"
+        base["detector"][key] = F.pad(base["detector"][key], (0, 0, 0, 0, 0, 4))
+    detector.load_state_dict(base["detector"])
     base.pop("detector_scenes_sha256", None)
     if args.detector_steps and {"labels", "dispatch"}.issubset(pages.recipe["configuration"]["layouts"]):
         base["scene_order"] = train_order(pages) or base["scene_order"]
@@ -548,51 +541,36 @@ def _train_signs(args, base, pages, scenes, fonts):
     prior = deepcopy(reader).requires_grad_(False).eval().to(device)
     reader.base.requires_grad_(True)
     codec = CTCCodec(lines.ALPHABET)
-    print_fonts = (
-        fonts
-        if pages.recipe["fonts"] == scenes.recipe["fonts"]
-        else lines.font_data(args.font_dir, pages.recipe["fonts"])
-    )
-
+    records = pages.recipe["fonts"]
+    print_fonts = fonts if records == scenes.recipe["fonts"] else lines.font_data(args.font_dir, records)
     stream = lines.sign_batches(pages, scenes, fonts, word_rng, codec, args.field_steps, print_fonts, propose)
-    pair = torch.nn.ModuleList([detector, reader]).to(device)
+    pair = torch.nn.ModuleList([detector, reader])
     groups = [
         {"params": detector.oriented.parameters(), "lr": 0.0017},
         {"params": reader.base.parameters()},
         {"params": reader.adjust.parameters(), "lr": 0.00026},
     ]
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        pending = pool.submit(next, batches)
 
-        def step(_):
-            nonlocal pending
-            batch = pending.result()
-            pending = pool.submit(next, batches, None)
-            sample = next(stream, None)
-            if batch:
-                pixels, target = batch
-                detector.oriented.train()
-                loss = _geometry_loss(detector.orientation(pixels.to(device))[1], target.to(device))
-            else:
-                loss = 0
-            if sample:
-                (x, lengths, profile), labels = sample
-                x = x.to(device)
-                out = reader(x, lengths, profile)
-                if labels:
-                    loss += ctc_loss(out, lengths, labels, codec).to(device)
-                ref = prior(x, lengths, profile)
-                loss += (
-                    (0.018 if profile == (0.0, 4.0, 0.0) else 0.11 if labels else 1.5)
-                    * F.kl_div(out, ref, reduction="sum", log_target=True)
-                    / len(x)
-                )
-            return loss
+    def step(batch):
+        sample = next(stream, None)
+        loss = 0
+        if batch:
+            pixels, target = batch
+            detector.oriented.train()
+            loss = _geometry_loss(detector.orientation(pixels.to(device))[1], target.to(device))
+        if sample:
+            (x, lengths, profile), labels = sample
+            x = x.to(device)
+            out = reader(x, lengths, profile)
+            if labels:
+                loss += ctc_loss(out, lengths, labels, codec).to(device)
+            weight = 0.018 if profile == (0, 4, 0) else 0.11 if labels else 1.5
+            ref = prior(x, lengths, profile)
+            loss += weight * F.kl_div(out, ref, reduction="sum", log_target=True) / len(x)
+        return loss
 
-        steps = max(args.detector_steps, args.field_steps)
-        base["history"] += optimize(
-            pair, step, 0.000115, steps, "joint", warmup=True, update_stats=False, groups=groups
-        )
+    steps = max(args.detector_steps, args.field_steps)
+    base["history"] += _train(pair, batches, step, steps, "joint", device, groups)
     base.update(detector=detector.cpu().state_dict(), reader=reader.cpu().state_dict(), signs=True)
 
 
@@ -603,23 +581,19 @@ def main(args):
         raise ValueError("--reserve requires --synth-ocr")
     base = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
     version = base.get("format")
-    if args.refine_steps and (version != 6 or not base.get("signs") or base.get("rectify") or args.field_steps):
-        raise ValueError("crop refinement needs a sign checkpoint without prior offsets or --field-steps")
+    if args.refine_steps and (version != 6 or args.field_steps):
+        raise ValueError("--refine-steps requires format 6 without --field-steps")
     if min(args.detector_steps, args.field_steps, args.code_steps, args.refine_steps) < 0:
         raise ValueError("training steps must be nonnegative")
     if args.code_steps and find_spec("zxingcpp") is None:
         raise ImportError("training codes requires uv sync --group ocr --group ocr-symbols")
+    if args.field_steps and not args.font_dir:
+        raise ValueError("--field-steps requires --font-dir")
     if version == 6:
-        if (
-            args.code_steps
-            or (not args.field_steps and not base.get("signs"))
-            or (args.field_steps and not args.font_dir)
-        ):
-            raise ValueError(
-                "scene training needs a sign checkpoint or --field-steps with --font-dir, and no --code-steps"
-            )
+        if args.code_steps or not (args.field_steps or base.get("signs")):
+            raise ValueError("use a sign checkpoint or --field-steps, without --code-steps")
     elif args.field_steps:
-        if version != 5 or not args.code_steps or not args.font_dir:
+        if version != 5 or not args.code_steps:
             raise ValueError("field training requires format 5, --code-steps and --font-dir")
     elif version == 2:
         if not args.font_dir:
@@ -641,12 +615,10 @@ def main(args):
     args.output_dir.mkdir(parents=True, exist_ok=False)
     if version == 2:
         _train_orientation(args, base, pages, scenes, fonts)
-    elif version == 6:
+    if version == 6 or args.code_steps:
         torch.set_num_threads(args.threads)
-        _train_signs(args, base, pages, scenes, fonts)
-    if args.code_steps:
-        torch.set_num_threads(args.threads)
-        _train_codes(args, base, pages, scenes, fonts)
+        train = _train_signs if version == 6 else _train_codes
+        train(args, base, pages, scenes, fonts)
     base.update(
         external_groups=sorted(set(base["external_groups"]) | pages.sources | scenes.sources),
         held_out=sorted(held),

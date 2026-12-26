@@ -68,6 +68,7 @@ def test_coreml_document_export(tmp_path, version):
     if version == 5:
         meta["register"] = {"steps": 1}
     if version == 6:
+        models["direction"].fit.reset_parameters()
         meta["signs"] = meta["rectify"] = True
     torch.save({**meta, **{k: v.state_dict() for k, v in models.items()}}, checkpoint)
     export(checkpoint, bundle)  # Runs the saved programs on multiple tensor shapes.

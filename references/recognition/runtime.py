@@ -8,6 +8,7 @@
 import argparse
 import json
 from bisect import bisect_left, bisect_right
+from collections import Counter
 from dataclasses import asdict, replace
 from functools import cache
 from itertools import combinations, groupby, islice, pairwise, product
@@ -20,7 +21,7 @@ import numpy as np
 from PIL import Image, ImageChops, ImageFilter, ImageOps
 
 from references.recognition.documents import ROLES, Line, OrientedLine
-from references.recognition.orientation import adjust, order_features, orient, rectified_strip, regions, select
+from references.recognition.orientation import adjust, axes, order_features, orient, rectified_strip, regions, select
 from synthetic.imaging import inverse as invert
 from synthetic.imaging import perspective, project, resize, rotation, warp
 
@@ -739,15 +740,21 @@ class CompactOCR:
                 )
         return lines
 
-    def _best(self, crops, counts, profile):
-        readings = iter(self._read(crops, 16, field=profile))
+    def _best(self, crops, counts, profile, threshold):
+        readings = self._read([a for a, _ in crops], 16, field=profile)
+        pairs = zip(readings, crops, strict=True)
         for size in counts:
-            options = [v for v in islice(readings, size) if sum(map(str.isalnum, v[0])) >= 3]
-            yield max(options, key=lambda x: x[1] + 0.014 * sum(t == x[0] for t, _ in options), default=("", 0))
+            options = [
+                (t, p, q) for (t, p), (_, q) in islice(pairs, size) if p >= threshold and sum(map(str.isalnum, t)) >= 3
+            ]
+            if options:
+                votes = Counter(t for t, _, _ in options)
+                text, _, box = max(options, key=lambda x: x[1] + 0.014 * votes[x[0]])
+                yield text, box
 
-    def _read_fields(self, bands):
-        crops = [fit(a, occupancy=k)[0] for a in bands for k in (0.81, 0.74, 0.69)]
-        return self._best(crops, [3] * len(bands), 1)
+    def _read_fields(self, bands, threshold):
+        crops = [(fit(a, occupancy=k)[0], b) for a, b in bands for k in (0.81, 0.74, 0.69)]
+        return self._best(crops, [3] * len(bands), 1, threshold)
 
     def _signs(self, gray, extra):
         h, w = gray.shape
@@ -767,17 +774,17 @@ class CompactOCR:
             for proposal in quads:
                 # Limit how much FP32 rounding shifts the next crop.
                 quad = proposal.round(2)
-                u, v = quad[1] - quad[0], quad[3] - quad[0]
-                width, height = np.linalg.norm(u), np.linalg.norm(v)
-                if height >= 6 and 0.72 * height < width < 32 * height:
-                    yield quad, u, v, width, height
+                _, _, w, h = axes(quad)
+                if h >= 6 and 0.72 * h < w < 32 * h:
+                    yield quad
 
         top = list(islice(words(), 64))
         if top and not self.field and self.metadata.get("rectify"):
             top = adjust(gray, top, lambda x: self._run("direction", images=x)[0])
         extra = min(20, 128 - 2 * len(top))
         counts = [len(views) if self.field or i < extra else 2 for i in range(len(top))]
-        for (quad, u, v, width, height), n in zip(top, counts, strict=True):
+        for quad, n in zip(top, counts, strict=True):
+            u, v, width, height = axes(quad)
             for delta, size, stretch in views[:n]:
                 x = u * ((1 + delta * height / width) / 2)
                 side = v if delta <= 0.15 or u[0] <= 0.75 * width else np.array([0, height * width / u[0]])
@@ -792,15 +799,10 @@ class CompactOCR:
                 crops.append((pixels, inset))
         if not self.field:
             crops = [(a, q) for a, q, _ in orient(crops, lambda x: self._run("direction", images=x)[0], views=counts)]
-        selected = [crops[i][1] for i in np.cumsum(counts) - counts]
-        inputs = [fit(b)[0] for a, _ in crops for b in ((a, 255 - a) if self.field else (a,))]
-        outputs = self._best(inputs, [8] * len(top) if self.field else counts, 4)
-        pairs = zip(selected, outputs, strict=True)
-        return [
-            OrientedLine(t, bounds(q, (w, h)), "body", quad=tuple(map(tuple, q.tolist())))
-            for q, (t, p) in (sorted(pairs, key=lambda x: -x[1][1])[:1] if self.field else pairs)
-            if p >= (0.62 if self.field else 0.76)
-        ]
+        inputs = [(fit(b)[0], q) for a, q in crops for b in ((a, 255 - a) if self.field else (a,))]
+        # Both directions of a selected word compete for the same region.
+        winners = self._best(inputs, [len(inputs)] if self.field else counts, 4, 0.62 if self.field else 0.76)
+        return [OrientedLine(t, bounds(q, (w, h)), "body", quad=tuple(map(tuple, q.tolist()))) for t, q in winners]
 
     def _single(self, gray, art, *, textured=False):
         if gray.shape[1] <= gray.shape[0] or (art is not None and (art[0] > 0).mean() >= 0.1):
@@ -817,9 +819,9 @@ class CompactOCR:
         if (short or (central and w >= 4 * h)) and abs(box[1] + box[3] - gray.shape[0]) < h < 0.8 * gray.shape[0]:
             a = np.frombuffer(data, np.uint8).reshape(h, w)
             if (a[h // 4 : 3 * h // 4] > 85).any(1).all():
-                text, score = next(self._read_fields([a]))
-                if (short or len(text) >= 4) and _word(text, score):
-                    return text, tuple(box)
+                result = next(self._read_fields([(a, tuple(box))], 0.85), None)
+                if result and (short or len(result[0]) >= 4):
+                    return result
         return None
 
     def _layout(self, features):
@@ -869,9 +871,9 @@ class CompactOCR:
                 gray = np.asarray(image.convert("L"))
                 boxes = _panel(gray, bg, max(10, (hi - lo) / 4))
                 if boxes:
-                    bands = [ink(gray[y:b, x:r], scan=True) for x, y, r, b in boxes]
-                    readings = self._read_fields(bands)
-                    panel = [Line(t, b, "body") for b, (t, p) in zip(boxes, readings, strict=True) if p >= 0.7]
+                    bands = [(ink(gray[y:b, x:r], scan=True), (x, y, r, b)) for x, y, r, b in boxes]
+                    readings = self._read_fields(bands, 0.7)
+                    panel = [Line(t, b, "body") for t, b in readings]
                     if len(panel) == len(boxes):
                         return panel, []
         image = image.convert("L") if textured and not self.field else _contrast(image, field=self.field)

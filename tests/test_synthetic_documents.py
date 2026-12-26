@@ -282,24 +282,19 @@ def _check_mixed(base, train, fonts, held, engine):
 
 
 def _check_signs(checkpoint, folder, args):
-    train_mixed.main(
-        train_mixed.get_parser().parse_args([str(checkpoint), *args, "--field-steps=7", f"--output-dir={folder}"])
-    )
-    scene = DocumentOCR(folder / "ocr.pth")
-    assert sum(scene.metadata["parameters"].values()) < 350000
+    def train(src, dst, *options):
+        cli = [str(src), *args, *options, f"--output-dir={dst}"]
+        train_mixed.main(train_mixed.get_parser().parse_args(cli))
+        return DocumentOCR(dst / "ocr.pth")
+
+    scene = train(checkpoint, folder, "--field-steps=7")
     cpu = _check_export(scene, folder, folder / "onnx")
     assert cpu.metadata["signs"]
-    inputs = {
-        "images": np.ones((1, 1, 32, 96), np.float32),
-        "lengths": np.array([24]),
-        "profile": np.float32([0, 4, 0]),
-    }
-    np.testing.assert_allclose(scene._run("reader", **inputs), cpu._run("reader", **inputs), atol=1e-4)
     assert scene.metadata["history"][-1]["stage"] == "joint"
-    tuned = folder / "geometry"
-    cli = [str(folder / "ocr.pth"), *args, f"--output-dir={tuned}"]
-    train_mixed.main(train_mixed.get_parser().parse_args(cli))
-    refined = DocumentOCR(tuned / "ocr.pth")
+    x = {"images": np.ones((1, 1, 32, 96), np.float32), "lengths": np.array([24]), "profile": np.float32([0, 4, 0])}
+    np.testing.assert_allclose(scene._run("reader", **x), cpu._run("reader", **x), atol=1e-4)
+    refined = train(folder / "ocr.pth", folder / "geometry")
+    assert sum(refined.metadata["parameters"].values()) < 350000
     torch.testing.assert_close(refined.reader.state_dict(), scene.reader.state_dict(), rtol=0, atol=0)
     assert refined.metadata["parameters"]["order"] == len(refined.metadata["scene_order"]) == 17
 

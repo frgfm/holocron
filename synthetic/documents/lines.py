@@ -17,7 +17,8 @@ from PIL import Image, ImageDraw
 
 from references.recognition.data import collate_lines, required_frames
 from references.recognition.documents import DOCUMENT_ALPHABET
-from references.recognition.runtime import fit, ink, rectified_strip
+from references.recognition.orientation import axes, rectified_strip
+from references.recognition.runtime import fit, ink
 from synthetic.imaging import jpeg, resize, warp
 
 from .layout import _amount, _paragraph
@@ -335,19 +336,17 @@ def _sign_crops(pages, rng, propose):
         regions = np.asarray(propose(image))
         for line, quad in zip(page.lines, page.quads, strict=True):
             q = np.array(quad)
-            u, v = q[1] - q[0], q[3] - q[0]
-            w, h = np.linalg.norm(u), np.linalg.norm(v)
-            if not (h >= 6 and 1 < w / h < 20):
+            u, v, w, h = axes(q)
+            if h < 6 or not h < w < 20 * h:
                 continue
             if len(regions):
                 distance = np.linalg.norm(regions - q, axis=2).max(1)
                 i = distance.argmin()
                 if distance[i] < 0.58 * h:
                     q = regions[i]
-                    u, v = q[1] - q[0], q[3] - q[0]
-                    w, h = np.linalg.norm(u), np.linalg.norm(v)
-            if not (1 < w / h < 20):
-                continue
+                    u, v, w, h = axes(q)
+                    if not h < w < 20 * h:
+                        continue
             margin = rng.uniform(-0.06, 0.11)
             q = q + np.outer([-1, 1, 1, -1], margin * h / w * u) + np.outer([-1, -1, 1, 1], margin * v)
             raw = rectified_strip(image, q, (round(40 * (w / h + 2 * margin) / (1 + 2 * margin)), 40))
