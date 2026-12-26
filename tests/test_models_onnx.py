@@ -164,11 +164,21 @@ def test_onnx_verification_catches_frozen_image(arch, tmp_path):
 
 @pytest.mark.parametrize("arch", ["repvgg_a0", "mobileone_s0"])
 def test_onnx_repeated_export(arch, tmp_path):
+    torch.manual_seed(42)
     model = models.get_model(arch, num_classes=3).eval()
     export_model(model, torch.rand(1, 3, 64, 64), tmp_path / "model.onnx")
+    assert any(isinstance(m, nn.BatchNorm2d) for m in model.modules())
     model.reparametrize()
+    graph = onnx.load(tmp_path / "model.onnx").graph
+    assert sum(n.op_type == "Conv" for n in graph.node) == sum(isinstance(m, nn.Conv2d) for m in model.modules())
     export_model(model, torch.rand(1, 3, 64, 96), tmp_path / "model.onnx")
     export_model(model, torch.rand(1, 3, 64, 64), tmp_path / "model.onnx")
+
+
+def test_pretrained_export_requires_matching_head():
+    args = argparse.Namespace(arch="repvit_m0_9", pretrained=True, checkpoint=None, num_classes=3, in_channels=3)
+    with pytest.raises(ValueError, match="class count"):
+        main(args)
 
 
 @pytest.mark.parametrize("trainer_checkpoint", [False, True])

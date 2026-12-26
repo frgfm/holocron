@@ -235,6 +235,8 @@ class Trial:
             evaluation_preprocessing=evaluation_preprocessing(splits["validation"].transform),
             optimizer=trainer.optimizer.defaults,
         )
+        if (normalize := getattr(trainer.train_loader, "normalize", None)) is not None:
+            self.provenance["preprocessing"]["train"] += f"\nBatch: uint8 / 255, {normalize!r}"
         write_json(self.directory / "provenance.json", self.provenance)
         self._write_result()
 

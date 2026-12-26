@@ -23,8 +23,7 @@ Train or fine-tune             Call eval(), then fuse         Run the model
 unchanged input ────────────┘
 ```
 
-Call `model.eval()` and then `model.reparametrize()` before exporting or
-benchmarking the deployment form. Conversion preserves evaluation mode, removes
+For PyTorch inference, call `model.eval()` and then `model.reparametrize()`. Conversion preserves evaluation mode, removes
 all batch-normalization layers, and can be called repeatedly. Calling it while
 the model or a batch-normalization layer is in training mode raises `ValueError`.
 
@@ -44,18 +43,15 @@ different scores. The local checks below do not reproduce these accuracy scores.
 
 ## Use the authors' checkpoint
 
-Download the authors' [M0.9 450-epoch checkpoint](https://github.com/THU-MIG/RepViT/releases/download/v1.0/repvit_m0_9_distill_450e.pth).
-Its SHA-256 is `b76537a20b8c47ef40c1b884bd88f4f3cae498b90f35c61d32da44c16c221443`.
-Load the unfused checkpoint before fusion:
+Pass `pretrained=True` to any RepViT builder to load the authors' 450-epoch ImageNet-1K weights.
+The loader checks the download hash and loads tensors only.
 
 ```python
 import torch
 from holocron.models import repvit_m0_9
 
-state = torch.load("repvit_m0_9_distill_450e.pth", map_location="cpu", weights_only=True)["model"]
-model = repvit_m0_9(num_classes=1000)
-model.load_official_state_dict(state)
-model.eval()
+model = repvit_m0_9(pretrained=True).eval()
+transform = model.default_cfg.transforms()
 torch.save(model.state_dict(), "repvit-m0.9-imagenet-imported.pth")
 ```
 
@@ -65,17 +61,11 @@ classifier heads. The import combines their evaluation logits into one head,
 including each head's batch-normalization weights. This is more than an average
 of the raw linear weights.
 
-For a new task, keep a new classifier and import only the backbone:
-
-```python
-model = repvit_m0_9(num_classes=10)
-model.load_official_state_dict(state, include_head=False)
-model.train()
-```
-
-This supports ordinary fine-tuning. It does not recreate the authors' two-head
-distillation loss. `pretrained=True` still has no default Holocron checkpoint;
-use the explicit import above.
+Pass a different class count to keep a fresh head, such as
+`repvit_m0_9(pretrained=True, num_classes=10)`. For local files, pass the
+`"model"` entry from `torch.load(path, map_location="cpu", weights_only=True)`
+to `model.load_official_state_dict` before fusion. Use `include_head=False`
+to skip the classifier. Fine-tuning uses one head.
 
 The real M0.9 checkpoint was compared with the authors' unchanged model code at
 commit `298f42075eda5d2e6102559fad260c970769d34e`, using timm 0.6.13. On two seeded
@@ -247,6 +237,7 @@ class count through `num_classes`.
         show_root_toc_entry: false
         members:
             - RepViT
+            - RepViT_Checkpoint
             - repvit_m0_9
             - repvit_m1_0
             - repvit_m1_1

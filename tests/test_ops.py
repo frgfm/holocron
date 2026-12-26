@@ -102,3 +102,14 @@ def test_ciou_loss_half_precision_small_rectangles(dtype):
     assert torch.equal(loss, expected)
     loss.sum().backward()
     assert torch.isfinite(boxes1.grad).all()
+
+
+def test_aligned_ciou(boxes):
+    x = boxes.requires_grad_()
+    y = boxes.detach().flip(0) + 1
+    aligned = ops.ciou_loss(x, y, aligned=True)
+    expected = ops.ciou_loss(x, y).diagonal()
+    torch.testing.assert_close(aligned, expected)
+    torch.testing.assert_close(torch.autograd.grad(aligned.sum(), x), torch.autograd.grad(expected.sum(), x))
+    zeros = torch.zeros_like(boxes)
+    assert torch.isfinite(ops.ciou_loss(zeros, zeros)).all()

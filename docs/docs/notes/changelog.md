@@ -4,6 +4,10 @@
 
 ### Compatibility
 
+- `resnet152()` now uses 36 blocks in stage three. Pass `legacy=True` or `--legacy-resnet152` in the classification and ONNX scripts for earlier checkpoints.
+- `PolyLoss(reduction="none")` now preserves the hard target shape and zeros ignored positions. Soft labels weight the whole Poly1 term.
+- The classification reference now uses CIFAR-10 statistics for CIFAR-10. Earlier runs used CIFAR-100 statistics.
+
 - Remove the experimental `Scout` wrapper. Use `Lookahead` for fixed-rate synchronization.
 - Support PyTorch 2.16. Built-in and Hugging Face checkpoints saved in the format used before PyTorch 1.6 still load, and only tensors are accepted. The `coreml` extra requires PyTorch older than 2.16, because coremltools needs the removed `torch.jit.trace`.
 - Trainer checkpoints now use the current PyTorch format. PyTorch 2.16 cannot resume from older ones: load them with an earlier version and save them again with `torch.save`.
@@ -18,12 +22,15 @@
 - Export `model_from_hf_hub` from `holocron.models`.
 - Add experimental YOLO26 nano models for object detection and semantic segmentation, without pretrained weights.
 - Add `ConvCTCRecognizer` and `PairwiseLayout` for compact document OCR.
-- Import the RepViT authors' checkpoints.
+- Load the RepViT authors' ImageNet weights with `pretrained=True`.
 - Verify ONNX exports of all vision models on CPU, and export classifiers to Core ML.
 - Support CPU, CUDA, and Apple Silicon MPS training. Reference recipes now default to `--device auto`; use `--device cpu` to retain the previous CPU default.
 - Add opt-in AdamP Metal kernel fusion with ordinary fallback for unsupported configurations. Leave fusion disabled by default.
 
 ### Fixes
+
+- `mobileone_s0` through `mobileone_s3` now load their Imagenette weights with `pretrained=True`. Earlier versions returned random weights.
+- Weight classification validation loss by sample count or class weight. Handle empty classes in Dice loss.
 
 - Correct AdamP projection and decay, Adan gradient history, AdaBelief variance and AdEMAMix decay. Resumed AdamP runs use the corrected rule.
 - Batch adaptive updates, keep LARS and LAMB norm ratios on the device, and apply LARS clipping before momentum. Lookahead now shares the base optimizer's parameter groups with schedulers and mixed precision.

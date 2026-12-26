@@ -37,6 +37,8 @@ class ScaleConv2d(nn.Module):
     ) -> None:
         super().__init__()
 
+        if scale < 1 or planes % scale:
+            raise ValueError("planes must be divisible by a positive scale")
         self.scale: int = scale
         self.width: int = planes // scale
         self.conv = nn.ModuleList([
@@ -47,9 +49,9 @@ class ScaleConv2d(nn.Module):
                     act_layer,
                     norm_layer,
                     drop_layer,
-                    kernel_size=3,
+                    kernel_size=kernel_size,
                     stride=stride,
-                    padding=1,
+                    padding=kernel_size // 2,
                     groups=groups,
                     bias=(norm_layer is None),
                 )
@@ -63,22 +65,14 @@ class ScaleConv2d(nn.Module):
             self.downsample = None  # type: ignore[assignment]
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        # Split the channel dimension into groups of self.width channels
-        split_x = torch.split(x, self.width, 1)
-        out: list[torch.Tensor] = []
-        for idx, layer in enumerate(self.conv):
-            # If downsampled, don't add previous branch
-            res = split_x[idx] if idx == 0 or self.downsample is not None else out[-1] + split_x[idx]
-            out.append(layer(res))
-        # Use the last chunk as shortcut connection
-        if self.scale > 1:
-            # If the convs were strided, the shortcut needs to be downsampled
-            if self.downsample is not None:
-                out.append(self.downsample(split_x[-1]))
-            else:
-                out.append(split_x[-1])
-
-        return torch.cat(out, 1)
+        if self.scale == 1:
+            return self.conv[0](x)
+        parts = list(x.split(self.width, 1))
+        if self.downsample is not None:
+            parts[-1] = self.downsample(parts[-1])
+        for i, layer in enumerate(self.conv):
+            parts[i] = layer(parts[i] + parts[i - 1] if i and self.downsample is None else parts[i])
+        return torch.cat(parts, 1)
 
 
 class Bottle2neck(_ResBlock):

@@ -155,14 +155,16 @@ def create_optimizer(model: nn.Module, args: Namespace) -> Optimizer:
     return OPTIMIZERS[args.opt](params, args.lr, weight_decay=args.weight_decay, **options)
 
 
-def create_loader(dataset: Dataset, args: Namespace, *, training: bool, **kwargs: Any) -> DataLoader:
+def create_loader(
+    dataset: Dataset, args: Namespace, *, training: bool, loader_cls: type[DataLoader] = DataLoader, **kwargs: Any
+) -> DataLoader:
     """Create a reference loader, retaining task-specific collation and memory options.
 
     Returns:
         Loader with random training or sequential validation sampling.
     """
     options = {"drop_last": training, "pin_memory": resolve_device(args.device).type == "cuda", **kwargs}
-    return DataLoader(
+    return loader_cls(
         dataset,
         batch_size=args.batch_size,
         sampler=RandomSampler(dataset) if training else SequentialSampler(dataset),

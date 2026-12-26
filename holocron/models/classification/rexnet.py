@@ -3,14 +3,14 @@
 # This program is licensed under the Apache License 2.0.
 # See LICENSE or go to <https://www.apache.org/licenses/LICENSE-2.0> for full license details.
 
-import functools
-import operator
 from collections import OrderedDict
 from collections.abc import Callable
 from enum import Enum
+from functools import partial
 from math import ceil
-from typing import Any
+from typing import Any, cast
 
+import torch
 from torch import Tensor, nn
 
 from holocron.nn import GlobalAvgPool2d, init
@@ -55,7 +55,6 @@ class SEBlock(nn.Module):
                 drop_layer,
                 kernel_size=1,
                 stride=1,
-                bias=(norm_layer is None),
             ),
             *conv_sequence(channels // se_ratio, channels, nn.Sigmoid(), None, drop_layer, kernel_size=1, stride=1),
         )
@@ -81,6 +80,7 @@ class ReXBlock(nn.Module):
     ) -> None:
         super().__init__()
 
+        expand_act = nn.SiLU(inplace=True) if act_layer is None else act_layer
         if act_layer is None:
             act_layer = nn.ReLU6(inplace=True)
 
@@ -98,12 +98,11 @@ class ReXBlock(nn.Module):
                 conv_sequence(
                     in_channels,
                     dw_channels,
-                    nn.SiLU(inplace=True),
+                    expand_act,
                     norm_layer,
                     drop_layer,
                     kernel_size=1,
                     stride=1,
-                    bias=(norm_layer is None),
                 )
             )
         else:
@@ -119,7 +118,6 @@ class ReXBlock(nn.Module):
                 kernel_size=3,
                 stride=stride,
                 padding=1,
-                bias=(norm_layer is None),
                 groups=dw_channels,
             )
         )
@@ -128,17 +126,16 @@ class ReXBlock(nn.Module):
             layers.append(SEBlock(dw_channels, se_ratio, act_layer, norm_layer, drop_layer))
 
         layers.append(act_layer)
-        layers.extend(
-            conv_sequence(
-                dw_channels, channels, None, norm_layer, drop_layer, kernel_size=1, stride=1, bias=(norm_layer is None)
-            )
-        )
+        layers.extend(conv_sequence(dw_channels, channels, None, norm_layer, drop_layer, kernel_size=1, stride=1))
         self.conv = nn.Sequential(*layers)
 
     def forward(self, x: Tensor) -> Tensor:
         out = self.conv(x)
         if self.use_shortcut:
-            out[:, : self.in_channels] += x
+            # Slice assignment exports a pair of full-size ScatterND operations.
+            if torch.onnx.is_in_onnx_export():
+                return torch.cat((out[:, : self.in_channels] + x, out[:, self.in_channels :]), 1)
+            out[:, : self.in_channels].add_(x)
 
         return out
 
@@ -155,65 +152,62 @@ class ReXNet(nn.Sequential):
         use_se: bool = True,
         se_ratio: int = 12,
         dropout_ratio: float = 0.2,
-        bn_momentum: float = 0.9,
+        bn_momentum: float = 0.1,
         act_layer: nn.Module | None = None,
         norm_layer: Callable[[int], nn.Module] | None = None,
         drop_layer: Callable[..., nn.Module] | None = None,
     ) -> None:
         """Mostly adapted from https://github.com/clovaai/rexnet/blob/master/rexnetv1.py"""
-        super().__init__()
-
-        if act_layer is None:
-            act_layer = nn.SiLU(inplace=True)
+        stem_act = nn.SiLU(inplace=True) if act_layer is None else act_layer
         if norm_layer is None:
-            norm_layer = nn.BatchNorm2d
+            norm_layer = partial(nn.BatchNorm2d, momentum=bn_momentum)
 
-        num_blocks = [1, 2, 2, 3, 3, 5]
-        strides = [1, 2, 2, 2, 1, 2]
-        num_blocks = [ceil(element * depth_mult) for element in num_blocks]
-        strides = functools.reduce(
-            operator.iadd, [[element] + [1] * (num_blocks[idx] - 1) for idx, element in enumerate(strides)], []
-        )
+        num_blocks = [ceil(n * depth_mult) for n in (1, 2, 2, 3, 3, 5)]
+        strides = [s if i == 0 else 1 for n, s in zip(num_blocks, (1, 2, 2, 2, 1, 2), strict=True) for i in range(n)]
         depth = sum(num_blocks)
 
-        stem_channel = 32 / width_mult if width_mult < 1.0 else 32
-        inplanes = in_planes / width_mult if width_mult < 1.0 else in_planes
-
-        # The following channel configuration is a simple instance to make each layer become an expand layer
-        chans = [round(width_mult * stem_channel)]
-        chans.extend([round(width_mult * (inplanes + idx * final_planes / depth)) for idx in range(depth)])
-
-        ses = [False] * (num_blocks[0] + num_blocks[1]) + [use_se] * sum(num_blocks[2:])
+        inplanes = in_planes / min(width_mult, 1)
+        chans = [round(32 * max(width_mult, 1))]
+        chans.extend(round(width_mult * (inplanes + idx * final_planes / depth)) for idx in range(depth))
+        se_start = num_blocks[0] + num_blocks[1]
 
         layers = conv_sequence(
             in_channels,
             chans[0],
-            act_layer,
+            stem_act,
             norm_layer,
             drop_layer,
             kernel_size=3,
             stride=2,
             padding=1,
-            bias=(norm_layer is None),
         )
 
-        t = 1
-        for in_c, c, s, se in zip(chans[:-1], chans[1:], strides, ses, strict=True):
-            layers.append(ReXBlock(in_channels=in_c, channels=c, t=t, stride=s, use_se=se, se_ratio=se_ratio))
-            t = 6
+        layers.extend([
+            ReXBlock(
+                chans[i],
+                chans[i + 1],
+                6 if i else 1,
+                stride,
+                use_se and i >= se_start,
+                se_ratio,
+                act_layer,
+                norm_layer,
+                drop_layer,
+            )
+            for i, stride in enumerate(strides)
+        ])
 
         pen_channels = int(width_mult * 1280)
         layers.extend(
             conv_sequence(
                 chans[-1],
                 pen_channels,
-                act_layer,
+                stem_act,
                 norm_layer,
                 drop_layer,
                 kernel_size=1,
                 stride=1,
                 padding=0,
-                bias=(norm_layer is None),
             )
         )
 
@@ -236,9 +230,14 @@ def _rexnet(
     depth_mult: float,
     **kwargs: Any,
 ) -> ReXNet:
-    # Build the model
-    model = ReXNet(width_mult, depth_mult, **kwargs)
-    return _configure_model(model, checkpoint, progress=progress)
+    outputs = len(checkpoint.meta.categories) if checkpoint else kwargs.get("num_classes", 1000)
+    classes = kwargs.pop("num_classes", outputs)
+    model = ReXNet(width_mult, depth_mult, num_classes=outputs, **kwargs)
+    _configure_model(model, checkpoint, progress=progress)
+    if classes != outputs:
+        head = cast(nn.Sequential, model.head)
+        head[1] = nn.Linear(head[1].in_features, classes)
+    return model
 
 
 class ReXNet1_0x_Checkpoint(Enum):

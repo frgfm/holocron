@@ -16,7 +16,7 @@ from torchvision.models import get_model, get_model_weights
 from tqdm.auto import tqdm
 
 from holocron import trainer
-from holocron.nn import GlobalAvgPool2d
+from holocron.nn import GlobalAvgPool2d, MutualChannelLoss
 from holocron.trainer.detection import assign_iou
 from references._common import run_training  # noqa: PLC2701
 
@@ -562,6 +562,26 @@ def test_classification_trainer_few_classes():
     learner = trainer.ClassificationTrainer(model, train_loader, train_loader, criterion, optimizer)
     # Fewer than 5 classes
     assert learner.evaluate()["acc5"] == 0
+
+
+@pytest.mark.parametrize(
+    ("width", "criterion"),
+    [
+        (1, nn.BCEWithLogitsLoss()),
+        (2, nn.CrossEntropyLoss(weight=torch.tensor([1.0, 0.0]), label_smoothing=0.1)),
+        (4, MutualChannelLoss(weight=[1.0, 3.0]).eval()),
+    ],
+)
+def test_validation_partial_batch(width, criterion):
+    cls = trainer.BinaryClassificationTrainer if width == 1 else trainer.ClassificationTrainer
+    model = nn.Linear(1, width)
+    learner = cls(model, None, None, criterion, torch.optim.SGD(model.parameters()))
+    x = torch.arange(3.0).view(-1, 1)
+    y = torch.tensor([[1.0], [1.0], [0.0]]) if width == 1 else torch.tensor([1, -100, 0])
+    expected = criterion(model(x), y).item()
+    for size in (1, 2, 3):
+        learner.val_loader = DataLoader(TensorDataset(x, y), batch_size=size)
+        assert learner.evaluate()["val_loss"] == pytest.approx(expected)
 
 
 def test_classification_validation_rejects_partial_nonfinite_loss():

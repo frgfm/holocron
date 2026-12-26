@@ -34,11 +34,9 @@ supported by the selected loss. A segmentation target has shape `(N, H, W)`,
 without a class channel. Casting a soft target to `torch.int64` does not turn it
 into class indices.
 
-`FocalLoss(ignore_index=-100)` supports ignored hard targets outside the class
-range and excludes them from the loss and gradient. `PolyLoss` currently does
-not: a hard target containing `-100` or `255` outside `[0, K)` raises `RuntimeError`,
-even when it matches `ignore_index`. Its in-range ignore behavior and
-`reduction="none"` limits are documented below.
+`FocalLoss` and `PolyLoss` exclude ignored hard labels from the loss and gradient,
+including labels outside the class range. With `reduction="none"` they preserve
+the hard target shape and return zero at ignored positions.
 
 ::: holocron.nn
     options:
