@@ -31,6 +31,22 @@ class AlignedUp(torch.nn.Module):
         return self.block(torch.cat((skip, self.upsample(features)), dim=1))
 
 
+class SceneDetector(torch.nn.Module):
+    """Skip the full-resolution decoder when the app only needs angles and codes."""
+
+    def __init__(self, model, image):
+        super().__init__()
+        self.net = torch.jit.trace_module(
+            model, {"detect": image, "upright": model.detect(image)[:2]}, check_trace=False
+        )
+
+    def forward(self, images: torch.Tensor, skip: torch.Tensor):
+        first, second, angles, codes = self.net.detect(images)
+        # A small placeholder keeps the same output names on both paths.
+        normal = self.net.upright(first, second) if skip[0] < 0.5 else codes[:, :3] * 0
+        return normal, angles, codes
+
+
 def align_decoder(detector):
     """Skip dynamic cropping for inputs padded to multiples of eight."""
     # Pixel unshuffle and two pools divide the dimensions by eight, so each
@@ -100,7 +116,12 @@ def export(checkpoint: Path, output: Path) -> None:
             model = getattr(net, name)
             threshold = 512
             deployed = pack_reader(model, threshold) if name == "reader" and version >= 5 else model
-            traced = torch.jit.trace(deployed, examples[0], check_trace=False)
+            if name == "detector" and net.metadata.get("signs"):
+                traced = torch.jit.script(SceneDetector(model, examples[0][0]))
+                inputs.append(ct.TensorType("skip", shape=(1,), dtype=np.float32))
+                examples = [(*args, torch.tensor([flag])) for args in examples for flag in (0.0, 1.0)]
+            else:
+                traced = torch.jit.trace(deployed, examples[0], check_trace=False)
             program = ct.convert(
                 traced,
                 inputs=inputs,
@@ -117,7 +138,9 @@ def export(checkpoint: Path, output: Path) -> None:
             saved = ct.models.MLModel(str(path), compute_units=ct.ComputeUnit.CPU_ONLY)
             for args in examples:
                 results = saved.predict({i.name: a.numpy() for i, a in zip(inputs, args, strict=True)})
-                expected = model(*args)
+                expected = model(*args[:1]) if name == "detector" else model(*args)
+                if name == "detector" and len(args) == 2 and args[1].item():
+                    expected = torch.zeros_like(expected[2][:, :3]), *expected[1:]
                 for key, tensor in zip(outputs, expected if isinstance(expected, tuple) else (expected,), strict=True):
                     value = results[key]
                     if value.shape != tuple(tensor.shape) or not np.isfinite(value).all():
@@ -146,8 +169,12 @@ def export(checkpoint: Path, output: Path) -> None:
             )
         profiles = 3 if version == 6 else int(version == 5)
         lengths = [[128], [93, 80, 40]]
+        modes = list(torch.eye(profiles + 1)[:, :profiles])
         if version == 6:
             lengths += [[40], [46, 31]]
+            if net.metadata.get("signs"):
+                lengths.append([36, 27])
+                modes.append(torch.tensor([0.0, 4.0, 0.0]))
         convert(
             "reader",
             [
@@ -160,7 +187,7 @@ def export(checkpoint: Path, output: Path) -> None:
                 (
                     torch.rand(len(row), 1, 32, row[0] * 4, generator=rng) * 2 - 1,
                     torch.tensor(row, dtype=torch.int32),
-                    *((torch.eye(profiles + 1)[i, :profiles],) if profiles else ()),
+                    *((modes[i],) if profiles else ()),
                 )
                 for i, row in enumerate(lengths)
             ],
@@ -174,8 +201,7 @@ def export(checkpoint: Path, output: Path) -> None:
         info = {key: net.metadata[key] for key in ("alphabet", "roles", "parameters")}
         if version >= 3:
             info.update(format=version, scene_order=net.metadata["scene_order"])
-        if net.metadata.get("register"):
-            info["register"] = True
+        info.update({key: True for key in ("register", "signs", "rectify") if net.metadata.get(key)})
         info["checkpoint_sha256"] = _sha256(checkpoint)
         (folder / "ocr.json").write_text(json.dumps(info, ensure_ascii=False) + "\n", encoding="utf-8")
         folder.rename(output)

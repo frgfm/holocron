@@ -38,8 +38,8 @@ from synthetic.documents import lines
 from synthetic.documents.corpus import Corpus
 
 
-def optimize(model, loss_fn, lr, steps, stage, *, warmup=False, update_stats=True):
-    optimizer = torch.optim.AdamW(model.parameters(), lr=lr)
+def optimize(model, loss_fn, lr, steps, stage, *, warmup=False, update_stats=True, groups=None):
+    optimizer = torch.optim.AdamW(groups or model.parameters(), lr=lr)
     if warmup:
 
         def rate(step):

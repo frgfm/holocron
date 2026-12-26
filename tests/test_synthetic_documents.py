@@ -227,7 +227,7 @@ def _check_mixed(base, train, fonts, held, engine):
     root = base.parents[1]
     scenes, target, bundle = root / "scenes", root / "mixed", root / "cpu"
     render = [f"--font-dir={fonts}", f"--held-out={held}", "--renderers=rust"]
-    layouts = ["labels", "margin", "plates", "screen", "graphics", "vehicle", "equipment"]
+    layouts = ["labels", "margin", "plates", "screen", "graphics", "vehicle", "equipment", "signs", "panel"]
     args = [*render, f"--pages={len(layouts)}", f"--output={scenes}", "--layouts", *layouts]
     exporter.main(exporter.get_parser().parse_args(args))
     assert audit(scenes / "pages.jsonl")["sources"] == len(layouts)
@@ -278,6 +278,30 @@ def _check_mixed(base, train, fonts, held, engine):
         args = [str(final / "ocr.pth"), *common, f"--font-dir={fonts}", f"--output-dir={daily}"]
         train_mixed.main(train_mixed.get_parser().parse_args([*args, "--code-steps=1", "--field-steps=2"]))
         _check_profiles(extended, (tuned, final, 1), (DocumentOCR(daily / "ocr.pth"), daily, 3))
+        _check_signs(daily / "ocr.pth", root / "signs", [*common, *steps])
+
+
+def _check_signs(checkpoint, folder, args):
+    train_mixed.main(
+        train_mixed.get_parser().parse_args([str(checkpoint), *args, "--field-steps=7", f"--output-dir={folder}"])
+    )
+    scene = DocumentOCR(folder / "ocr.pth")
+    assert sum(scene.metadata["parameters"].values()) < 350000
+    cpu = _check_export(scene, folder, folder / "onnx")
+    assert cpu.metadata["signs"]
+    inputs = {
+        "images": np.ones((1, 1, 32, 96), np.float32),
+        "lengths": np.array([24]),
+        "profile": np.float32([0, 4, 0]),
+    }
+    np.testing.assert_allclose(scene._run("reader", **inputs), cpu._run("reader", **inputs), atol=1e-4)
+    assert scene.metadata["history"][-1]["stage"] == "joint"
+    tuned = folder / "geometry"
+    cli = [str(folder / "ocr.pth"), *args, f"--output-dir={tuned}"]
+    train_mixed.main(train_mixed.get_parser().parse_args(cli))
+    refined = DocumentOCR(tuned / "ocr.pth")
+    torch.testing.assert_close(refined.reader.state_dict(), scene.reader.state_dict(), rtol=0, atol=0)
+    assert refined.metadata["parameters"]["order"] == len(refined.metadata["scene_order"]) == 17
 
 
 def _check_profiles(extended, *models):

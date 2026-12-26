@@ -9,7 +9,7 @@ import torch
 
 from holocron.models.recognition import ConvCTCRecognizer, PairwiseLayout
 from holocron.trainer import resolve_device
-from references.recognition.page_detection import MixedDetector, direction_classifier, line_detector
+from references.recognition.page_detection import CropDirection, MixedDetector, direction_classifier, line_detector
 from references.recognition.runtime import PRINT_ROLES, ROLES, CompactOCR, main
 
 
@@ -27,7 +27,7 @@ class _Correction(torch.nn.Module):
 
     def forward(self, x, y, profile):
         if isinstance(profile, tuple):
-            return self.plate(x, y, 1.0) if profile[2] else y + self.field
+            return self.plate(x, y, 1.0) if profile[2] else y + profile[1] * self.field
         p = getattr(self, "plate", None)
         if self.down is None:
             widths = [self.up.out_channels, self.up.in_channels]
@@ -101,9 +101,13 @@ class DocumentOCR(CompactOCR):
         self.receipt = receipt
         self.field = field
         self.multiple = 4 if self.device.type == "cpu" else 128
-        self.detector = MixedDetector(codes=version >= 4, scenes=version == 6) if version >= 3 else line_detector()
+        self.detector = (
+            MixedDetector(codes=version >= 4, scenes=version == 6, signs=checkpoint.get("signs", False))
+            if version >= 3
+            else line_detector()
+        )
         if version >= 3:
-            self.direction = direction_classifier()
+            self.direction = CropDirection() if checkpoint.get("rectify") else direction_classifier()
             self.direction.load_state_dict(checkpoint.pop("direction"))
             self.direction.eval().to(self.device)
         self.reader = ConvCTCRecognizer(len(checkpoint["alphabet"]))

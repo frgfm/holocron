@@ -35,12 +35,24 @@ def _serial(rng):
     )
 
 
+def _rating(rng):
+    level = rng.choice(("I", "II", "III", "IV", "V", "VI", "VII", "IX", "XI", "XII"))
+    grade = rng.choice(("Classe", "Class", "Type", "Category", "Rev.", "CAT", "Series", "Niveau"))
+    unit = rng.choice(("V", "mA", "A", "Hz", "W", "kW", "V DC", "V AC"))
+    value = rng.choice((f"{rng.randint(1, 480)} {unit}", f"IP{rng.randint(20, 69)}", _token(rng, 6)))
+    if rng.random() < 0.45:
+        value = f"{rng.randint(5, 400)} {unit}"
+        other = f"{rng.randint(1, 21)}.{rng.randrange(10)} {rng.choice(('A', 'W', 'V', 'mA'))}"
+        return value + rng.choice((" / ", " - ", " | ")) + other
+    return rng.choice((" / ", " - ", " ", " | ")).join(rng.sample((value, f"{grade} {level}"), 2))
+
+
 def identifier(rng, kind):
     if kind == "plate":
         pattern = rng.choice(_PLATES)
         return "".join(rng.choice(string.ascii_uppercase if c == "L" else string.digits) for c in pattern)
-    if kind == "serial":
-        return _serial(rng)
+    if kind in {"serial", "rating"}:
+        return _serial(rng) if kind == "serial" else _rating(rng)
     name = "".join(rng.choices(string.ascii_lowercase, k=rng.randint(3, 9)))
     number = rng.randint(1, 9999)
     if kind == "price":
@@ -209,11 +221,131 @@ def _mark(rng, side):
     return im.resize((side, side), Image.Resampling.LANCZOS)
 
 
+def sign_word(rng, fr):
+    words = (
+        "rue place quai entrée sortie marché parc ouvert soir gare sans arrêt bus nord sud libre parking centre hôtel"
+        if fr
+        else "road sale rent stop open way park gate west east bar car bus taxi route free exit food only shop store express"
+    )
+    text = rng.choice(words.split())
+    if rng.random() < 0.30:
+        text = "".join(
+            rng.choice("bcdfghklmnprstvw") + rng.choice("aaeeiou") + rng.choice(("", "", "", "r", "n", "s"))
+            for _ in range(rng.randint(2, 3))
+        )
+    elif rng.random() < 0.80:
+        letters = rng.choice(
+            (string.ascii_lowercase + "etaoinshrdl",) * 7 + (string.digits, string.ascii_uppercase + string.digits)
+        )
+        text = "".join(rng.choices(letters, k=rng.randint(3, rng.choice((5, 7, 9)))))
+    return rng.choice((text.upper(), text.upper(), text.upper(), text.title(), text))
+
+
+def _signs(plan, rng, records):
+    plan.width, plan.height = 960, 640
+    # Break up the background with window frames, reflections and grilles.
+    plan.background = Image.new("L", (960, 640), rng.randrange(256))
+    draw = ImageDraw.Draw(plan.background)
+    for _ in range(90):
+        x, y = rng.randrange(-128, 960), rng.randrange(-96, 640)
+        w, h = rng.randrange(16, 236), rng.randrange(40, 214)
+        draw.rectangle((x, y, x + w, y + h), rng.randrange(256), rng.randrange(256), rng.randint(1, 8))
+        if rng.random() < 0.5:
+            for dx in range(x, x + w, rng.randint(8, 62)):
+                draw.ellipse((dx, y, dx + rng.randrange(4, 27), y + rng.randrange(4, 22)), rng.choice((5, 245)))
+        if rng.random() < 0.4:
+            for j in range(y, y + h, rng.randint(4, 24)):
+                draw.line((x, j, x + w, j), rng.randrange(256), 2)
+    # Receding buildings carry several signs seen through the same lens.
+    cols, rows = rng.choice(((1, 2), (2, 2), (2, 3), (3, 3), (2, 4), (3, 4), (4, 4)))
+    sans = [r for r in records if "Sans" in r.family and "Italic" not in r.path.name] or records
+    for i in range(cols * rows):
+        row, col = divmod(i, cols)
+        x = round((col + rng.uniform(0.49, 0.51)) * 960 / cols)
+        y = round((row + rng.uniform(0.44, 0.55)) * 640 / rows)
+        angle = rng.choice([rng.uniform(-1, 1), rng.uniform(-6, 6), rng.uniform(-19, 19), rng.uniform(-33, 33), 0, 0])
+        n = rng.choice((1, 1, 1, 1, 2, 2, 3))
+        size = round(rng.triangular(16, min(340 / cols, 305 / rows / n), min(35, 282 / rows / n)))
+        face = Face(
+            rng.choice(sans if rng.random() < 0.52 else records),
+            size,
+            rng.randrange(390, 970),
+            min(31, rng.random() ** 3 * size * 0.24),
+        )
+        a = math.radians(angle)
+        c, si = math.cos(a), math.sin(a)
+        pitch = max(round(1.14 * size) + 3, round(size * rng.uniform(1.12, 1.53)))
+        height = (n - 1) * pitch + 1.14 * size + 6
+        w = round(
+            min((874 / cols - height * abs(si)) / c, (532 / rows - height * c) / (abs(si) + 0.01))
+            * rng.uniform(0.68, 0.98)
+        )
+        paper, ink = rng.choice([
+            (rng.randrange(115, 256), rng.randrange(0, 51)),
+            (rng.randrange(185, 256), rng.randrange(25, 145)),
+        ])
+        if rng.random() < 0.56:
+            paper, ink = ink, paper
+
+        def slab(u, v, x=x, y=y, c=c, si=si):
+            return [(x + c * dx - si * dy, y + si * dx + c * dy) for dx, dy in ((-u, -v), (u, -v), (u, v), (-u, v))]
+
+        u = w / 2 + rng.randint(1, 12)
+        v = height / 2 + rng.randint(1, 15)
+        if rng.random() < 0.65:
+            draw.polygon(slab(u + 6, v + 7), rng.randrange(256), rng.randrange(256), rng.randint(2, 7))
+        draw.polygon(slab(u, v), paper, rng.choice((paper, paper, ink)), rng.randint(1, 4))
+        for j in range(n):
+            dy = (j - (n - 1) / 2) * pitch
+            # Adjacent words share a sign and baseline but retain separate corners.
+            count = rng.randint(1, min(4, max(1, int(w / (1.6 * size)))))
+            words = [sign_word(rng, plan.language == "fr") for _ in range(count)]
+            gap = max(4, round(size * rng.uniform(0.16, 0.53)))
+            advance = min(size * rng.uniform(0.32, 0.85), (w - gap * (count - 1)) / sum(map(len, words)))
+            spans = [max(1, int(advance * len(t))) for t in words]
+            start = -(sum(spans) + gap * (count - 1)) / 2
+            for text, span in zip(words, spans, strict=True):
+                dx = start + span / 2
+                left, top = round(x + c * dx - si * dy - span / 2), round(y + si * dx + c * dy - size / 2)
+                plan.slots.append(Slot(text, left, top, span, face, "sign", i, "center", angle=angle, ink=ink))
+                start += span + gap
+    # Mix coarse reflections and fine texture at several distances.
+    noise = np.random.default_rng(rng.getrandbits(64))
+    for scale in (3, 24, 132):
+        tile = Image.fromarray(noise.integers(256, size=(scale, scale * 2), dtype=np.uint8))
+        plan.background = Image.blend(plan.background, tile.resize(plan.background.size), rng.uniform(0, 0.14))
+
+
+def _panel(plan, rng, records):
+    cols, n, size = rng.choice((1, 1, 2)), rng.randint(3, 10), rng.randint(14, 32)
+    step, width = round(size * rng.uniform(1.6, 2.8)), rng.randint(17, 26) * size
+    plan.width, plan.height = width * cols, n * step + 2 * size
+    paper, ink = rng.randint(215, 255), rng.randint(0, 160)
+    if rng.randrange(2):
+        paper, ink = ink, paper
+    plan.marks.append((0, 0, plan.width, plan.height, paper))
+    if cols == 2 and rng.randrange(2):
+        plan.marks.append((width, size, width + 1, plan.height - size, ink))
+    for i in range(n * cols):
+        col, row = divmod(i, n)
+        kind = rng.choice(("price", "address", "serial", "url", "terminal", "code"))
+        x = col * width + rng.randint(size, 2 * size)
+        y = size + row * step + (step - size) // 2
+        face = Face(rng.choice(records), size, 400)
+        plan.slots.append(Slot(identifier(rng, kind), x, y, width - 3 * size, face, kind, i, ink=ink))
+
+
 def scene(records, seed, layout, language):
     rng = random.Random(seed)  # noqa: S311
     plan = Plan(1280, 1536, language, layout)
     fr = language == "fr"
     body, heavy, small = rng.choices(records, k=3)
+    if layout in {"signs", "panel"}:
+        if layout == "signs":
+            _signs(plan, rng, records)
+        else:
+            _panel(plan, rng, (body, heavy, small))
+        return plan
 
     def label(text, x, y, width, size, kind="label", angle=0, mirror=False, parent=None, face=None):
         font = Face(face or body, size, rng.choice((400, 450, 600)))
@@ -256,8 +388,7 @@ def scene(records, seed, layout, language):
             for i, value in enumerate(rows):
                 origin = left + width // 10, round(top + pitch * (i + 0.095))
                 plan.slots.append(Slot(value, *origin, round(0.8 * width), font, "plate", i, "center", region=idx))
-            return plan
-        if layout == "equipment":
+        elif layout == "equipment":
             plan.marks += [(0, 0, 960, 540, rng.randrange(150)), (42, 36, 918, 504, rng.randint(185, 255))]
             graphic("logo", 76, 64, _mark(rng, 80))
             brand = rng.choice(("AXIAL", "ORBIT", "VECTOR", "PULSE"))

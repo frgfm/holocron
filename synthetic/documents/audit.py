@@ -82,7 +82,7 @@ def check_text(row, detail):
             raise ValueError("receipt fields disagree with printed lines")
     if row["text"] != "\n".join(line["text"] for line in row["lines"]):
         raise ValueError("incorrect reading-order transcription")
-    if set(row["text"]) - set(DOCUMENT_ALPHABET + "\n"):
+    if set(row["text"]) - set(DOCUMENT_ALPHABET + "\n{}"):
         raise ValueError("unexpected character")
     cells = set()
     for line in row["lines"]:

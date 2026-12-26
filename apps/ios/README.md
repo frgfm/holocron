@@ -80,11 +80,11 @@ The reader's batch normalization is folded into the exported convolutions. Paddi
 | Package | Inputs | Outputs |
 |---|---|---|
 | detector | `images` [1,1,H,W], multiples of 8 through 1536, paper 0 and ink 1 | `regions` [1,3,H,W] for upright lines, `oriented` [1,4,H/2,W/2] for line centers, height and axis, and `codes` [1,2,H/8,W/8] for barcodes and QR codes |
-| direction | `images` [B,1,16,96], B up to 128, normalized ink | `logits` [B,5] for four axis flips or non-text |
+| direction | `images` [B,1,16,96], B up to 128, normalized ink | `logits` [B,5] for four axis flips or non-text. With `rectify`, [B,11] appends six values for the two endpoints, height and shear |
 | reader | `images` [B,1,32,W], B up to 16, W a multiple of 4 through 4104, paper +1 and ink −1. `lengths` [B] Int32 in frames. Format 5 adds `profile` [1], 0 for ordinary print or 1 for receipts | `logp` [W/4,B,173] with CTC blank at index 0 |
 | layout | `lines` [N,10], 1–512 lines, normalized boxes and six text statistics | `roles` [N,5] and `scores` [N,N] |
 
-Format 6 appends graphics and plates to `codes`. Its three `profile` flags select receipt, field or plate corrections. Zeros read ordinary print.
+Format 6 adds graphics and plates to `codes`. The reader profile selects receipt, field and plate corrections. Zeros read print. [Sign models](../../references/recognition/COMPACT.md#screens-and-signs) use `[0,4,0]` for street words. If present, set detector input `skip` (Float32 [1]) to 0 for all maps or 1 to omit upright text. Ignore `regions` when skipping.
 
 The app decodes still images at up to 2,560 pixels on the long side. It returns plain text and does not reconstruct table cells or math markup. For pages with more than 1,500 initial detections, scan a smaller section.
 

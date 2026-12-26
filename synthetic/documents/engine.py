@@ -75,7 +75,9 @@ def variants(
                     clean = thermal_print(clean, index, faded=layout == "register")
                 for mode in modes:
                     capture_seed = int.from_bytes(hashlib.sha256(f"{source}-{mode}".encode()).digest()[:8], "big")
-                    image, matrix, settings = capture(clean, mode, capture_seed, threads=threads)
+                    image, matrix, settings = capture(
+                        clean, mode, capture_seed, threads=threads, signs=layout == "signs"
+                    )
                     lines = annotations(plan, positions, matrix, detail)
                     regions = [
                         {**item, "quad": _project(matrix, _corners(item["source_box"])).tolist()}

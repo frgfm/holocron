@@ -74,7 +74,7 @@ Compare the bundled reader and your export on the same real photos. Check invoic
 
 ## Mixed directions
 
-Extend the [format 2 checkpoint](#train-export-and-evaluate) with [rotated and mirrored print](../../synthetic/README.md#mixed-directions-and-graphics). A new branch locates each line and estimates its axis. A classifier chooses the reading direction or rejects the crop. The trainer also fits 16 reading-order coefficients. The original weights stay frozen.
+Extend the [format 2 checkpoint](#train-export-and-evaluate) with [rotated and mirrored print](../../synthetic/README.md#mixed-directions-and-graphics). A new branch locates each line and estimates its axis. A classifier chooses the reading direction or rejects the crop. The trainer fits 17 reading-order coefficients. Older exports with 16 still work. The original weights stay frozen.
 
 ```sh
 uv sync --locked --python 3.11 --group ocr --group ocr-symbols --extra scripts
@@ -206,6 +206,26 @@ python -m references.recognition.evaluate_document "$mix/fields/ocr.pth" --field
 ```
 
 Check plate letters and digits before copying. [iPhone export](../../apps/ios/README.md#export-another-checkpoint)
+
+### Screens and signs
+
+Continue from [Fields and plates](#fields-and-plates). Train on synthetic storefronts and replay documents to preserve print and receipt accuracy. The reader uses detected crops when all four corners match the label.
+
+```sh
+"${render[@]}" --layouts panel labels dispatch columns register graphics screen equipment \
+  --pages 384 --seed 6240000 --output "$mix/blocks"
+"${render[@]}" --layouts signs --captures photo --pages 3072 --seed 7500000 --output "$mix/signs"
+signs=(python -m references.recognition.train_mixed --device mps \
+  --documents "$mix/blocks/pages.jsonl" --scenes "$mix/signs/pages.jsonl")
+"${signs[@]}" "$mix/fields/ocr.pth" --font-dir "$run/engine/fonts" --seed 913883 \
+  --detector-steps 16000 --field-steps 14000 --output-dir "$mix/scene"
+"${signs[@]}" "$mix/scene/ocr.pth" --seed 310792 \
+  --detector-steps 12000 --refine-steps 7200 --output-dir "$mix/refined"
+```
+
+The second run freezes the reader. Including both `labels` and `dispatch` in the replay set refits reading order. Omit `--refine-steps` to skip the 105-parameter crop correction. To train only that correction, use a sign checkpoint without offsets and set `--detector-steps 0`.
+
+Check whole photos, single words (`--field`), receipts and mixed pages before [exporting to iPhone](../../apps/ios/README.md#export-another-checkpoint). Use all four graphs with their matching metadata.
 
 ## Prepare training data
 

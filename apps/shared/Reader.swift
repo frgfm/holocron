@@ -109,8 +109,12 @@ actor Reader {
         engine.field = field
         try Task.checkCancellation()
         let start = CACurrentMediaTime()
-        let guide = try engine.enhance(image) ?? image
-        let (upright, input) = straighten ? try await engine.straighten(image, guide) : (image, guide)
+        if let lines = try await engine.panel(image) {
+            return ResultPage(image: image, lines: lines, codes: [], dense: false, field: field,
+                              ms: Int((CACurrentMediaTime() - start) * 1000))
+        }
+        let guide = engine.textured && !field ? image : try engine.enhance(image) ?? image
+        let (upright, input) = straighten && (!engine.textured || field) ? try await engine.straighten(image, guide) : (image, guide)
         let (lines, codes) = try await engine.recognize(input)
         try Task.checkCancellation()
         return ResultPage(image: upright, lines: lines ?? [], codes: codes, dense: lines == nil, field: field,
