@@ -7,12 +7,13 @@
 
 import base64
 import io
+import random
 from contextlib import contextmanager
 from functools import lru_cache
 
 import numpy as np
 from holocron_print import strips as native_strips
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageFilter
 
 from .capture import _corners
 from .layout import font
@@ -173,7 +174,7 @@ def paint(plan, renderer="pillow", session=None, *, advances=True):
         strips = session.strips(plan.slots, renderer)
     else:
         strips = (_rust if renderer == "rust" else _pillow)(plan.slots)
-    image = Image.new("L", (plan.width, plan.height), 255)
+    image = plan.background.copy() if plan.background else Image.new("L", (plan.width, plan.height), 255)
     draw = ImageDraw.Draw(image)
     for left, top, right, bottom, gray in plan.marks:
         draw.rectangle((left, top, right - 1, bottom - 1), fill=gray)
@@ -207,7 +208,15 @@ def paint(plan, renderer="pillow", session=None, *, advances=True):
         box = (x, y, x + mask.width, y + mask.height)
         if x < 0 or y < 0 or box[2] > plan.width or box[3] > plan.height:
             raise ValueError("line outside the clean page")
-        image.paste(0, box, mask=mask)
+        # Simulate the shadow or outline of raised lettering.
+        if plan.layout == "signs":
+            rng = random.Random((x << 24) + (y << 12) + width)  # noqa: S311
+            if rng.random() < 0.36:
+                dx, dy = rng.randint(-3, 4), rng.randint(1, 4)
+                image.paste(rng.randint(0, 140), (x + dx, y + dy), mask=mask)
+            if rng.random() < 0.16:
+                image.paste(255 - slot.ink, box, mask=mask.filter(ImageFilter.MaxFilter(3)))
+        image.paste(slot.ink, box, mask=mask)
         quad = _corners(box)
         if slot.angle or slot.mirrored:
             # Keep corners in reading order, including the half-pixel translation

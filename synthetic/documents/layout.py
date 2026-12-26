@@ -17,7 +17,7 @@ from references.classification._fonts import FontRecord
 
 LAYOUTS = ("invoice", "statement", "catalog", "directory", "newspaper", "paper", "contract")
 PRINT_LAYOUTS = (*LAYOUTS, "columns", "ledger")
-SCENES = ("labels", "dispatch", "margin", "plates", "screen", "graphics", "equipment", "vehicle")
+SCENES = ("labels", "dispatch", "margin", "plates", "screen", "graphics", "equipment", "vehicle", "signs", "panel")
 ALL_LAYOUTS = (*PRINT_LAYOUTS, *SCENES, "receipt", "register")
 
 
@@ -61,6 +61,7 @@ class Slot:
     angle: float = 0
     mirrored: bool = False
     region: int | None = None
+    ink: int = 0
 
 
 @dataclass
@@ -73,6 +74,7 @@ class Plan:
     # Filled rectangles (left, top, right, bottom, grayscale) behind the text.
     marks: list[tuple[int, int, int, int, int]] = field(default_factory=list)
     graphics: list[tuple[Image.Image, dict]] = field(default_factory=list)
+    background: Image.Image | None = None
 
 
 def _token(rng, length):

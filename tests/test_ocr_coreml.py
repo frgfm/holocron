@@ -7,7 +7,7 @@ import torch
 from holocron.models.recognition import ConvCTCRecognizer, PairwiseLayout
 from references.recognition.export_coreml import align_decoder, export, pack_reader
 from references.recognition.ocr import ReceiptReader
-from references.recognition.page_detection import MixedDetector, direction_classifier, line_detector
+from references.recognition.page_detection import CropDirection, MixedDetector, direction_classifier, line_detector
 from references.recognition.runtime import PRINT_ROLES
 from synthetic.documents.lines import ALPHABET
 
@@ -47,12 +47,14 @@ def test_coreml_document_export(tmp_path, version):
     ct = pytest.importorskip("coremltools")
     checkpoint, bundle = tmp_path / "ocr.pth", tmp_path / "Models"
     models = {
-        "detector": MixedDetector(codes=version >= 4, scenes=version == 6) if version >= 3 else line_detector(),
+        "detector": MixedDetector(codes=version >= 4, scenes=version == 6, signs=version == 6)
+        if version >= 3
+        else line_detector(),
         "reader": ConvCTCRecognizer(len(ALPHABET)),
         "layout": PairwiseLayout(len(PRINT_ROLES)),
     }
     if version >= 3:
-        models["direction"] = direction_classifier()
+        models["direction"] = CropDirection() if version == 6 else direction_classifier()
     if version >= 5:
         models["reader"] = ReceiptReader(models["reader"], scenes=version == 6)
     meta = {
@@ -65,6 +67,9 @@ def test_coreml_document_export(tmp_path, version):
         meta["scene_order"] = [0.0] * 16
     if version == 5:
         meta["register"] = {"steps": 1}
+    if version == 6:
+        models["direction"].fit.reset_parameters()
+        meta["signs"] = meta["rectify"] = True
     torch.save({**meta, **{k: v.state_dict() for k, v in models.items()}}, checkpoint)
     export(checkpoint, bundle)  # Runs the saved programs on multiple tensor shapes.
     assert {p.stem for p in bundle.glob("*.mlpackage")} == set(models)
@@ -76,10 +81,13 @@ def test_coreml_document_export(tmp_path, version):
             ops = {op.type for op in block.operations}
             assert "batch_norm" not in ops
             if name == "detector":
-                assert "slice_by_index" not in ops
+                assert ("cond" in ops) == (version == 6)
+                if version < 6:
+                    assert "slice_by_index" not in ops
     metadata = json.loads((bundle / "ocr.json").read_text())
     assert metadata["alphabet"] == ALPHABET
     assert metadata.get("scene_order") == meta.get("scene_order")
+    assert metadata.get("rectify", False) == (version == 6)
     assert metadata.get("register", False) == (version == 5)
     with pytest.raises(FileExistsError):
         export(checkpoint, bundle)

@@ -8,9 +8,10 @@
 import argparse
 import json
 from bisect import bisect_left, bisect_right
+from collections import Counter
 from dataclasses import asdict, replace
 from functools import cache
-from itertools import combinations, groupby, pairwise, product
+from itertools import combinations, groupby, islice, pairwise, product
 from operator import itemgetter
 from pathlib import Path
 from statistics import median
@@ -20,7 +21,7 @@ import numpy as np
 from PIL import Image, ImageChops, ImageFilter, ImageOps
 
 from references.recognition.documents import ROLES, Line, OrientedLine
-from references.recognition.orientation import order_features, rectified_strip, select
+from references.recognition.orientation import adjust, axes, order_features, orient, rectified_strip, regions, select
 from synthetic.imaging import inverse as invert
 from synthetic.imaging import perspective, project, resize, rotation, warp
 
@@ -359,6 +360,18 @@ def bounds(points, size):
     return (*start.tolist(), *end.tolist())
 
 
+def _mapped(lines, size, inverse):
+    def restore(line):
+        q = corners(line)
+        if inverse is not None:
+            q = project(q, inverse)
+        return OrientedLine(
+            line.text, bounds(q, size), line.role or "body", line.row, line.column, quad=tuple(map(tuple, q.tolist()))
+        )
+
+    return [restore(line) for line in lines]
+
+
 def decode_boxes(probability, offsets, size, *, valid=None, receipt=False, clear=True):
     h, w = valid or probability.shape
     sx, sy = size[0] / w, size[1] / h
@@ -383,6 +396,38 @@ def decode_boxes(probability, offsets, size, *, valid=None, receipt=False, clear
         return box if box[2] > box[0] and box[3] > box[1] else None
 
     return [box for vote in votes if (box := decode(*vote)) is not None]
+
+
+def _panel(gray, bg, limit):
+    h, w = gray.shape
+    active = np.abs(gray.astype(np.int16) - bg) > limit
+    dividers = active.sum(0) * 3 >= 2 * h
+    if dividers.sum() > max(3, w // 100):
+        return []
+    active[:, dividers] = False
+
+    def spans(mask, gap):
+        ids = np.flatnonzero(mask)
+        if not len(ids):
+            return []
+        edges = np.flatnonzero(np.diff(ids) > gap)
+        return list(zip(ids[np.r_[0, edges + 1]], ids[np.r_[edges, -1]] + 1, strict=True))
+
+    columns = spans(active.any(0), max(14, min(w // 19, h // 6)))
+    if len(columns) > 2:
+        return []
+    boxes = []
+    for left, right in columns:
+        rows = spans(active[:, left:right].any(1), max(2, h // 80) + 1)
+        if not 2 <= len(rows) <= 12:
+            return []
+        for y, b in rows:
+            xs = np.flatnonzero(active[y:b, left:right].any(0)) + left
+            width = int(xs[-1] - xs[0] + 1)
+            if b - y < 6 or not 3 * (b - y) <= width < 72 * (b - y):
+                return []
+            boxes.append((max(0, int(xs[0]) - 2), max(0, int(y) - 2), min(w, int(xs[-1]) + 3), min(h, int(b) + 2)))
+    return boxes
 
 
 def _fields(gray, box):
@@ -574,10 +619,11 @@ class CompactOCR:
         ]
         return self._read(crops, batch_size)
 
-    def _read(self, crops, batch_size, *, plate=False):
+    def _read(self, crops, batch_size, *, plate=False, field=None):
         alphabet = self.metadata["alphabet"]
         version = self.metadata["format"]
-        profile = [self.receipt, self.field and not plate, plate] if version == 6 else [self.receipt]
+        level = self.field if field is None else field
+        profile = [self.receipt, 0 if plate else level, plate] if version == 6 else [self.receipt]
         options = {"profile": np.float32(profile)} if version >= 5 else {}
         order = sorted(range(len(crops)), key=lambda i: crops[i].shape[1])
         texts = [("", 0.0)] * len(crops)
@@ -592,6 +638,9 @@ class CompactOCR:
             images += 1
             (logp,) = self._run("reader", images=images, lengths=lengths, **options)
             indices = logp.argmax(-1)
+            if field == 4 and not self.field and " " in alphabet:
+                space = alphabet.index(" ") + 1
+                indices[logp[..., space] + 1.8 > logp.max(-1)] = space
             emitted = indices != 0
             emitted[1:] &= indices[1:] != indices[:-1]
             for j, (i, n) in enumerate(zip(ids, lengths, strict=True)):
@@ -611,13 +660,19 @@ class CompactOCR:
         pixels += 1
         return a, self._run("detector", images=pixels[None, None])
 
-    def _detect(self, gray, inverse, *, narrow=False, clear=False):
+    def _detect(self, gray, inverse, *, narrow=False, clear=False, textured=False):
         minimum = 640 if narrow and clear else 704
         edge = min(1152, max(minimum, 448 * max(gray.shape) // min(gray.shape))) if self.receipt else 1536
         size = gray.shape[::-1]
         aspect = size[0] / size[1]
         if self.field:
             edge = 768 if aspect < 2 else min(768, max(256, size[0])) if 3.7 <= aspect <= 5.5 else 400
+            if textured and 1.1 < aspect < 2:
+                edge = 320
+        elif textured:
+            edge = min(1200, max(960, *size))
+        elif not self.receipt and aspect > 1 and self.metadata.get("signs"):
+            edge = min(1536, max(768, size[0]))
         a, (prediction, *other) = self._maps(gray, edge)
         scenes = len(other) > 1 and other[1].shape[1] == 4
         if self.field and aspect < 2 and scenes and (other[1][0, 3] > 0).mean() > 0.125:
@@ -626,7 +681,11 @@ class CompactOCR:
         # Mask the padded fringe so the three planes stay contiguous.
         out = prediction[0]
         out[0, h:] = out[0, :, w:] = -np.inf
-        normal = decode_boxes(out[0], out[1:], size, valid=(h, w), receipt=narrow, clear=clear)
+        normal = (
+            []
+            if textured and not self.field
+            else decode_boxes(out[0], out[1:], size, valid=(h, w), receipt=narrow, clear=clear)
+        )
         if not other:
             return normal, None, [], None
         extra = other[0][0]
@@ -652,10 +711,12 @@ class CompactOCR:
             coords = boxes.mean(1, keepdims=True) + samples * np.diff(boxes, axis=1)
             x, y = np.moveaxis((coords / scale).astype(int).clip(0, np.array(graphic.shape[::-1]) - 1), 2, 0)
             scores = graphic[y, x].max(1)
+            threshold = -4 if self.field and self.metadata.get("signs") else -0.5
             lines = [
                 line
                 for line, score, word in zip(lines, scores, words, strict=True)
-                if score <= (3.5 if dense else -0.5) or (len(line.text) > 1 or line.text.isalnum() if dense else word)
+                if score <= (3.5 if dense else threshold)
+                or (len(line.text) > 1 or line.text.isalnum() if dense else word)
             ]
         if dense or any(
             sum(map(str.islower, line.text)) >= (3 if confidence[line.text, line.box] >= 0.91 else 4) for line in lines
@@ -679,18 +740,88 @@ class CompactOCR:
                 )
         return lines
 
-    def _single(self, gray, art):
+    def _best(self, crops, counts, profile, threshold):
+        readings = self._read([a for a, _ in crops], 16, field=profile)
+        pairs = zip(readings, crops, strict=True)
+        for size in counts:
+            options = [
+                (t, p, q) for (t, p), (_, q) in islice(pairs, size) if p >= threshold and sum(map(str.isalnum, t)) >= 3
+            ]
+            if options:
+                votes = Counter(t for t, _, _ in options)
+                text, _, box = max(options, key=lambda x: x[1] + 0.014 * votes[x[0]])
+                yield text, box
+
+    def _read_fields(self, bands, threshold):
+        crops = [(fit(a, occupancy=k)[0], b) for a, b in bands for k in (0.81, 0.74, 0.69)]
+        return self._best(crops, [3] * len(bands), 1, threshold)
+
+    def _signs(self, gray, extra):
+        h, w = gray.shape
+        if self.field:
+            q = np.float32([[0, 0], [w, 0], [w, h], [0, h]])
+            quads = [q[[1, 2, 3, 0]], q[[3, 0, 1, 2]]] if h > w else [q]
+        else:
+            quads = regions(*extra, strong=3, signs=True)
+        crops = []
+        views = (
+            [(0, 1, 1), (-0.12, 0.88, 1), (-0.26, 0.74, 1), (-0.32, 0.68, 1)]
+            if self.field
+            else [(0.09, 0.90, 1.05), (-0.05, 0.80, 0.95), (0.20, 0.97, 1.25)]
+        )
+
+        def words():
+            for proposal in quads:
+                # Limit how much FP32 rounding shifts the next crop.
+                quad = proposal.round(2)
+                _, _, w, h = axes(quad)
+                if h >= 6 and 0.72 * h < w < 32 * h:
+                    yield quad
+
+        top = list(islice(words(), 64))
+        if top and not self.field and self.metadata.get("rectify"):
+            top = adjust(gray, top, lambda x: self._run("direction", images=x)[0])
+        extra = min(20, 128 - 2 * len(top))
+        counts = [len(views) if self.field or i < extra else 2 for i in range(len(top))]
+        for quad, n in zip(top, counts, strict=True):
+            u, v, width, height = axes(quad)
+            for delta, size, stretch in views[:n]:
+                x = u * ((1 + delta * height / width) / 2)
+                side = v if delta <= 0.15 or u[0] <= 0.75 * width else np.array([0, height * width / u[0]])
+                y = side * (size / 2)
+                inset = quad.mean(0) + np.array([-x - y, x - y, x + y, y - x])
+                span = round(40 * stretch * np.linalg.norm(x) / np.linalg.norm(y))
+                a = rectified_strip(gray, inset, (max(76, span), 40))
+                lo, mid, hi = np.percentile(a, [2, 50, 98] if self.field else [7, 50, 93])
+                light = mid + 3 * a[[0, 1, -2, -1]].mean() < 2 * (lo + hi)
+                ink = a - lo if light else hi - a
+                pixels = np.clip(ink * (255 / max(1, hi - lo)), 0, 255).astype(np.uint8)
+                crops.append((pixels, inset))
+        if not self.field:
+            crops = [(a, q) for a, q, _ in orient(crops, lambda x: self._run("direction", images=x)[0], views=counts)]
+        inputs = [(fit(b)[0], q) for a, q in crops for b in ((a, 255 - a) if self.field else (a,))]
+        # Both directions of a selected word compete for the same region.
+        winners = self._best(inputs, [len(inputs)] if self.field else counts, 4, 0.62 if self.field else 0.76)
+        return [OrientedLine(t, bounds(q, (w, h)), "body", quad=tuple(map(tuple, q.tolist()))) for t, q in winners]
+
+    def _single(self, gray, art, *, textured=False):
         if gray.shape[1] <= gray.shape[0] or (art is not None and (art[0] > 0).mean() >= 0.1):
             return None
         data, box = native.ink_bounds(gray.tobytes(), gray.shape[::-1], True)
         w, h = box[2] - box[0], box[3] - box[1]
         central = box[0] <= gray.shape[1] / 4 and box[2] >= 0.75 * gray.shape[1]
-        if central and w >= 4 * h and abs(box[1] + box[3] - gray.shape[0]) < h < 0.8 * gray.shape[0]:
+        short = (
+            self.metadata.get("signs")
+            and not textured
+            and 1.25 * h <= w < 4 * h
+            and abs(box[0] + box[2] - gray.shape[1]) < h / 2
+        )
+        if (short or (central and w >= 4 * h)) and abs(box[1] + box[3] - gray.shape[0]) < h < 0.8 * gray.shape[0]:
             a = np.frombuffer(data, np.uint8).reshape(h, w)
             if (a[h // 4 : 3 * h // 4] > 85).any(1).all():
-                text, score = self._read([fit(a, occupancy=0.81)[0]], 1)[0]
-                if len(text) >= 4 and _word(text, score):
-                    return text, tuple(box)
+                result = next(self._read_fields([(a, tuple(box))], 0.85), None)
+                if result and (short or len(result[0]) >= 4):
+                    return result
         return None
 
     def _layout(self, features):
@@ -722,22 +853,60 @@ class CompactOCR:
             Ordered OCR lines and a list of code regions in original image coordinates.
             Earlier checkpoints return an empty region list.
         """
-        image = _contrast(image, field=self.field)
-        source, inverse = deskew(image, self.threads, field=self.field) if self.scan or self.field else (image, None)
+        textured = False
+        if self.metadata["format"] == 6 and not self.receipt:
+            sample = np.asarray(image.resize((64, 64), Image.Resampling.NEAREST).convert("L"), np.int16)
+            lo, bg, hi = np.percentile(sample, [1, 50, 99])
+            flat = (abs(sample - bg) < 10).sum()
+            photo = (
+                image.width * 4 > 5 * image.height
+                and bg < 207
+                and flat < 3000
+                and hi - lo > 90
+                and (abs(np.diff(sample.ravel())) >= 10).sum() >= 1200
+            )
+            dark = flat < 1740 and bg < 138 and 2 * bg < hi + lo + 24
+            textured = self.metadata.get("signs") and hi - lo > 30 and (flat < 3240 if self.field else photo or dark)
+            if hi - lo > 30 and flat > 3000 and 48 <= image.height <= 960 and 128 <= image.width <= 2048:
+                gray = np.asarray(image.convert("L"))
+                boxes = _panel(gray, bg, max(10, (hi - lo) / 4))
+                if boxes:
+                    bands = [(ink(gray[y:b, x:r], scan=True), (x, y, r, b)) for x, y, r, b in boxes]
+                    readings = self._read_fields(bands, 0.7)
+                    panel = [Line(t, b, "body") for t, b in readings]
+                    if len(panel) == len(boxes):
+                        return panel, []
+        image = image.convert("L") if textured and not self.field else _contrast(image, field=self.field)
+        source, inverse = (
+            deskew(image, self.threads, field=self.field)
+            if (self.scan and not textured) or self.field
+            else (image, None)
+        )
         narrow = self.receipt and bool(self.metadata.get("register"))
         image = _local_paper(source) if narrow else source
         gray = np.asarray(image)
-        boxes, extra, codes, art = self._detect(gray, inverse, narrow=narrow, clear=image is source)
-        if self.field and not codes and (single := self._single(gray, art)):
+        boxes, extra, codes, art = self._detect(gray, inverse, narrow=narrow, clear=image is source, textured=textured)
+        if self.field and not codes and (single := self._single(gray, art, textured=textured)):
             text, box = single
             return [Line(text, original_box(box, inverse, image.size) if inverse is not None else box, "body")], []
+        if textured and (not self.field or (not codes and max(image.size) < 10 * min(image.size))):
+            plates = self._scene([], gray, art, 8 * extra[1], {}) if (art[1] > 0).any() else []
+            words = [] if self.field and plates else self._signs(gray, extra)
+            if words or plates or not self.field:
+                visible = _outside_codes(words, [{"quad": p.quad} for p in plates], None)
+                lines = self._order([], visible + plates, image.size)
+                visible = _outside_codes(lines, codes, inverse)
+                return _mapped(visible, image.size, inverse) if inverse is not None else visible, codes
+        slip = (
+            self.receipt and image.height > image.width and sum(r - x > image.width / 12 for x, _, r, _ in boxes) >= 12
+        )
         boxes = merge_fragments(gray, boxes)
         columns = None if self.receipt else _columns(boxes, image.height)
         split = [part for box in boxes for part in _fields(gray, box)] if narrow else columns
         if split and len(split) <= 1500:
             boxes = split
         additions, scene = [], False
-        if extra is not None:
+        if extra is not None and not slip:
             boxes, additions, scene = select(
                 gray,
                 boxes,
@@ -745,6 +914,7 @@ class CompactOCR:
                 lambda x: self._run("direction", images=x)[0],
                 lambda pixels: self._read([fit(a)[0] for a in pixels], 16),
                 field=self.field,
+                receipt=self.receipt,
                 with_scores=True,
             )
         scored = [(Line(t, b, ""), p) for b, (t, p) in zip(boxes, self._recognize(gray, boxes), strict=True) if t]
@@ -769,28 +939,14 @@ class CompactOCR:
             return ordered, codes
         if not rotated and art is None:
             return [replace(line, box=original_box(line.box, inverse, image.size)) for line in ordered], codes
-        mapped = []
-        for line in ordered:
-            quad = corners(line)
-            if inverse is not None:
-                quad = project(quad, inverse)
-            mapped.append(
-                OrientedLine(
-                    line.text,
-                    bounds(quad, image.size),
-                    line.role or "body",
-                    line.row,
-                    line.column,
-                    quad=tuple(map(tuple, quad.tolist())),
-                )
-            )
-        return mapped, codes
+        return _mapped(ordered, image.size, inverse), codes
 
     def _order(self, lines, rotated, size, *, columns=False):
         if not lines:
             weights = self.metadata.get("scene_order")
             if weights and 1 < len(rotated) <= 512:
-                scores = order_features([corners(line) for line in rotated], size) @ np.asarray(weights, np.float32)
+                pairs = order_features([corners(line) for line in rotated], size)
+                scores = pairs[..., : len(weights)] @ np.asarray(weights, np.float32)
                 return [rotated[i] for i in reading_order(scores)]
             return rotated
         # Outer margin labels stay out of paragraph and table layout.

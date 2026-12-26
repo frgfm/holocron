@@ -10,13 +10,13 @@ import re
 import holocron_print as native
 import numpy as np
 
-from synthetic.imaging import inverse, jpeg, perspective, project, rotation
+from synthetic.imaging import inverse, jpeg, perspective, project, resize, rotation
 
 CAPTURES = ("clean", "scan", "copy", "photo")
 _ROLES = {"running_head": "header", "title": "title", "footer": "footer"}
 
 
-def capture(image, mode, seed, *, threads=4):
+def capture(image, mode, seed, *, threads=4, signs=False):
     if mode not in CAPTURES:
         raise ValueError(f"unknown capture {mode}")
     if mode == "clean":
@@ -36,6 +36,10 @@ def capture(image, mode, seed, *, threads=4):
     dest = project(src, rotation(image.size, angle))
     if photo:
         dest += rng.uniform(-0.043, 0.043, (4, 2)) * [width, height]
+        if signs:
+            # Foreshortening and converging baselines on a shop front.
+            dest[:, 0] += (src[:, 1] - height / 2) * rng.uniform(-0.12, 0.12)
+            dest[[0, 3] if rng.random() < 0.5 else [1, 2], 1] += rng.uniform(0, 0.34) * np.array([height, -height])
     dest -= dest.mean(0)
     dest *= np.min((np.asarray(size) * 0.49) / np.abs(dest).max(0))
     dest += np.asarray(size) / 2
@@ -44,6 +48,8 @@ def capture(image, mode, seed, *, threads=4):
     altered = native.spread(image.tobytes(), image.size, ink, threads)
     warped = native.warp(altered, image.size, size, inverse(matrix).ravel().tolist(), paper, True, threads)
     blur = rng.uniform(0.25, 0.85) if mode == "copy" else rng.uniform(0.12, 0.62)
+    if signs and photo:
+        blur = rng.uniform(0.15, 1.45)
     pixels = native.blur(warped, size, blur, 2, threads)
     del altered, warped
     if mode == "copy":
@@ -58,6 +64,30 @@ def capture(image, mode, seed, *, threads=4):
         light[:, rng.choice([0, 2])] *= rng.uniform(0.43, 0.75)
     contrast = rng.uniform(0.6, 0.98)
     noise = rng.uniform(1, 7)
+    if signs and photo:
+        # Light spills beyond backlit letters. Moving reflections can also
+        # cross a sign without sharing its perspective or illumination.
+        contrast = rng.uniform(0.65, 1.5)
+        light *= rng.uniform(1, 1.35)
+        noise = rng.uniform(0.8, 6)
+        radius = rng.uniform(2, 6)
+        a = np.frombuffer(pixels, np.uint8)
+        if rng.random() < 0.55:
+            # Double edges from raised letters or a short camera movement.
+            axis = int(rng.integers(2))
+            indices = np.arange(size[1 - axis]) - rng.integers(1, 4)
+            b = a.reshape(size[::-1]).take(indices, axis=axis, mode="clip").ravel()
+        else:
+            b = np.frombuffer(native.blur(pixels, size, radius, 2, threads), np.uint8)
+        exposed = a.astype(np.float32)
+        exposed += (exposed - b) * rng.uniform(-0.5, 0.46)
+        if rng.random() < 0.4:
+            # Flares and shadows on glass signs need smooth transitions.
+            grid = rng.integers(256, size=(rng.integers(2, 14), rng.integers(3, 25)), dtype=np.uint8)
+            response = ((np.arange(256, dtype=np.float32) - 128) * rng.uniform(0.1, 2.1)).clip(-70, 75)
+            exposed += response[resize(grid, size, area=False, threads=threads).ravel()]
+        pixels = exposed.clip(0, 255, out=exposed).astype(np.uint8).tobytes()
+        del a, b, exposed
     # Keep the seeded random stream in row order with bounded scratch space.
     shaded = np.empty(size[::-1], np.uint8)
     field = light.ravel().tolist()

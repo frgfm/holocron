@@ -17,13 +17,14 @@ from PIL import Image, ImageDraw
 
 from references.recognition.data import collate_lines, required_frames
 from references.recognition.documents import DOCUMENT_ALPHABET
-from references.recognition.runtime import fit, ink, rectified_strip
+from references.recognition.orientation import axes, rectified_strip
+from references.recognition.runtime import fit, ink
 from synthetic.imaging import jpeg, resize, warp
 
 from .layout import _amount, _paragraph
 from .raster import native_strips
 from .receipts import receipt_text, register_field, thermal
-from .scenes import identifier
+from .scenes import identifier, sign_word
 
 # The extra historical and scientific characters also occur in SYNTH-OCR.
 PRINT = DOCUMENT_ALPHABET + r"\^{}~`•±×©áíóúÁÍÓÚñÑß‘§†¥"  # noqa: RUF001
@@ -289,6 +290,113 @@ def field_fonts(corpus, fonts):
     return sans, mono
 
 
+def _sign_strip(data, text, rng):
+    # Perspective errors, sampling at a distance, and a little background
+    # left around each word after rectification.
+    h, w = data.shape
+    height = rng.randint(9, 45)
+    width = max(4 * len(text), round(height * w / h * rng.uniform(0.49, 1.09)))
+    a = resize(data, (width, height), threads=1)
+    if rng.random() < 0.78:
+        a = _blur(a, rng.uniform(0.32, min(1.85, height / 9)))
+    dx, dy = rng.uniform(-0.28, 0.28), rng.uniform(-0.18, 0.18)
+    matrix = np.float32([[1, dx, -dx * height / 2], [dy * height / width, 1, -dy * height / 2]])
+    left, right, top, bottom = (round(height * rng.uniform(-0.045, 0.19)) for _ in range(4))
+    matrix[:, 2] -= matrix[:, :2] @ (left, top)
+    a = warp(a, matrix, (width + left + right, height + top + bottom), threads=1)
+    if rng.random() < 0.43:
+        # A second exposure displaced along the dominant motion axis.
+        delta = rng.randint(1, max(2, round(height * 0.16)))
+        axis = rng.choice((0, 1, 1))
+        shifted = a.take(np.arange(a.shape[axis]) - delta, axis=axis, mode="clip")
+        a = ((a.astype(np.uint16) + shifted) // 2).astype(np.uint8)
+    if rng.random() < 0.55:
+        noise = np.random.default_rng(rng.getrandbits(64))
+        shadow = noise.integers(0, rng.randint(36, 166), size=(3, 5), dtype=np.uint8)
+        a = np.minimum(a.astype(np.uint16) + resize(shadow, a.shape[::-1], threads=1), 255).astype(np.uint8)
+    if rng.random() < 0.55:
+        p = rng.randint(1, 8)
+        k = a.size * p // 100
+        values = np.partition(a.ravel(), [k, a.size - 1 - k])
+        lo, hi = int(values[k]), int(values[-1 - k])
+        a = ((a.astype(np.float32) - lo) * (255 / max(1, hi - lo))).clip(0, 255).astype(np.uint8)
+    if top > 0 and rng.random() < 0.3:
+        a = a.copy()
+        a[: rng.randint(1, top)] = rng.randrange(256)
+    return strip_tensor(a, rng if rng.random() < 0.6 else None, text=text)[0], text
+
+
+def _sign_crops(pages, rng, propose):
+    # Match the current detector's proposals by all four corners. A merged,
+    # reversed or badly clipped word should never inherit a neighbor's label.
+    for page in pages:
+        if page.layout != "signs":
+            continue
+        image = np.asarray(page.image)
+        regions = np.asarray(propose(image))
+        for line, quad in zip(page.lines, page.quads, strict=True):
+            q = np.array(quad)
+            u, v, w, h = axes(q)
+            if h < 6 or not h < w < 20 * h:
+                continue
+            if len(regions):
+                distance = np.linalg.norm(regions - q, axis=2).max(1)
+                i = distance.argmin()
+                if distance[i] < 0.58 * h:
+                    q = regions[i]
+                    u, v, w, h = axes(q)
+                    if not h < w < 20 * h:
+                        continue
+            margin = rng.uniform(-0.06, 0.11)
+            q = q + np.outer([-1, 1, 1, -1], margin * h / w * u) + np.outer([-1, -1, 1, 1], margin * v)
+            raw = rectified_strip(image, q, (round(40 * (w / h + 2 * margin) / (1 + 2 * margin)), 40))
+            lo, mid, hi = np.percentile(raw, [6, 50, 94])
+            if hi - lo >= 10:
+                a = raw - lo if mid + np.median(raw[[0, 1, -1, -2]]) < lo + hi else hi - raw
+                yield np.clip(a * (255 / (hi - lo)), 0, 255).astype(np.uint8), line.text
+
+
+def sign_batches(documents, corpus, fonts, rng, codec, steps, print_fonts, propose):
+    fields = field_batches(field_fonts(documents, print_fonts), rng, steps, signs=True)
+    print_stream = batches(documents, print_fonts, rng, codec, steps, stage="print_tuning")
+    till = batches(documents, print_fonts, rng, codec, steps, stage="register")
+    pages = corpus.windows(rng, 5)
+    crops = []
+    for step in range(steps):
+        if step % 64 == 0:
+            crops = (crops + list(_sign_crops(next(pages), rng, propose)))[-512:]
+        if step % 5 == 1:
+            inputs, labels = next(fields)
+            yield inputs, labels if inputs[2][1] else None
+            continue
+        if step % 5 == 4:
+            thermal = (step // 5) % 2
+            images, lengths, _, _ = next(till if thermal else print_stream)
+            yield (images[:12], lengths[:12], float(thermal)), None
+            continue
+        if step % 3 == 0 and crops:
+            samples = [
+                (strip_tensor(a, text=t, occupancy=rng.uniform(0.79, 0.93))[0], t) for a, t in rng.choices(crops, k=32)
+            ]
+        else:
+            samples = []
+            count = 2 if rng.random() < 0.14 else 1
+            for _ in range(4):
+                texts = [" ".join(sign_word(rng, rng.randrange(2)) for _ in range(count)) for _ in range(8)]
+                size = rng.randint(21, 54)
+                batch = native_strips(
+                    rng.choice(fonts), size, rng.randint(350, 900), rng.random() ** 2 * size * 0.18, texts
+                )
+                samples.extend(
+                    _sign_strip(np.frombuffer(raw, np.uint8).reshape(h, w), t, rng)
+                    for ((w, h), raw, _), t in zip(batch, texts, strict=True)
+                )
+        images, lengths, labels = collate_lines(samples, multiple=64)
+        # A stronger field correction identifies camera words without
+        # adding a separate recognizer or another input to the graph.
+        yield (images, lengths, (0.0, 4.0, 0.0)), labels
+
+
 def plates(rng, fonts, count):
     # The country band and registration seals are not part of the number.
     chars = string.ascii_uppercase + string.digits
@@ -380,11 +488,13 @@ def _registration(a, rng):
     return resize(a, (160, 32), threads=1)
 
 
-def field_batches(fonts, rng, steps):
+def field_batches(fonts, rng, steps, *, signs=False):
     sans, mono = fonts
     mono = mono or sans
     bank = []
     kinds = ("serial", "terminal", "url", "price", "address") * 2 + ("code",) * 4 + ("body",)
+    if signs:
+        kinds += ("rating",) * 4
 
     def render(strip, text):
         size, raw, edges = strip
@@ -396,7 +506,7 @@ def field_batches(fonts, rng, steps):
     for step in range(steps):
         if step % 8 == 0:
             bank = bank[-600:] + list(plates(rng, sans, 40))
-        if step % 3 != 1:
+        if step % (2 if signs else 3) != 1:
             # The fixed plate width needs no per-row padding or tensor copies.
             panels, labels = zip(*rng.choices(bank, k=32), strict=True)
             a = np.stack([_registration(image, rng) for image in panels])
@@ -412,6 +522,17 @@ def field_batches(fonts, rng, steps):
             texts = [
                 identifier(rng, kind) if kind != "body" else _text(rng, rng.randint(4, 38), [], True) for _ in range(8)
             ]
+            if signs and kind == "url" and rng.randrange(2):
+                texts = [
+                    "".join(rng.choices(string.ascii_lowercase, k=rng.randint(4, 12)))
+                    + f"+{rng.randrange(99)}@{host}.test"
+                    for host in ("sales", "team", "help", "contact", "office", "dev", "admin", "jobs")
+                ]
+            if signs and kind in {"price", "address", "serial"}:
+                # Numeric runs and times next to letters expose 0/o and 1/l confusions.
+                texts = [
+                    f"{t} {rng.randrange(24):02}:{rng.randrange(60):02}" if rng.randrange(3) == 0 else t for t in texts
+                ]
             if kind == "serial" and rng.random() < 0.65:
                 texts = [rng.choice(("SN-", "ID/", "Ref. ", "P/N: ", "S/N: ", "LOT ", "SN: ")) + t for t in texts]
             face = rng.choice(mono if rng.random() < mono_rate else sans)

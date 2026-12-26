@@ -51,11 +51,15 @@ def thumbnail(coverage, rng=None):
     return warp(coverage, inverse(matrix), (96, 16))
 
 
-def regions(out, scale, *, strong=2.1):
+def regions(out, scale, *, strong=2.1, signs=False):
     # The long axis of the center pixels is more precise than an average
     # angle, especially on long lines. The learned axis handles short labels.
-    active = np.flatnonzero(out[0] >= -1.05).astype(np.int32)
-    for group in native.components(active, out.shape[:0:-1]):
+    active = np.flatnonzero(out[0] >= (1.3 if signs else -1.05)).astype(np.int32)
+    groups = native.components(active, out.shape[:0:-1])
+    if signs:
+        scores = out[0].ravel()
+        groups.sort(key=lambda g: scores[g].max(), reverse=True)
+    for group in groups:
         if len(group) < 3:
             continue
         y, x = np.divmod(group, out.shape[2])
@@ -74,7 +78,7 @@ def regions(out, scale, *, strong=2.1):
         if angle < -math.pi / 4:
             angle += math.pi
         delta = math.remainder(angle, math.pi / 2)
-        if abs(delta) < math.radians(4):
+        if abs(delta) < math.radians(2 if signs else 4):
             angle -= delta
         axis = np.array([math.cos(angle), math.sin(angle)])
         normal = np.array([-axis[1], axis[0]])
@@ -107,11 +111,15 @@ def _flip(a, cls):
     return a[:: -1 if cls & 2 else 1, :: -1 if cls & 1 else 1]
 
 
-def orient(candidates, model):
+def orient(candidates, model, *, views=None):
     if not candidates:
         return []
+    # All views of a sign share one direction vote.
+    crops = candidates
+    if views is not None:
+        candidates = [crops[i] for i in np.cumsum(views) - views]
     x = np.stack([thumbnail(a) for a, _ in candidates]).astype(np.float32)
-    scores = model(x[:, None] / 255)
+    scores = model(x[:, None] / 255)[:, :5]
     if len(candidates) > 1:
         # A nearby parallel line can disambiguate a short number. Borrow
         # bounded evidence only from the closest line in the same column.
@@ -134,18 +142,28 @@ def orient(candidates, model):
                     peak = row.max()
                     row += votes[j] if axis[j] @ u > 0 else votes[j, ::-1]
                     row += peak - row.max()
-    output = []
+    valid = scores[:, 4] <= scores[:, :4].max(1) + 2.5
     for (a, quad), logits in zip(candidates, scores, strict=True):
-        if logits[4] > logits[:4].max() + 2.5:
-            continue
         # A few symmetric digits can have two valid readings. Prefer a
         # conventional upright line if the pixels provide little evidence.
         direction = quad[1] - quad[0]
         if abs(direction[1]) < abs(direction[0]) * 0.12:
             logits[0] += 3 if a.shape[1] < a.shape[0] * 3 else 1.5
-        cls = int(logits[:4].argmax())
-        output.append((_flip(a, cls), quad[_CORNERS[cls]], logits))
-    return output
+    poses = scores[:, :4].argmax(1)
+    if views is not None:
+        # Borrow the dominant flip only for uncertain parallel signs.
+        gaps = np.diff(np.sort(scores[:, :4], axis=1)[:, -2:], axis=1).ravel()
+        vertical = np.array([abs(q[1, 0] - q[0, 0]) < np.linalg.norm(q[1] - q[0]) * 0.65 for _, q in candidates])
+        for side in (False, True):
+            votes = np.bincount(poses[(vertical == side) & (gaps > 1)], minlength=4)
+            votes[0] += 0 if side else 2
+            poses[(vertical == side) & (gaps <= 10)] = votes.argmax()
+        return [(_flip(a, cls), q[_CORNERS[cls]], None) for (a, q), cls in zip(crops, poses.repeat(views), strict=True)]
+    return [
+        (_flip(a, cls), quad[_CORNERS[cls]], logits)
+        for (a, quad), logits, cls, keep in zip(candidates, scores, poses.tolist(), valid, strict=True)
+        if keep
+    ]
 
 
 def _connected(image, point, axis, normal, width, height, gap):
@@ -232,7 +250,7 @@ def _reconcile(quads, boxes):
     return q[keep]
 
 
-def select(image, boxes, out, scale, model, read, *, field=False, with_scores=False):
+def select(image, boxes, out, scale, model, read, *, field=False, receipt=False, with_scores=False):
     quads = _reconcile(join(image, list(regions(out, scale))), boxes)
     lines = orient([strip(image, q, extend=True) for q in quads], model)
     # Vertical rules and paper folds can look like text. Ask the reader to
@@ -291,8 +309,10 @@ def select(image, boxes, out, scale, model, read, *, field=False, with_scores=Fa
                 readings[i] = text, score
                 lines[i] = lines[i][0], lines[i][1][_CORNERS[f]], lines[i][2]
         alternate = [(r, lines[i][1]) for i, r in readings.items() if r[1] >= 0.7]
-    else:
+    elif receipt:
         # A column of separate amounts can resemble sideways glyphs.
+        alternate = []
+    else:
         alternate = [
             (r, q) for r, q in side if sum(map(str.isalnum, r[0])) >= 5 and any(len(w) >= 3 for w in r[0].split())
         ]
@@ -358,6 +378,45 @@ def order_features(quads, size):
             dh,
             dw * row,
             dh * row,
+            sx * row,
         ),
         axis=-1,
     ).astype(np.float32)
+
+
+def axes(q):
+    u, v = q[..., 1, :] - q[..., 0, :], q[..., 3, :] - q[..., 0, :]
+    return u, v, np.linalg.norm(u, axis=-1), np.linalg.norm(v, axis=-1)
+
+
+def sensors(image, q):
+    # Allow for clipped letters at both ends.
+    u, v, w, h = axes(q)
+    x = u * (0.6 * h / w)[:, None]
+    y = v * 0.2
+    wide = q + np.stack((-x - y, x - y, x + y, y - x), 1)
+    pictures = np.stack([rectified_strip(image, box, (96, 16)) for box in wide])
+    lo, mid, hi = np.percentile(pictures, [6, 50, 94], axis=(1, 2), keepdims=True)
+    flip = mid + 3 * pictures[:, [0, -1], 12:-12].mean((1, 2), keepdims=True) < 2 * (lo + hi)
+    pixels = (pictures - lo) / np.maximum(8, hi - lo)
+    return np.uint8(np.clip(np.where(flip, pixels, 1 - pixels) * 255, 0, 255))
+
+
+def adjust(image, words, direction):
+    q = np.asarray(words)
+    u, v, w, h = axes(q)
+    sensor = sensors(image, q)
+    z = direction(sensor[:, None].astype(np.float32) / 255)[:, 5:]
+    left, r, a, b, d, s = np.clip(
+        z / [3, 3, 7, 7, 3, 3], [-0.4, -0.4, -0.16, -0.16, -0.68, -0.58], [0.4, 0.4, 0.16, 0.16, 0.15, 0.58]
+    ).T
+    center = q.mean(1) + 0.375 * ((h * (left + r) / w)[:, None] * u + (a + b)[:, None] * v)
+    theta = np.arctan2(u[:, 1], u[:, 0]) + 0.75 * np.arctan2((b - a) * h, np.maximum(1, w + (r - left) * h))
+    x = np.stack((np.cos(theta), np.sin(theta)), 1)
+    y = x[:, ::-1] * [-1, 1] + s[:, None] * x
+    x *= (0.5 * w + 0.375 * h * (r - left + 0.08 * np.exp(d)))[:, None]
+    y *= (h * (0.125 + 0.52125 * np.exp(d)))[:, None]
+    width, height = 2 * np.linalg.norm(x, axis=1), 2 * np.linalg.norm(y, axis=1)
+    boxes = center[:, None] + np.stack((-x - y, x - y, x + y, y - x), 1)
+    valid = (height >= 6) & (width > 0.72 * height) & (width < 32 * height)
+    return np.where(valid[:, None, None], boxes, q)

@@ -93,23 +93,33 @@ def code_head(scenes=False):
 class MixedDetector(torch.nn.Module):
     """Share the upright detector's encoder with the orientation and optional code heads."""
 
-    def __init__(self, *, codes=False, scenes=False):
+    def __init__(self, *, codes=False, scenes=False, signs=False):
         super().__init__()
         self.base = line_detector().requires_grad_(False)
-        self.oriented = UNet([8, 14], in_channels=12, num_classes=4, norm_layer=torch.nn.BatchNorm2d)
+        self.signs = signs
+        self.oriented = UNet([8, 14], in_channels=16 if signs else 12, num_classes=4, norm_layer=torch.nn.BatchNorm2d)
         self.codes = code_head(scenes) if codes or scenes else None
 
-    def features(self, images):
-        return self.base[1].encoder[0](self.base[0](images))
+    def orientation(self, images):
+        pixels = self.base[0](images)
+        first = self.base[1].encoder[0](pixels)
+        # The frozen print filters suppress light strokes on dark signs.
+        return first, self.oriented(torch.cat((first, pixels), 1) if self.signs else first)
+
+    def detect(self, images):
+        first, angles = self.orientation(images)
+        second = self.base[1].encoder[1](first)
+        return first, second, angles, self.codes(second) if self.codes is not None else None
+
+    def upright(self, first, second):
+        net = self.base[1]
+        up = net.decoder[0](second, net.bridge(second))
+        return self.base[2](net.classifier(net.decoder[1](first, up)))
 
     def forward(self, images):
-        net = self.base[1]
-        first = self.features(images)
-        second = net.encoder[1](first)
-        up = net.decoder[0](second, net.bridge(second))
-        normal = net.classifier(net.decoder[1](first, up))
-        maps = self.base[2](normal), self.oriented(first)
-        return maps if self.codes is None else (*maps, self.codes(second))
+        first, second, angles, codes = self.detect(images)
+        maps = self.upright(first, second), angles
+        return maps if codes is None else (*maps, codes)
 
 
 def direction_classifier():
@@ -126,3 +136,25 @@ def direction_classifier():
     return torch.nn.Sequential(
         *layers, torch.nn.Conv2d(channels, 5, 1), torch.nn.AdaptiveAvgPool2d(1), torch.nn.Flatten(1)
     )
+
+
+class CropDirection(torch.nn.Module):
+    """Share the direction features with an optional sign boundary regressor."""
+
+    def __init__(self, net=None):
+        super().__init__()
+        if net is None:
+            net = direction_classifier()
+        self.bank, self.head = net[:-3], net[-3:]
+        self.fit = torch.nn.Conv2d(20, 5, 1)
+        torch.nn.init.zeros_(self.fit.weight)
+        torch.nn.init.zeros_(self.fit.bias)
+
+    def forward(self, images):
+        features = self.bank(images)
+        # Pool offsets by the two ends of the word. Height and shear use the interior.
+        a = self.fit(features[:, :20]).mean(2)
+        # The two vertical offsets share a channel.
+        left, right, slope, height, shear = a.unbind(1)
+        offsets = (left[:, :4], right[:, -4:], slope[:, 1:5], slope[:, -5:-1], height[:, 1:-1], shear[:, 1:-1])
+        return torch.cat((self.head(features), *(v.mean(1, keepdim=True) for v in offsets)), 1)

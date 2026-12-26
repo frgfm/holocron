@@ -16,7 +16,7 @@ from references.recognition.orientation import rectified_strip, select
 from references.recognition.page_detection import detector_sample, patch
 from references.recognition.runtime import CompactOCR, decode_boxes, deskew, merge_fragments, original_box
 from references.recognition.synth_ocr import source_group, training_records
-from references.recognition.train_mixed import oriented_targets
+from references.recognition.train_mixed import crop_targets, oriented_targets
 
 
 @pytest.mark.parametrize(("ink", "paper"), [("#add8e6", "white"), ("white", "black"), ("#ff0000", "#008200")])
@@ -62,6 +62,19 @@ def test_detection_targets_round_trip_without_merging_columns():
     assert decode_boxes(np.full_like(logits, -3), offsets, page.image.size) == []
 
 
+def test_sign_offsets():
+    # One reversed word and one unrelated proposal.
+    quad = [[(31, 18), (71, 18), (69, 10), (29, 10)]]
+    x = np.array([[40, 0], [40, 0]])
+    offsets, keep = crop_targets(np.array([[48, 14], [108, 14]]), x, x[:, ::-1] / 4, quad)
+    assert keep.tolist() == [True, False]
+    np.testing.assert_allclose(offsets[0], [0.2, 0.2, 0, 0, np.log(0.8), 0.25], atol=1e-6)
+    box = np.array([[(28, 9), (68, 9), (68, 19), (28, 19)]])
+    pred = np.pad(offsets[:1] * [3, 3, 7, 7, 3, 3], ((0, 0), (5, 0)))
+    (q,) = ocr.adjust(np.zeros((32, 96), np.uint8), box, lambda _: pred)
+    np.testing.assert_allclose(q[[0, 2]], [[27.905, 8.58], [71.095, 19.42]])
+
+
 def test_narrow_detector_crop_keeps_padding_empty():
     pixels = np.zeros((80, 120), np.uint8)
     target = patch((pixels, np.array([[0, 0, 120, 80]])), random.Random(12))  # noqa: S311
@@ -69,6 +82,19 @@ def test_narrow_detector_crop_keeps_padding_empty():
     assert target[1, 40, 60]
     assert not target[:, 80:].any()
     assert not target[:, :, 120:].any()
+
+
+def test_short_screen_columns():
+    gray = np.full((96, 330), 24, np.uint8)
+    for x in (10, 180):
+        gray[20:32, x : x + 120 : 3] = 192
+        gray[54:66, x : x + 99 : 3] = 192
+    expected = [(8, 18, 130, 34), (8, 52, 109, 68), (178, 18, 300, 34), (178, 52, 279, 68)]
+    assert ocr._panel(gray, 24, 42) == expected
+    gray[:, 155] = 192
+    assert ocr._panel(gray, 24, 42) == expected
+    gray[:, 156:170:2] = 192
+    assert not ocr._panel(gray, 24, 42)
 
 
 def test_split_columns_below_heading():
@@ -125,9 +151,10 @@ def test_field_masks_preserve_words_and_ignore_weak_chart_text():
     gray = np.full((32, 160), 255, np.uint8)
     gray[10:22, 16:144:3] = 0
     art = np.full((2, 4, 20), 8, np.float32)
-    engine = SimpleNamespace(
-        field=True, _read=lambda crops, _, plate=False: [("AB123CD" if plate else "12 € HT", 0.96)] * len(crops)
-    )
+    engine = CompactOCR.__new__(CompactOCR)
+    engine.field = True
+    engine.metadata = {"signs": True}
+    engine._read = lambda crops, _, plate=False, **_kw: [("AB123CD" if plate else "12 € HT", 0.96)] * len(crops)
     lines = [Line("ABC", (0, 0, 32, 16), ""), Line("DEF", (96, 0, 144, 16), "")]
     scores = {(line.text, line.box): 0.75 for line in lines}
     (plate,) = CompactOCR._scene(engine, lines, gray, art, 8, scores)
@@ -136,6 +163,11 @@ def test_field_masks_preserve_words_and_ignore_weak_chart_text():
     assert CompactOCR._single(engine, gray, art)[0] == "12 € HT"
     button = Line("Open", lines[0].box, "")
     assert CompactOCR._scene(engine, [button], gray, art, 8, {("Open", button.box): 1}) == [button]
+    # Weak duplicates must not outvote the tight, reversed crop.
+    engine._read = lambda crops, _, **_kw: [("STOP", 0.61)] * (len(crops) - 1) + [("EXIT", 0.62)]
+    (sign,) = engine._signs(gray.T, None)
+    assert (sign.text, sign.box) == ("EXIT", (5, 5, 27, 155))
+    assert sign.quad[0][1] > sign.quad[1][1]
 
 
 def test_thumbnail_recovers_codes_without_replacing_text_maps():
@@ -149,7 +181,7 @@ def test_thumbnail_recovers_codes_without_replacing_text_maps():
         codes[0, 0, 1:7, 2:14] = 12 if edge == 320 else -8
         return gray[:64, :128], (regions, oriented, codes)
 
-    engine = SimpleNamespace(_maps=maps, receipt=False, field=False)
+    engine = SimpleNamespace(_maps=maps, receipt=False, field=False, metadata={})
     image = np.tile(np.uint8(np.arange(1024) // 4 % 2 * 255), (256, 1))
     _, (text, _), found, _ = CompactOCR._detect(engine, image[:, :512], None)
     assert np.all(text == 1536)
@@ -202,6 +234,11 @@ def test_rotated_ticks_do_not_replace_the_page_body():
     assert not scene
     assert boxes == body
     assert [text for text, _ in ticks] == ["Monday"] * 3
+    assert select(image, body, out, 1, _upright, lambda strips: [("123.45", 1)] * len(strips), receipt=True) == (
+        body,
+        [],
+        False,
+    )
     assert select(image, body, out, 1, _upright, lambda strips: [("3 2 1 4 5", 1)] * len(strips)) == (body, [], False)
 
 

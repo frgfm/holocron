@@ -3,7 +3,7 @@
 # This program is licensed under the Apache License 2.0.
 # See LICENSE or go to <https://www.apache.org/licenses/LICENSE-2.0> for full license details.
 
-"""Train mixed directions and code localization from a frozen compact OCR checkpoint."""
+"""Train mixed directions, symbols and scene text from a compact OCR checkpoint."""
 
 import argparse
 import json
@@ -11,6 +11,7 @@ import math
 import random
 import string
 from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
 from functools import partial
 from importlib.util import find_spec
 from itertools import chain, islice
@@ -26,8 +27,8 @@ from holocron.trainer import resolve_device
 from holocron.utils import CTCCodec
 from references.classification._fonts import _sha256
 from references.recognition.ocr import ReceiptReader
-from references.recognition.orientation import order_features, regions, strip, thumbnail
-from references.recognition.page_detection import MixedDetector, code_head, direction_classifier
+from references.recognition.orientation import order_features, regions, sensors, strip, thumbnail
+from references.recognition.page_detection import CropDirection, MixedDetector, code_head, direction_classifier
 from references.recognition.synth_ocr import indexed_rows
 from references.recognition.train import ctc_loss
 from references.recognition.train_document import optimize
@@ -38,9 +39,9 @@ from synthetic.documents.layout import SCENES
 from synthetic.imaging import inverse, project, resize, warp
 
 
-def oriented_targets(points, side):
-    # Score the central 40% of each strip at half resolution. Double angles
-    # encode the undirected axis continuously across the 180 degree boundary.
+def oriented_targets(points, side, signs=False):
+    # Double angles encode the undirected axis across the 180 degree boundary.
+    end, band, margin = (0.18, 0.27, 0.15) if signs else (0.12, 0.21, 0.1)
     target = np.zeros((4, side, side), np.float32)
     lo = np.floor(points.min(1) / 2).astype(int).clip(0, side)
     hi = np.ceil(points.max(1) / 2).astype(int).clip(0, side)
@@ -50,12 +51,16 @@ def oriented_targets(points, side):
         axis = (b + c - a - d) / 2
         w = max(0.01, np.linalg.norm(axis))
         x, y = axis / w
-        h = max(0.25, np.linalg.norm((c + d - a - b) / 2))
+        vx, vy = (c + d - a - b) / 2
+        h = max(0.25, abs(vy * x - vx * y))
         left, top = lo[i]
         right, bottom = hi[i]
         xs = np.arange(left, right, dtype=np.float32) * 2 + 1 - center[0]
         ys = np.arange(top, bottom, dtype=np.float32)[:, None] * 2 + 1 - center[1]
-        inside = (abs(xs * x + ys * y) < w / 2 - min(0.1 * w, 0.12 * h)) & (abs(ys * x - xs * y) < 0.21 * h)
+        # A receding sign need not have perpendicular sides. Project onto
+        # the baseline along the sides so adjacent words stay separate.
+        span = w / 2 - min(margin * w, end * h)
+        inside = (abs(vy * xs - vx * ys) < span * h) & (abs(ys * x - xs * y) < band * h)
         target[:, top:bottom, left:right][:, inside] = np.float32([1, math.log(h / 16), x * x - y * y, 2 * x * y])[
             :, None
         ]
@@ -63,7 +68,8 @@ def oriented_targets(points, side):
 
 
 def _sample(page, rng):
-    scale = rng.choice((1088, 1280, 1408, 1536, 1536, 1664)) / max(page.image.size)
+    edges = (720, 896, 944, 1040, 1152, 1200, 1280) if page.layout == "signs" else (1088, 1280, 1408, 1536, 1536, 1664)
+    scale = rng.choice(edges) / max(page.image.size)
     size = tuple(max(1, round(dim * scale)) for dim in page.image.size)
     pixels = resize(np.asarray(page.image), size, threads=1)
     points = np.asarray(page.quads, np.float32).reshape(-1, 4, 2) * scale
@@ -71,16 +77,29 @@ def _sample(page, rng):
     return pixels, points, points.mean(1), regions
 
 
-def _patch(sample, rng, side=160):
+def _patch(sample, rng, side=176, *, signs=False):
     pixels, points, centers, regions = sample
     h, w = pixels.shape
     if regions and rng.random() < 0.32:
         pivot = rng.choice(regions)
-    elif len(centers) and rng.random() < 0.74:
+    elif len(centers) and rng.random() < 0.89:
         pivot = rng.choice(centers)
     else:
         pivot = (rng.uniform(0, w), rng.uniform(0, h))
-    pivot = np.add(pivot, [rng.uniform(-0.4, 0.4) * side, rng.uniform(-0.4, 0.4) * side])
+    pivot = np.add(pivot, [rng.uniform(-0.35, 0.35) * side, rng.uniform(-0.35, 0.35) * side])
+    if signs and min(w, h) >= side and rng.random() < 0.89:
+        # Keep the native stroke edges on most signs. A second warp blurs
+        # the small letters that survive a single camera exposure.
+        x, y = np.clip(np.rint(pivot - side / 2).astype(int), 0, [w - side, h - side])
+        crop = pixels[y : y + side, x : x + side]
+        if rng.random() < 0.5:
+            crop = 255 - crop
+        if rng.random() < 0.6:
+            # Glass, backlighting, and clipped exposure.
+            levels = np.arange(256)
+            lut = (levels - 128) * rng.uniform(0.67, 1.45) + rng.randrange(48, 208)
+            crop = lut.clip(0, 255).astype(np.uint8)[crop]
+        return crop, oriented_targets(points - [x, y], side // 2, True)
     angle = rng.randrange(4) * math.pi / 2
     if rng.random() < 0.36:
         angle += rng.uniform(-math.pi / 4, math.pi / 4)
@@ -88,7 +107,7 @@ def _patch(sample, rng, side=160):
     flip = rng.choice((-1, 1))
     axes = np.float32([[flip * c, -s], [flip * s, c]])
     matrix = np.column_stack((axes, side / 2 - axes @ pivot))
-    labels = oriented_targets(project(points, matrix), side // 2)
+    labels = oriented_targets(project(points, matrix), side // 2, signs)
     # Pass only the source pixels needed for this patch across the Rust boundary.
     matrix[:, 2] += (axes.sum(1) - 1) / 2
     window = inverse(matrix)
@@ -100,12 +119,15 @@ def _patch(sample, rng, side=160):
 
 
 def _geometry_batches(pages, scenes, rng, steps):
-    normal, mixed = pages.windows(rng, 10), scenes.windows(rng, 8)
+    signs = "signs" in scenes.recipe["configuration"]["layouts"]
+    normal, mixed = pages.windows(rng, 10), scenes.windows(rng, 12)
     for step in range(steps):
-        if step % 96 == 0:
+        if step % 44 == 0:
             samples = [_sample(page, rng) for page in next(normal)]
             others = [_sample(page, rng) for page in next(mixed)]
-        batch = [_patch(rng.choice(samples if i < 3 else others), rng) for i in range(6)]
+        ordinary = 2 if signs else 3
+        batch = [_patch(rng.choice(samples), rng) for _ in range(ordinary)]
+        batch += [_patch(rng.choice(others), rng, signs=signs) for _ in range(6 if signs else 3)]
         pixels, targets = zip(*batch, strict=True)
         yield (
             torch.from_numpy(np.stack(pixels)[:, None]).float().div_(-255).add_(1),
@@ -124,22 +146,49 @@ def _geometry_loss(out, target):
     )
 
 
-def _train(model, batches, loss, steps, stage, device="cpu"):
+def _sign_loss(net, prior, pixels, target):
+    # Preserve the masks and angles of the two document patches.
+    net.oriented.train()
+    out = net.orientation(pixels)[1]
+    ref = prior.orientation(pixels[:2])[1]
+    prob = ref[:, :1].sigmoid()
+    replay = F.binary_cross_entropy_with_logits(out[:2, :1], prob)
+    delta = F.smooth_l1_loss(out[:2, 1:], ref[:, 1:], reduction="none", beta=0.18)
+    error = (delta * prob).sum() / prob.sum().clamp_min(1)
+    # Penalize breaks inside a word and leaks into the gaps. A one-cell
+    # border absorbs uncertainty from blur and subpixel alignment.
+    label = target[2:, :1]
+    score = out[2:, :1].sigmoid()
+    center = -F.max_pool2d(-label, 3, 1, 1)
+    outside = 1 - F.max_pool2d(label, 3, 1, 1)
+    gap = ((1 - score).square() * center).sum() + (score.square() * outside).sum()
+    return _geometry_loss(out, target) + 0.4 * gap / (label.sum() + 1) + 1.6 * replay + 0.35 * error
+
+
+def _train(model, batches, loss, steps, stage, device="cpu", groups=None):
     model.to(device)
+    prior = deepcopy(model).eval().requires_grad_(False) if stage == "signs" else None
     with ThreadPoolExecutor(max_workers=1) as pool:
         pending = pool.submit(next, batches)
 
         def step(net):
             nonlocal pending
-            x, y = pending.result()
-            pending = pool.submit(next, batches, None)
+            batch = pending.result()
+            if batch is not None:
+                pending = pool.submit(next, batches, None)
+            if stage == "joint":
+                return loss(batch)
+            x, y = batch
             if isinstance(x, tuple):
                 image, lengths, profile = x
                 return loss(net(image.to(device), lengths, profile), lengths, y)
+            if prior is not None:
+                return loss(net, prior, x.to(device), y.to(device))
             return loss(net(x.to(device)), y.to(device))
 
-        fields = stage == "fields"
-        return optimize(model, step, 0.002 if fields else 0.003, steps, stage, warmup=True, update_stats=not fields)
+        lr = {"fields": 0.002, "signs": 0.00125, "joint": 0.000115}.get(stage, 0.003)
+        update = stage not in {"fields", "signs", "joint"}
+        return optimize(model, step, lr, steps, stage, warmup=True, update_stats=update, groups=groups)
 
 
 @torch.inference_mode()
@@ -160,7 +209,7 @@ def _negatives(net, scenes, rng, limit):
         h, w = gray.shape
         data = np.pad(gray, ((0, -h % 8), (0, -w % 8)), constant_values=255)
         x = torch.from_numpy(data[None, None]).float().div_(-255).add_(1)
-        out = net.oriented(net.features(x))[0].numpy()
+        out = net.orientation(x)[1][0].numpy()
         for quad in regions(out, 1, strong=0.8):
             center = quad.mean(0)
             if not any((center > f.min(0)).all() and (center < f.max(0)).all() for f in figures):
@@ -248,9 +297,10 @@ def get_parser():
     parser.add_argument("--reserve", type=Path, nargs="+")
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--detector-steps", type=int, default=18000)
+    parser.add_argument("--refine-steps", type=int, default=0, help="learn sign crop offsets on a sign checkpoint")
     parser.add_argument("--direction-steps", type=int, default=22000)
     parser.add_argument("--code-steps", type=int, default=0, help="also fit a barcode and QR localization head")
-    parser.add_argument("--field-steps", type=int, default=0, help="adapt format 5 to short text and plates")
+    parser.add_argument("--field-steps", type=int, default=0, help="train fields and plates or scene words")
     parser.add_argument("--device", default="cpu", help="device for code and field training")
     parser.add_argument("--threads", type=int, default=2)
     parser.add_argument("--seed", type=int, default=783)
@@ -343,19 +393,207 @@ def _train_codes(args, base, pages, scenes, fonts):
     base["history"].extend(history)
 
 
+def crop_targets(center, x, y, quads):
+    # Match each proposal in its own frame. Reject mixed words and severe truncation.
+    a, b, c, d = np.asarray(quads).transpose(1, 0, 2)
+    mid, u, v = (a + b + c + d) / 4, (b + c - a - d) / 2, (c + d - a - b) / 2
+    w, h = np.linalg.norm(x, axis=1), np.linalg.norm(y, axis=1)
+    x, y = x / w[:, None], y / h[:, None]
+    delta = mid[None] - center[:, None]
+    dx, dy = (abs((delta * axis[:, None]).sum(2)) for axis in (x, y))
+    cost = (
+        dx
+        + 1.5 * dy
+        + 0.5 * abs(abs(x @ u.T) - w[:, None])
+        + 0.5 * abs(abs(y @ v.T) - 0.82 * h[:, None])
+        + 0.4 * abs(y @ u.T)
+    )
+    match = cost.argmin(1)
+    diff, u, v = mid[match] - center, u[match], v[match]
+
+    def dot(i, j):
+        return (i * j).sum(1)
+
+    u *= np.sign(dot(u, x))[:, None]
+    v *= np.sign(dot(v, y))[:, None]
+    left, right = diff - u / 2, diff + u / 2
+    height = dot(v, y).clip(0.01)
+    width = np.linalg.norm(u, axis=1).clip(0.01)
+    target = np.column_stack((
+        (dot(left, x) + w / 2) / h,
+        (dot(right, x) - w / 2) / h,
+        dot(left, y) / h,
+        dot(right, y) / h,
+        np.log(height / h),
+        dot(u, v) / width / height,
+    ))
+    valid = (abs(target) < [0.56, 0.56, 0.27, 0.27, 0.79, 0.78]).all(1)
+    valid &= (height > np.maximum(5, 0.48 * h)) & (width > 0.55 * w) & (h < w) & (w < 14 * h)
+    return target.astype(np.float32), valid
+
+
+def _calibration(pages, scenes, propose):
+    def pairs():
+        for page in map(scenes._read, scenes.offsets[:2048]):
+            gray = np.asarray(page.image)
+            boxes = np.asarray(propose(gray)[:64])
+            if len(boxes) and len(page.quads):
+                target, ok = crop_targets(
+                    boxes.mean(1), boxes[:, 1] - boxes[:, 0], boxes[:, 3] - boxes[:, 0], page.quads
+                )
+                if ok.any():
+                    yield sensors(gray, boxes[ok]), target[ok]
+
+    groups, _ = lines._crops(map(pages._read, pages.offsets[:64]))
+    replay = [thumbnail(a) for a, _ in chain.from_iterable(groups)]
+    samples = list(pairs())
+    if not samples or not replay:
+        raise ValueError("crop refinement needs matched sign words and document lines")
+    x, y = zip(*samples, strict=True)
+    return np.concatenate(x), np.concatenate(y), np.stack(replay)
+
+
+def _refine(base, images, targets, replay, device, steps, seed):
+    torch.manual_seed(seed)
+    rng = np.random.default_rng(seed)
+    direction = direction_classifier()
+    net = CropDirection(direction)
+    (net if base.get("rectify") else direction).load_state_dict(base["direction"])
+    net.to(device)
+    prior = deepcopy(net).eval().requires_grad_(False)
+    base["parameters"]["direction"] = sum(p.numel() for p in net.parameters())
+    if sum(base["parameters"].values()) >= 350000:
+        raise ValueError("crop refinement parameter budget exceeded")
+    data = torch.from_numpy(images[:, None])
+    targets = torch.from_numpy(targets) * torch.tensor([3, 3, 7, 7, 3, 3])
+    replay = torch.from_numpy(replay[:, None])
+
+    def step(model):
+        ids = rng.choice(len(data), 80)
+        x = data[ids].to(device).float() / 255
+        y = targets[ids].to(device)
+        flip = rng.integers(4)
+        if flip & 1:
+            x = x.flip(-1)
+            y = y[:, [1, 0, 3, 2, 4, 5]] * x.new_tensor([-1, -1, 1, 1, 1, -1])
+        if flip & 2:
+            x = x.flip(-2)
+            y *= x.new_tensor([1, 1, -1, -1, 1, -1])
+        # Preserve the old reading direction on print and narrower words.
+        noisy = x + torch.randn_like(x) * 0.027
+        guard = replay[rng.choice(len(replay), 32)].to(device).float() / 255
+        small = F.pad(F.interpolate(x[:16], (16, 54), mode="bilinear"), (21, 21))
+        keep = torch.cat((guard.flip([2, 3][: int(rng.integers(3))]), small))
+        ref = prior(keep)[:, :5].contiguous()
+        out = model(torch.cat((noisy, keep)))
+        pose = out[80:, :5].contiguous()
+        kl = F.kl_div((pose / 1.8).log_softmax(1), (ref / 1.8).softmax(1), reduction="batchmean")
+        return F.smooth_l1_loss(out[:80, 5:].contiguous(), y, beta=0.27) + 0.105 * (
+            kl + 0.12 * F.smooth_l1_loss(pose, ref, beta=0.9)
+        )
+
+    rates = ((net.bank, 0.0003), (net.fit, 0.009), (net.head, 0.0006))
+    groups = [{"params": m.parameters(), "lr": lr} for m, lr in rates]
+    base["history"] += optimize(net, step, 0.0003, steps, "rectify", warmup=True, update_stats=False, groups=groups)
+    base.update(rectify=True, direction=net.cpu().state_dict())
+
+
+def _train_signs(args, base, pages, scenes, fonts):
+    device = resolve_device(args.device)
+    torch.manual_seed(args.seed)
+    detector = MixedDetector(scenes=True, signs=True)
+    if not base.get("signs"):
+        key = "oriented.encoder.0.0.weight"
+        base["detector"][key] = F.pad(base["detector"][key], (0, 0, 0, 0, 0, 4))
+    detector.load_state_dict(base["detector"])
+    base.pop("detector_scenes_sha256", None)
+    if args.detector_steps and {"labels", "dispatch"}.issubset(pages.recipe["configuration"]["layouts"]):
+        base["scene_order"] = train_order(pages) or base["scene_order"]
+    base["parameters"].update(detector=sum(p.numel() for p in detector.parameters()), order=len(base["scene_order"]))
+    if sum(base["parameters"].values()) >= 350000:
+        raise ValueError("scene text parameter budget exceeded")
+    rng = random.Random(args.seed)  # noqa: S311
+    batches = _geometry_batches(pages, scenes, rng, args.detector_steps)
+    detector.requires_grad_(False)
+    detector.oriented.requires_grad_(True)
+    word_rng = random.Random(args.seed + 1)  # noqa: S311
+
+    @torch.no_grad()
+    def propose(image):
+        h, w = image.shape
+        scale = (word_rng.choice((704, 896, 1088)) if args.field_steps else 1152) / max(h, w)
+        size = tuple(max(8, 8 * round(d * scale / 8)) for d in (w, h))
+        pixels = torch.from_numpy(resize(image, size, threads=1).copy()).float().div_(-255).add_(1)
+        detector.oriented.eval()
+        out = detector.orientation(pixels[None, None].to(device))[1][0].cpu().numpy()
+        return list(regions(out, np.array([w, h]) / size, strong=3, signs=True))
+
+    if not args.field_steps:
+        if args.detector_steps:
+            base["history"] += _train(detector, batches, _sign_loss, args.detector_steps, "signs", device)
+            base["detector"] = detector.cpu().state_dict()
+        if args.refine_steps:
+            detector.eval().to(device)
+            _refine(base, *_calibration(pages, scenes, propose), device, args.refine_steps, args.seed)
+        return
+    reader = ReceiptReader(ConvCTCRecognizer(len(lines.ALPHABET)), scenes=True)
+    reader.load_state_dict(base["reader"])
+    prior = deepcopy(reader).requires_grad_(False).eval().to(device)
+    reader.base.requires_grad_(True)
+    codec = CTCCodec(lines.ALPHABET)
+    records = pages.recipe["fonts"]
+    print_fonts = fonts if records == scenes.recipe["fonts"] else lines.font_data(args.font_dir, records)
+    stream = lines.sign_batches(pages, scenes, fonts, word_rng, codec, args.field_steps, print_fonts, propose)
+    pair = torch.nn.ModuleList([detector, reader])
+    groups = [
+        {"params": detector.oriented.parameters(), "lr": 0.0017},
+        {"params": reader.base.parameters()},
+        {"params": reader.adjust.parameters(), "lr": 0.00026},
+    ]
+
+    def step(batch):
+        sample = next(stream, None)
+        loss = 0
+        if batch:
+            pixels, target = batch
+            detector.oriented.train()
+            loss = _geometry_loss(detector.orientation(pixels.to(device))[1], target.to(device))
+        if sample:
+            (x, lengths, profile), labels = sample
+            x = x.to(device)
+            out = reader(x, lengths, profile)
+            if labels:
+                loss += ctc_loss(out, lengths, labels, codec).to(device)
+            weight = 0.018 if profile == (0, 4, 0) else 0.11 if labels else 1.5
+            ref = prior(x, lengths, profile)
+            loss += weight * F.kl_div(out, ref, reduction="sum", log_target=True) / len(x)
+        return loss
+
+    steps = max(args.detector_steps, args.field_steps)
+    base["history"] += _train(pair, batches, step, steps, "joint", device, groups)
+    base.update(detector=detector.cpu().state_dict(), reader=reader.cpu().state_dict(), signs=True)
+
+
 def main(args):
-    if min(args.detector_steps, args.direction_steps, args.threads) < 1:
+    if min(args.direction_steps, args.threads) < 1 or not (args.detector_steps or args.refine_steps):
         raise ValueError("steps and threads must be positive")
     if args.reserve and not args.synth_ocr:
         raise ValueError("--reserve requires --synth-ocr")
     base = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
     version = base.get("format")
-    if min(args.field_steps, args.code_steps) < 0:
+    if args.refine_steps and (version != 6 or args.field_steps):
+        raise ValueError("--refine-steps requires format 6 without --field-steps")
+    if min(args.detector_steps, args.field_steps, args.code_steps, args.refine_steps) < 0:
         raise ValueError("training steps must be nonnegative")
     if args.code_steps and find_spec("zxingcpp") is None:
         raise ImportError("training codes requires uv sync --group ocr --group ocr-symbols")
-    if args.field_steps:
-        if version != 5 or not args.code_steps or not args.font_dir:
+    if args.field_steps and not args.font_dir:
+        raise ValueError("--field-steps requires --font-dir")
+    if version == 6:
+        if args.code_steps or not (args.field_steps or base.get("signs")):
+            raise ValueError("use a sign checkpoint or --field-steps, without --code-steps")
+    elif args.field_steps:
+        if version != 5 or not args.code_steps:
             raise ValueError("field training requires format 5, --code-steps and --font-dir")
     elif version == 2:
         if not args.font_dir:
@@ -363,7 +601,10 @@ def main(args):
     elif version != 3 or not args.code_steps:
         raise ValueError("expected a format 2 checkpoint or format 3 with --code-steps")
     pages, scenes = Corpus(args.documents), Corpus(args.scenes)
-    if not set(scenes.recipe["configuration"]["layouts"]).intersection(SCENES):
+    layouts = set(scenes.recipe["configuration"]["layouts"])
+    if version == 6 and "signs" not in layouts:
+        raise ValueError("scene training needs --layouts signs")
+    if not layouts.intersection(SCENES):
         raise ValueError("generate a mixed orientation corpus for --scenes")
     held = set(base["held_out"]).union(*(c.recipe["configuration"]["held_out"] for c in (pages, scenes)))
     if any(f["family"] in held for group in (base, pages.recipe, scenes.recipe) for f in group["fonts"]):
@@ -374,9 +615,10 @@ def main(args):
     args.output_dir.mkdir(parents=True, exist_ok=False)
     if version == 2:
         _train_orientation(args, base, pages, scenes, fonts)
-    if args.code_steps:
+    if version == 6 or args.code_steps:
         torch.set_num_threads(args.threads)
-        _train_codes(args, base, pages, scenes, fonts)
+        train = _train_signs if version == 6 else _train_codes
+        train(args, base, pages, scenes, fonts)
     base.update(
         external_groups=sorted(set(base["external_groups"]) | pages.sources | scenes.sources),
         held_out=sorted(held),
@@ -384,7 +626,7 @@ def main(args):
         documents_sha256=pages.recipe["pages_sha256"],
         scenes_sha256=scenes.recipe["pages_sha256"],
         configuration=json.loads(json.dumps(vars(args), default=str)),
-        device=str(resolve_device(args.device)) if args.code_steps else "cpu",
+        device=str(resolve_device(args.device)) if args.code_steps or version == 6 else "cpu",
         torch=str(torch.__version__),
     )
     torch.save(base, args.output_dir / "ocr.pth")
