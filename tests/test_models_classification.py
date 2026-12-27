@@ -6,7 +6,7 @@ from torch import nn
 from torch.utils.data import DataLoader, TensorDataset
 
 from holocron.models import classification
-from holocron.models.classification.convnext import LayerNorm2d
+from holocron.models.classification.convnext import Bottlenext, LayerNorm2d
 from holocron.models.classification.darknetv2 import DarknetBodyV2
 from holocron.models.classification.darknetv3 import DarknetBodyV3
 from holocron.models.classification.darknetv4 import DarknetBodyV4
@@ -134,6 +134,10 @@ def test_repvit_reparametrize(arch, training_params, deployment_params, dtype, t
     assert all(p.dtype == dtype for p in model.parameters())
     with torch.no_grad():
         torch.testing.assert_close(out, model(x), rtol=1e-4, atol=1e-5)
+
+
+def test_convnext_symbolic_trace():
+    torch.fx.symbolic_trace(Bottlenext(8).eval())
 
 
 def test_repvit_reparametrize_requires_eval():

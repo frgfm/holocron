@@ -50,7 +50,7 @@ class LayerScale(nn.Module):
         self.weight = nn.Parameter(scale * torch.ones(chans))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return x * self.weight.reshape(1, -1, *((1,) * (x.ndim - 2)))
+        return x * self.weight.reshape((1, -1) + (1,) * (x.ndim - 2))
 
 
 class Bottlenext(_ResBlock):
@@ -115,7 +115,7 @@ class Bottlenext(_ResBlock):
 
     def forward(self, x: Tensor) -> Tensor:
         # Without oneDNN, channels-last 7x7 depthwise convolutions use a slow CPU fallback.
-        if x.device.type == "cpu" and not torch.backends.mkldnn.is_available():
+        if not torch.backends.mkldnn.is_available() and isinstance(x, Tensor) and x.device.type == "cpu":
             x = x.contiguous()
         return super().forward(x)
 

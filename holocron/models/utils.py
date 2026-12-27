@@ -189,6 +189,19 @@ def _check_eval(model: nn.Module) -> None:
         raise ValueError("call eval() before reparametrizing")
 
 
+def _can_fold(model: nn.Module) -> bool:
+    # Custom normalization may depend on the input even in evaluation mode.
+    if not isinstance(model, (models.MobileOne, models.RepVGG, models.RepViT)):
+        return False
+    for block in model.modules():
+        if isinstance(block, _RepBranches):
+            for branch in block:
+                norm = branch[1] if isinstance(branch, nn.Sequential) and len(branch) == 2 else branch
+                if not isinstance(norm, nn.BatchNorm2d) or not norm.affine or not norm.track_running_stats:
+                    return False
+    return True
+
+
 class _RepBranches(nn.ModuleList):
     """Sum parallel convolutions and an optional normalized identity."""
 

@@ -140,7 +140,7 @@ class ReXBlock(nn.Module):
         out = self.conv(x)
         if self.use_shortcut:
             # Slice assignment exports a pair of full-size ScatterND operations.
-            if torch.onnx.is_in_onnx_export():
+            if torch.jit.is_tracing() or torch.onnx.is_in_onnx_export():
                 return torch.cat((out[:, : self.in_channels] + x, out[:, self.in_channels :]), 1)
             out[:, : self.in_channels].add_(x)
 

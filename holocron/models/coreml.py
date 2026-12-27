@@ -13,6 +13,8 @@ import numpy as np
 import torch
 from torch import nn
 
+from .utils import _can_fold
+
 __all__ = ["export_coreml"]
 
 _RTOL, _ATOL = 1e-3, 3e-5
@@ -124,7 +126,7 @@ def export_coreml(
         ):
             raise ValueError("Core ML classifier must return FP32 logits with shape (1, classes)")
         references.append(output.detach().clone())
-    if precision == "fp32" and hasattr(model, "reparametrize"):
+    if precision == "fp32" and _can_fold(model):
         model.reparametrize()
     try:
         traced = torch.jit.trace(model, images.clone(), check_trace=False)

@@ -17,6 +17,7 @@ import torch
 from torch import nn
 
 from holocron.experiments import checkpoint_record, sha256, write_json
+from holocron.models.utils import _can_fold
 from holocron.trainer import resolve_device
 from scripts.eval_latency import measure, peak_rss_mib, synchronize
 
@@ -196,7 +197,7 @@ def _profile(learner, shape, result, amp):
     macs = count_macs(fused, shape)
     result["fusion_cpu_max_absolute_error"] = 0.0
     result["macs"] = {"training": macs, "deployment": macs}
-    if hasattr(fused, "reparametrize"):
+    if _can_fold(fused):
         with torch.no_grad():
             example = torch.randn(shape)
             expected = fused(example)

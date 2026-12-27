@@ -12,6 +12,11 @@ from holocron.models.detection.yolo import _post_process  # noqa: PLC2701
 from scripts.export_to_onnx import _match_detections, _outputs, export_model, main  # noqa: PLC2701
 
 
+def test_export_custom_norm(tmp_path):
+    model = models.RepVGG([1, 1], [4, 8], 1, 1, norm_layer=lambda c: nn.GroupNorm(1, c))
+    export_model(model.eval(), torch.rand(1, 3, 32, 32), tmp_path / "custom.onnx")
+
+
 @torch.no_grad()
 def _calibrate(model, side, momentum=0.99):
     # Fresh running stats can make deep networks almost constant; emulate a training batch.
