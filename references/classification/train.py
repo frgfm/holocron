@@ -14,7 +14,7 @@ from pathlib import Path
 import torch
 from torch import nn
 from torch.utils.data import DataLoader
-from torchvision.datasets import CIFAR10, CIFAR100, ImageFolder
+from torchvision.datasets import CIFAR10, CIFAR100, ImageFolder, Imagenette
 from torchvision.transforms import v2 as T
 from torchvision.transforms.v2.functional import InterpolationMode, to_pil_image
 
@@ -136,7 +136,8 @@ def _train(args, on_epoch_end=None, on_setup=None, *, model=None):
             find_image_size(train_set)
             return None
 
-        num_classes = len(train_set.classes)
+        classes = IMAGENETTE.classes if train_set.classes == sorted(Imagenette._WNID_TO_CLASS) else train_set.classes
+        num_classes = len(classes)
         train_loader = create_loader(
             train_set,
             args,
@@ -154,7 +155,7 @@ def _train(args, on_epoch_end=None, on_setup=None, *, model=None):
 
     if args.show_samples:
         x, target = next(iter(train_loader))
-        plot_samples(x.cpu(), target.cpu(), classes=train_set.classes, mean=mean, std=std)
+        plot_samples(x.cpu(), target.cpu(), classes=classes, mean=mean, std=std)
         return None
 
     if not (args.find_lr or args.check_setup):
@@ -205,7 +206,7 @@ def _train(args, on_epoch_end=None, on_setup=None, *, model=None):
 
     if args.plot_loss and not args.test_only:
         print("Checking top losses")
-        trainer.plot_top_losses(mean, std, val_set.classes)
+        trainer.plot_top_losses(mean, std, classes)
         return None
 
     run_training(

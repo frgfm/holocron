@@ -5,6 +5,7 @@
 
 from enum import StrEnum
 from math import sqrt
+from numbers import Integral
 from typing import Any
 
 import torch
@@ -54,9 +55,13 @@ class Resize(T.Resize):
     ) -> None:
         if not isinstance(mode, ResizeMethod):
             raise TypeError("mode is expected to be a ResizeMethod")
-        if not isinstance(size, (tuple, list)) or len(size) != 2 or any(not isinstance(s, int) or s <= 0 for s in size):
+        if (
+            not isinstance(size, (tuple, list))
+            or len(size) != 2
+            or any(not isinstance(s, Integral) or s <= 0 for s in size)
+        ):
             raise ValueError("size is expected to be a sequence of 2 positive integers")
-        super().__init__(size, **kwargs)
+        super().__init__(tuple(map(int, size)), **kwargs)
         if mode == ResizeMethod.PAD:
             self.antialias = True
         self.mode: ResizeMethod = mode
@@ -67,8 +72,14 @@ class Resize(T.Resize):
         if isinstance(image, torch.Tensor) and image.ndim < 3:
             raise ValueError("expected an image tensor of shape (..., C, H, W)")
         h, w = get_size(image)
-        ratio = min(self.size[0] / h, self.size[1] / w) * sqrt(scale)
-        return max(1, round(h * ratio)), max(1, round(w * ratio))
+        ratio = h / w
+        height, width = self.size
+        if height / width > ratio:
+            height = width * ratio
+        else:
+            width = height / ratio
+        factor = sqrt(scale)
+        return max(1, round(height * factor)), max(1, round(width * factor))
 
     def get_params(self, image: Image.Image | torch.Tensor) -> tuple[int, int]:  # noqa: D102
         return self._fit(image, 1)
@@ -113,4 +124,4 @@ class RandomZoomOut(Resize):
 
     def get_params(self, image: Image.Image | torch.Tensor) -> tuple[int, int]:  # noqa: D102
         low, high = self.scale
-        return self._fit(image, low if low == high else torch.empty(()).uniform_(low, high).item())
+        return self._fit(image, low if low == 1 else torch.empty(()).uniform_(low, high).item())

@@ -52,6 +52,7 @@ def test_randomzoomout():
 
 
 def test_fitted_size():
+    assert T.Resize((100, 100), ResizeMethod.PAD).get_params(torch.empty(3, 115, 200)) == (57, 100)
     x = torch.ones(2, 3, 1, 16)
     padded = T.Resize((4, 4), ResizeMethod.PAD)(x)
     assert padded.shape == (2, 3, 4, 4)

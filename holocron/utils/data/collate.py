@@ -22,6 +22,7 @@ class Mixup(torch.nn.Module):
     ["mixup: Beyond Empirical Risk Minimization"](https://arxiv.org/pdf/1710.09412.pdf).
 
     Mixing updates floating-point inputs and already encoded targets in place.
+    The permutation uses the input device's random generator.
 
     Example:
         ```python
