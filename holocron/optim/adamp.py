@@ -11,10 +11,9 @@ from typing import Any
 
 import torch
 from torch import Tensor
-from torch.nn import functional as F
 from torch.optim import Adam
 
-from ._utils import _collect
+from ._utils import _batches, _collect, _denominators
 
 __all__ = ["AdamP", "adamp"]
 
@@ -146,11 +145,24 @@ def _projection(
     param: Tensor, grad: Tensor, update: Tensor, rows: int, delta: float, eps: float
 ) -> tuple[Tensor, Tensor]:
     weights = param.reshape(rows, -1)
-    cosine = F.cosine_similarity(weights, grad.reshape_as(weights), eps=eps).abs()
-    project = cosine.amax() < delta / math.sqrt(weights.size(1))
-    unit = weights / torch.linalg.vector_norm(weights, dim=1, keepdim=True).add_(eps)
-    radial = (unit * update.reshape_as(unit)).sum(dim=1, keepdim=True) * unit
-    return project, radial.reshape_as(param)
+    grad = grad.reshape_as(weights)
+    # Reuse the weight norm. Cosine clamps at eps, the projection adds eps.
+    norm = torch.linalg.vector_norm(weights, dim=1, keepdim=True)
+    scaled = grad / torch.linalg.vector_norm(grad, dim=1, keepdim=True).clamp_min_(eps)
+    cosine = scaled.mul_(weights / norm.clamp_min(eps)).sum(1)
+    project = cosine.abs_().amax() < delta / math.sqrt(weights.size(1))
+    unit = weights / norm.add_(eps)
+    radial = (unit * update.reshape_as(unit)).sum(dim=1, keepdim=True)
+    return project, unit.mul_(radial).reshape_as(param)
+
+
+def _project_update(param: Tensor, grad: Tensor, update: Tensor, delta: float, eps: float) -> tuple[Tensor, Tensor]:
+    project, radial = _projection(param, grad, update, 1, delta, eps)
+    if param.size(0) > 1:
+        channel, by_channel = _projection(param, grad, update, param.size(0), delta, eps)
+        radial = torch.where(channel, by_channel, radial)
+        project = channel | project
+    return project, torch.where(project, update - radial, update)
 
 
 def adamp(
@@ -178,11 +190,33 @@ def adamp(
         params, grads, exp_avgs, exp_avg_sqs, state_steps, amsgrad, beta1, beta2, lr, weight_decay, eps, delta
     ):
         return
+    batch = bool(params) and all(p.is_cuda for p in params)
+    if batch:
+        torch._foreach_mul_(exp_avgs, beta1)
+        torch._foreach_add_(exp_avgs, grads, alpha=1 - beta1)
+        torch._foreach_mul_(exp_avg_sqs, beta2)
+        torch._foreach_addcmul_(exp_avg_sqs, grads, grads, value=1 - beta2)
+        # Batch vectors without retaining a model-sized list of denominators.
+        ids = [i for i, p in enumerate(params) if p.ndim < 2]
+        for step, (ps, avgs, squares, maxima) in _batches(
+            [state_steps[i] for i in ids],
+            [params[i] for i in ids],
+            [exp_avgs[i] for i in ids],
+            [exp_avg_sqs[i] for i in ids],
+            [max_exp_avg_sqs[i] for i in ids] if amsgrad else [],
+        ):
+            if weight_decay:
+                torch._foreach_mul_(ps, 1 - lr * weight_decay)
+            denoms = _denominators(squares, maxima, 1 - beta2**step, eps)
+            torch._foreach_addcdiv_(ps, avgs, denoms, value=-lr / (1 - beta1**step))
     for i, param in enumerate(params):
-        grad = grads[i]
+        if batch and param.ndim < 2:
+            continue
+        grad, avg, square = grads[i], exp_avgs[i], exp_avg_sqs[i]
+        if not batch:
+            avg.mul_(beta1).add_(grad, alpha=1 - beta1)
+            square.mul_(beta2).addcmul_(grad, grad, value=1 - beta2)
         step = state_steps[i]
-        avg = exp_avgs[i].mul_(beta1).add_(grad, alpha=1 - beta1)
-        square = exp_avg_sqs[i].mul_(beta2).addcmul_(grad, grad, value=1 - beta2)
         if amsgrad:
             square = torch.maximum(max_exp_avg_sqs[i], square, out=max_exp_avg_sqs[i])
         denom = square.sqrt().div_(math.sqrt(1 - beta2**step)).add_(eps)
@@ -194,17 +228,12 @@ def adamp(
             continue
         if not param.numel():
             continue
-        update = avg.div(correction).div_(denom)
-        project, radial = _projection(param, grad, update, 1, delta, eps)
-        if param.size(0) > 1:
-            channel, by_channel = _projection(param, grad, update, param.size(0), delta, eps)
-            radial = torch.where(channel, by_channel, radial)
-            project = channel | project
+        project, update = _project_update(param, grad, avg.div(correction).div_(denom), delta, eps)
         if weight_decay:
             # Keep the factor in the parameter dtype even if the global default is different.
             decay = lr * weight_decay
             param.mul_(project.to(param.dtype).mul_(decay * (1 - wd_ratio)).add_(1 - decay))
-        param.add_(torch.where(project, update - radial, update), alpha=-lr)
+        param.add_(update, alpha=-lr)
 
 
 @lru_cache(maxsize=1)

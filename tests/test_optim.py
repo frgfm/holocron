@@ -88,6 +88,8 @@ def test_adabelief_rejects_unsupported_adam_flags():
     [
         ([1.0, 1.0], [-1.0, -1.0], [1.09, 1.09]),
         ([[1.0, 1.0]], [[-1.0, -1.0]], [[1.09, 1.09]]),
+        # A sub-epsilon weight gives cosine 0.01 and projection unit 1/101.
+        ([[1e-10]], [[100.0]], [[-0.099990197]]),
         ([[1.0, 2.0], [2.0, 1.0]], [[2.0, -1.0], [1.0, -2.0]], [[0.879, 2.058], [1.938, 1.119]]),
         ([[1.0, 2.0], [2.0, 1.0]], [[2.0, 0.0], [-1.0, 0.0]], [[0.889, 1.978], [2.078, 0.989]]),
     ],
@@ -97,6 +99,21 @@ def test_adamp_projection_and_decay(values, grad, expected):
     p.grad = p.new_tensor(grad)
     optim.AdamP([p], lr=0.1, weight_decay=0.1).step()
     assert_close(p, p.new_tensor(expected), rtol=1e-8, atol=1e-9)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable")
+def test_adamp_cuda():
+    def run(device):
+        params = [nn.Parameter(tensor(x, device=device)) for x in ([1.0], [2.0], [3.0, 4.0], [[1.0, 2.0], [2.0, 1.0]])]
+        p, q, r, w = params
+        opt = optim.AdamP(params, amsgrad=True, weight_decay=0.1)
+        p.grad, r.grad, w.grad = p.new_ones(1), -r.detach(), w.new_tensor([[2.0, -1.0], [1.0, -2.0]])
+        opt.step()
+        q.grad = p.grad
+        opt.step()
+        return params, opt.state_dict()["state"]
+
+    assert_close(run("cuda"), run("cpu"), check_device=False)
 
 
 def test_adamp_old_checkpoint(monkeypatch):
