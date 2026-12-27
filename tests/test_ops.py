@@ -15,6 +15,7 @@ def boxes():
 
 def test_iou_penalty(boxes):
     penalty = ops.boxes.iou_penalty(boxes, boxes)
+    torch.testing.assert_close(ops.boxes.iou_penalty(boxes.half(), boxes.half()), penalty)
 
     # Check shape
     assert penalty.shape == (boxes.shape[0], boxes.shape[0])

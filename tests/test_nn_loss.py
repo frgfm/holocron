@@ -261,6 +261,7 @@ def test_dice_absent_classes(dtype):
     assert loss.item() == 0
     loss.backward()
     assert torch.isfinite(x.grad).all()
+    assert x.grad[0, 1, 0] == 0
     assert F.dice_loss(x, 1 - x).item() == pytest.approx(1)
 
 

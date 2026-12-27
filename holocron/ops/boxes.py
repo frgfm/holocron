@@ -74,6 +74,7 @@ def iou_penalty(boxes1: Tensor, boxes2: Tensor) -> Tensor:
     Returns:
         penalty term of shape [M, N]
     """
+    boxes1, boxes2 = _upcast(boxes1), _upcast(boxes2)
     extent = torch.maximum(boxes1[:, None, 2:], boxes2[:, 2:]) - torch.minimum(boxes1[:, None, :2], boxes2[:, :2])
     return _penalty(boxes1[:, None], boxes2, extent)
 
@@ -169,6 +170,8 @@ def ciou_loss(boxes1: Tensor, boxes2: Tensor, *, aligned: bool = False) -> Tenso
     $$
     \alpha = \frac{v}{(1 - IoU) + v}
     $$
+
+    Both inputs use ordered corners with `x1 <= x2` and `y1 <= y2`.
 
     Args:
         boxes1: bounding boxes of shape [M, 4]
