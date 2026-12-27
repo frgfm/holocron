@@ -156,13 +156,9 @@ def _mobileone(
     overparam_factor: int,
     **kwargs: Any,
 ) -> MobileOne:
-    outputs = len(checkpoint.meta.categories) if checkpoint else kwargs.get("num_classes", 10)
-    classes = kwargs.pop("num_classes", outputs)
-    model = MobileOne([2, 8, 10, 1], width_multipliers, overparam_factor, outputs, **kwargs)
-    _configure_model(model, checkpoint, progress=progress)
-    if classes != outputs:
-        model[-1] = nn.Linear(model[-1].in_features, classes)
-    return model
+    # Build the model
+    model = MobileOne([2, 8, 10, 1], width_multipliers, overparam_factor, **kwargs)
+    return _configure_model(model, checkpoint, progress=progress)
 
 
 class MobileOne_S0_Checkpoint(Enum):
@@ -190,7 +186,7 @@ def mobileone_s0(
     ["An Improved One millisecond Mobile Backbone"](https://arxiv.org/pdf/2206.04040.pdf)
 
     Args:
-        pretrained: If True, returns a model pre-trained on Imagenette
+        pretrained: If True, returns a model pre-trained on ImageNet
         checkpoint: If specified, the model's parameters will be set to the checkpoint's values
         progress: If True, displays a progress bar of the download to stderr
         kwargs: keyword args of [`MobileOne`][holocron.models.MobileOne]
@@ -206,7 +202,7 @@ def mobileone_s0(
     checkpoint = _handle_legacy_pretrained(
         pretrained,
         checkpoint,
-        MobileOne_S0_Checkpoint.DEFAULT.value,
+        MobileOne_S0_Checkpoint.DEFAULT,  # type: ignore[arg-type]
     )
     return _mobileone(checkpoint, progress, [0.75, 1.0, 1.0, 2.0], 4, **kwargs)
 
@@ -236,7 +232,7 @@ def mobileone_s1(
     ["An Improved One millisecond Mobile Backbone"](https://arxiv.org/pdf/2206.04040.pdf)
 
     Args:
-        pretrained: If True, returns a model pre-trained on Imagenette
+        pretrained: If True, returns a model pre-trained on ImageNet
         checkpoint: If specified, the model's parameters will be set to the checkpoint's values
         progress: If True, displays a progress bar of the download to stderr
         kwargs: keyword args of [`MobileOne`][holocron.models.MobileOne]
@@ -252,7 +248,7 @@ def mobileone_s1(
     checkpoint = _handle_legacy_pretrained(
         pretrained,
         checkpoint,
-        MobileOne_S1_Checkpoint.DEFAULT.value,
+        MobileOne_S1_Checkpoint.DEFAULT,  # type: ignore[arg-type]
     )
     return _mobileone(checkpoint, progress, [1.5, 1.5, 2.0, 2.5], 1, **kwargs)
 
@@ -282,7 +278,7 @@ def mobileone_s2(
     ["An Improved One millisecond Mobile Backbone"](https://arxiv.org/pdf/2206.04040.pdf)
 
     Args:
-        pretrained: If True, returns a model pre-trained on Imagenette
+        pretrained: If True, returns a model pre-trained on ImageNet
         checkpoint: If specified, the model's parameters will be set to the checkpoint's values
         progress: If True, displays a progress bar of the download to stderr
         kwargs: keyword args of [`MobileOne`][holocron.models.classification.mobileone.MobileOne]
@@ -298,7 +294,7 @@ def mobileone_s2(
     checkpoint = _handle_legacy_pretrained(
         pretrained,
         checkpoint,
-        MobileOne_S2_Checkpoint.DEFAULT.value,
+        MobileOne_S2_Checkpoint.DEFAULT,  # type: ignore[arg-type]
     )
     return _mobileone(checkpoint, progress, [1.5, 2.0, 2.5, 4.0], 1, **kwargs)
 
@@ -328,7 +324,7 @@ def mobileone_s3(
     ["An Improved One millisecond Mobile Backbone"](https://arxiv.org/pdf/2206.04040.pdf)
 
     Args:
-        pretrained: If True, returns a model pre-trained on Imagenette
+        pretrained: If True, returns a model pre-trained on ImageNet
         checkpoint: If specified, the model's parameters will be set to the checkpoint's values
         progress: If True, displays a progress bar of the download to stderr
         kwargs: keyword args of [`MobileOne`][holocron.models.classification.mobileone.MobileOne]
@@ -344,6 +340,6 @@ def mobileone_s3(
     checkpoint = _handle_legacy_pretrained(
         pretrained,
         checkpoint,
-        MobileOne_S3_Checkpoint.DEFAULT.value,
+        MobileOne_S3_Checkpoint.DEFAULT,  # type: ignore[arg-type]
     )
     return _mobileone(checkpoint, progress, [2.0, 2.5, 3.0, 4.0], 1, **kwargs)

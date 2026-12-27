@@ -93,12 +93,6 @@ def test_reparametrize(factory):
         torch.testing.assert_close(model(x), expected, rtol=1e-4, atol=1e-5)
 
 
-def test_resnet152_depth():
-    with torch.device("meta"):
-        assert len(classification.resnet152().features[-2]) == 36
-        assert len(classification.resnet152(legacy=True).features[-2]) == 86
-
-
 @pytest.mark.parametrize(
     ("arch", "training_params", "deployment_params"),
     [

@@ -3,10 +3,9 @@
 # This program is licensed under the Apache License 2.0.
 # See LICENSE or go to <https://www.apache.org/licenses/LICENSE-2.0> for full license details.
 
+import copy
 from collections import OrderedDict
 from collections.abc import Mapping
-from copy import deepcopy
-from enum import Enum
 from typing import Any, cast
 
 import torch
@@ -15,10 +14,10 @@ from torchvision.ops import SqueezeExcitation
 
 from holocron.nn import GlobalAvgPool2d
 
-from ..checkpoints import Checkpoint, Dataset, _handle_legacy_pretrained
-from ..utils import _check_eval, _checkpoint, _configure_model
+from ..checkpoints import Checkpoint, _handle_legacy_pretrained
+from ..utils import _configure_model, fuse_conv_bn
 
-__all__ = ["RepViT", "RepViT_Checkpoint", "repvit_m0_9", "repvit_m1_0", "repvit_m1_1"]
+__all__ = ["RepViT", "repvit_m0_9", "repvit_m1_0", "repvit_m1_1"]
 
 
 def _make_divisible(value: float, divisor: int = 8) -> int:
@@ -73,7 +72,7 @@ class _BatchNormLinear(nn.Sequential):
         running_mean, running_var = cast(Tensor, norm.running_mean), cast(Tensor, norm.running_var)
         scale = norm_weight / torch.sqrt(running_var + norm.eps)
         shift = norm_bias - running_mean * scale
-        fused = deepcopy(linear)
+        fused = copy.deepcopy(linear)
         fused.weight.mul_(scale)
         cast(Tensor, fused.bias).addmv_(linear.weight, shift)
         return fused
@@ -102,8 +101,12 @@ class _RepVGGDW(nn.Module):
     def reparametrize(self) -> nn.Conv2d:
         conv3 = self.conv3.reparametrize()
         conv3.weight[..., 1, 1].add_(self.conv1.weight[..., 0, 0]).add_(1)
-        cast(Tensor, conv3.bias).add_(self.conv1.bias)
-        return nn.utils.fuse_conv_bn_eval(conv3, self.norm)
+        bias = cast(Tensor, conv3.bias)
+        bias.add_(self.conv1.bias)
+        kernel, offset = fuse_conv_bn(conv3, self.norm)
+        conv3.weight.copy_(kernel)
+        bias.copy_(offset)
+        return conv3
 
 
 class _RepViTBlock(nn.Module):
@@ -212,7 +215,6 @@ class RepViT(nn.Sequential):
             for stage_idx, stage in enumerate(self.features[1:], 1)
             for block_idx in range(len(stage))
         ]
-        own_state = self.state_dict()
         converted: dict[str, Tensor] = {}
         classifier_state: dict[str, Tensor] = {}
         for key, value in state_dict.items():
@@ -228,28 +230,34 @@ class RepViT(nn.Sequential):
             prefix = "features.0" if block_idx == 0 else block_locations[block_idx - 1]
             suffix = parts[2]
             suffix = suffix.replace("token_mixer.0.conv.", "token_mixer.0.conv3.")
-            if f"{prefix}.token_mixer.0.norm.weight" in own_state:
-                suffix = suffix.replace("token_mixer.0.bn.", "token_mixer.0.norm.")
+            suffix = suffix.replace("token_mixer.0.bn.", "token_mixer.0.norm.")
             suffix = suffix.replace("channel_mixer.m.", "channel_mixer.block.")
             suffix = suffix.replace(".c.", ".0.").replace(".bn.", ".1.")
             converted[f"{prefix}.{suffix}"] = value
 
-        # The authors' M1.0 release omits the depthwise BN counters.
-        for key in own_state.keys() - converted.keys():
-            if key.endswith(".conv3.1.num_batches_tracked"):
-                converted[key] = torch.zeros_like(own_state[key])
+        # Determine which token mixers are downsampling Conv-BN blocks.
+        for prefix in block_locations:
+            norm_prefix = f"{prefix}.token_mixer.0.norm."
+            if f"{prefix}.token_mixer.0.0.weight" in converted:
+                for key in tuple(converted):
+                    if key.startswith(norm_prefix):
+                        converted[key.replace(norm_prefix, f"{prefix}.token_mixer.0.1.")] = converted.pop(key)
+
+        own_state = self.state_dict()
         if include_head:
             converted.update(self._convert_official_classifier(classifier_state))
         else:
             converted.update({key: value for key, value in own_state.items() if key.startswith("head.")})
-        if converted.keys() != own_state.keys() or any(converted[k].shape != v.shape for k, v in own_state.items()):
+        if converted.keys() != own_state.keys() or any(
+            converted[key].shape != value.shape for key, value in own_state.items() if key in converted
+        ):
             raise ValueError("official checkpoint does not match this RepViT architecture or class count")
         self.load_state_dict(converted)
 
     def _convert_official_classifier(self, state_dict: Mapping[str, Tensor]) -> dict[str, Tensor]:
-        prefixes = ("classifier.classifier.", "classifier.classifier_dist.")
-        if not any(key.startswith(prefixes[1]) for key in state_dict):
-            prefixes = prefixes[:1]
+        prefixes = ["classifier.classifier."]
+        if any(key.startswith("classifier.classifier_dist.") for key in state_dict):
+            prefixes.append("classifier.classifier_dist.")
         required = {
             f"{prefix}{key}"
             for prefix in prefixes
@@ -267,14 +275,13 @@ class RepViT(nn.Sequential):
             raise ValueError("official checkpoint classifier is incomplete or has unexpected keys")
         head = cast(_BatchNormLinear, self.head)
         norm = cast(nn.BatchNorm1d, head[0])
-        weights = torch.zeros_like(state_dict["classifier.classifier.l.weight"])
-        biases = torch.zeros_like(state_dict["classifier.classifier.l.bias"])
+        weights, biases = [], []
         for prefix in prefixes:
             scale = state_dict[f"{prefix}bn.weight"] / (state_dict[f"{prefix}bn.running_var"] + norm.eps).sqrt()
             shift = state_dict[f"{prefix}bn.bias"] - state_dict[f"{prefix}bn.running_mean"] * scale
             weight = state_dict[f"{prefix}l.weight"]
-            weights.addcmul_(weight, scale)
-            biases.add_(weight @ shift + state_dict[f"{prefix}l.bias"])
+            weights.append(weight * scale.unsqueeze(0))
+            biases.append(weight @ shift + state_dict[f"{prefix}l.bias"])
         # An identity BN keeps the standard trainable head and exactly represents
         # the average of independently normalized classifier logits in eval mode.
         return {
@@ -283,16 +290,22 @@ class RepViT(nn.Sequential):
             "head.0.running_mean": torch.zeros_like(state_dict[f"{prefixes[0]}bn.running_mean"]),
             "head.0.running_var": torch.full_like(state_dict[f"{prefixes[0]}bn.running_var"], 1 - norm.eps),
             "head.0.num_batches_tracked": torch.zeros_like(state_dict[f"{prefixes[0]}bn.num_batches_tracked"]),
-            "head.1.weight": weights.div_(len(prefixes)),
-            "head.1.bias": biases.div_(len(prefixes)),
+            "head.1.weight": torch.stack(weights).mean(0),
+            "head.1.bias": torch.stack(biases).mean(0),
         }
 
     def reparametrize(self) -> None:
         """Fuse training-time branches and batch-normalization layers in place for deployment.
 
         Call `eval()` before conversion. Repeated calls leave the deployment model unchanged.
+
+        Raises:
+            ValueError: if the model or any batch-normalization layer is in training mode
         """
-        _check_eval(self)
+        if self.training or any(
+            mod.training for mod in self.modules() if isinstance(mod, (nn.BatchNorm1d, nn.BatchNorm2d))
+        ):
+            raise ValueError("call eval() before reparametrizing RepViT")
         self.features: nn.Sequential
         patch_embed = cast(nn.Sequential, self.features[0])
         if not isinstance(patch_embed[0], _ConvNorm):
@@ -305,25 +318,6 @@ class RepViT(nn.Sequential):
         self.head = cast(_BatchNormLinear, self.head).reparametrize()
 
 
-def _official(arch: str, acc: float, params: int, size: int, digest: str) -> Checkpoint:
-    url = f"https://github.com/THU-MIG/RepViT/releases/download/v1.0/{arch}_distill_450e.pth"
-    return _checkpoint(arch, url, acc, None, digest, size, params, dataset=Dataset.IMAGENET1K)
-
-
-class RepViT_Checkpoint(Enum):
-    """Distilled ImageNet-1K weights from the authors' 450-epoch runs."""
-
-    M0_9 = _official(
-        "repvit_m0_9", 0.791, 5103560, 22422548, "b76537a20b8c47ef40c1b884bd88f4f3cae498b90f35c61d32da44c16c221443"
-    )
-    M1_0 = _official(
-        "repvit_m1_0", 0.803, 6852900, 29675245, "67700bdd30f13ab452165f3ddd5085718089832659d4e30f20447081c7a7f4ee"
-    )
-    M1_1 = _official(
-        "repvit_m1_1", 0.812, 8288888, 35701142, "042569e7b66293ce9e264bf4ac5f3d101aae80096ed6135aaa3a86bb45e8f705"
-    )
-
-
 def _repvit(
     checkpoint: Checkpoint | None,
     progress: bool,
@@ -331,22 +325,8 @@ def _repvit(
     num_blocks: list[int],
     **kwargs: Any,
 ) -> RepViT:
-    if checkpoint is None or checkpoint not in (entry.value for entry in RepViT_Checkpoint):
-        return _configure_model(RepViT(channels, num_blocks, **kwargs), checkpoint, progress=progress)
-    meta = checkpoint.meta
-    classes = kwargs.setdefault("num_classes", len(meta.categories))
     model = RepViT(channels, num_blocks, **kwargs)
-    state = torch.hub.load_state_dict_from_url(
-        meta.url,
-        map_location="cpu",
-        progress=progress,
-        weights_only=True,
-        file_name=f"{meta.arch}-{meta.sha256}.pth",
-        check_hash=True,
-    )
-    model.load_official_state_dict(state["model"], include_head=classes == len(meta.categories))
-    model.default_cfg = checkpoint
-    return model
+    return _configure_model(model, checkpoint, progress=progress)
 
 
 def repvit_m0_9(
@@ -358,7 +338,7 @@ def repvit_m0_9(
     """RepViT-M0.9 model.
 
     Args:
-        pretrained: load the authors' ImageNet weights, keeping a fresh head for other class counts
+        pretrained: If True, loads the default checkpoint when one is available
         checkpoint: If specified, sets the model parameters to the checkpoint values
         progress: If True, displays a download progress bar
         kwargs: keyword arguments of [`RepViT`][holocron.models.classification.repvit.RepViT]
@@ -366,7 +346,7 @@ def repvit_m0_9(
     Returns:
         A RepViT-M0.9 model
     """
-    checkpoint = _handle_legacy_pretrained(pretrained, checkpoint, RepViT_Checkpoint.M0_9.value)
+    checkpoint = _handle_legacy_pretrained(pretrained, checkpoint, None)
     return _repvit(checkpoint, progress, [48, 96, 192, 384], [3, 4, 16, 3], **kwargs)
 
 
@@ -379,7 +359,7 @@ def repvit_m1_0(
     """RepViT-M1.0 model.
 
     Args:
-        pretrained: load the authors' ImageNet weights, keeping a fresh head for other class counts
+        pretrained: If True, loads the default checkpoint when one is available
         checkpoint: If specified, sets the model parameters to the checkpoint values
         progress: If True, displays a download progress bar
         kwargs: keyword arguments of [`RepViT`][holocron.models.classification.repvit.RepViT]
@@ -387,7 +367,7 @@ def repvit_m1_0(
     Returns:
         A RepViT-M1.0 model
     """
-    checkpoint = _handle_legacy_pretrained(pretrained, checkpoint, RepViT_Checkpoint.M1_0.value)
+    checkpoint = _handle_legacy_pretrained(pretrained, checkpoint, None)
     return _repvit(checkpoint, progress, [56, 112, 224, 448], [3, 4, 16, 3], **kwargs)
 
 
@@ -400,7 +380,7 @@ def repvit_m1_1(
     """RepViT-M1.1 model.
 
     Args:
-        pretrained: load the authors' ImageNet weights, keeping a fresh head for other class counts
+        pretrained: If True, loads the default checkpoint when one is available
         checkpoint: If specified, sets the model parameters to the checkpoint values
         progress: If True, displays a download progress bar
         kwargs: keyword arguments of [`RepViT`][holocron.models.classification.repvit.RepViT]
@@ -408,5 +388,5 @@ def repvit_m1_1(
     Returns:
         A RepViT-M1.1 model
     """
-    checkpoint = _handle_legacy_pretrained(pretrained, checkpoint, RepViT_Checkpoint.M1_1.value)
+    checkpoint = _handle_legacy_pretrained(pretrained, checkpoint, None)
     return _repvit(checkpoint, progress, [64, 128, 256, 512], [3, 4, 14, 3], **kwargs)

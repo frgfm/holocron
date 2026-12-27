@@ -6,10 +6,8 @@
 import io
 import json
 import logging
-import operator
 import pickle  # noqa: S403
 from collections.abc import Callable
-from functools import reduce
 from pathlib import Path
 from types import ModuleType
 from typing import TYPE_CHECKING, Any, TypeVar, cast
@@ -61,7 +59,7 @@ def conv_sequence(
 
     from torch import nn
     from holocron.models.utils import conv_sequence
-    layers = conv_sequence(3, 32, nn.ReLU(), norm_layer=nn.BatchNorm2d(32), kernel_size=3, blurpool=True)
+    layers = conv_sequence(3, 32, nn.ReLU(), norm_layer=nn.Batchnorm2d(32), kernel_size=3, blurpool=True)
 
     Args:
         in_channels: number of channels of the input tensor
@@ -101,7 +99,7 @@ def conv_sequence(
     if callable(attention_layer):
         conv_seq.append(attention_layer(bn_channels))
     if callable(drop_layer):
-        conv_seq.append(drop_layer(inplace=act_layer is None and attention_layer is None))
+        conv_seq.append(drop_layer(inplace=True))
 
     return conv_seq
 
@@ -195,7 +193,7 @@ class _RepBranches(nn.ModuleList):
     """Sum parallel convolutions and an optional normalized identity."""
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return reduce(operator.add, (branch(x) for branch in self))
+        return sum(branch(x) for branch in self)
 
     @torch.no_grad()
     def reparametrize(self) -> nn.Conv2d:
@@ -321,7 +319,7 @@ def _checkpoint(
     arch: str,
     url: str,
     acc1: float,
-    acc5: float | None,
+    acc5: float,
     sha256: str,
     size: int,
     num_params: int,
@@ -330,17 +328,17 @@ def _checkpoint(
     dataset: Dataset = Dataset.IMAGENETTE,
 ) -> Checkpoint:
     preset = IMAGENETTE if dataset == Dataset.IMAGENETTE else IMAGENET
-    results = {Metric.TOP1_ACC: acc1}
-    if acc5 is not None:
-        results[Metric.TOP5_ACC] = acc5
     return Checkpoint(
-        evaluation=Evaluation(dataset, results),
+        evaluation=Evaluation(
+            dataset=dataset,
+            results={Metric.TOP1_ACC: acc1, Metric.TOP5_ACC: acc5},
+        ),
         meta=LoadingMeta(
             url=url, sha256=sha256, size=size, num_params=num_params, arch=arch, categories=preset.classes
         ),
-        # ImageNet-1K uses bicubic resizing and a crop fraction of 0.875.
+        # ImageNet-1K weights are timm ports, evaluated with bicubic resizing and crop_pct 0.875
         pre_processing=PreProcessing((3, 224, 224), preset.mean, preset.std, resize_size=_IMAGENETTE_VAL_RESIZE)
         if dataset == Dataset.IMAGENETTE
         else PreProcessing((3, 224, 224), preset.mean, preset.std, InterpolationMode.BICUBIC, resize_size=256),
-        recipe=TrainingRecipe(commit, "references/classification/train.py" if train_args else None, train_args),
+        recipe=TrainingRecipe(commit=commit, script="references/classification/train.py", args=train_args),
     )

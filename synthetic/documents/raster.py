@@ -211,11 +211,14 @@ def paint(plan, renderer="pillow", session=None, *, advances=True):
         # Simulate the shadow or outline of raised lettering.
         if plan.layout == "signs":
             rng = random.Random((x << 24) + (y << 12) + width)  # noqa: S311
-            if rng.random() < 0.36:
+            if rng.random() < 0.46:
                 dx, dy = rng.randint(-3, 4), rng.randint(1, 4)
-                image.paste(rng.randint(0, 140), (x + dx, y + dy), mask=mask)
-            if rng.random() < 0.16:
+                image.paste(rng.randrange(256), (x + dx, y + dy), mask=mask)
+            if rng.random() < 0.23:
                 image.paste(255 - slot.ink, box, mask=mask.filter(ImageFilter.MaxFilter(3)))
+            if rng.random() < 0.21:
+                # Close thin gaps between backlit letters.
+                mask = Image.blend(mask, mask.filter(ImageFilter.MaxFilter(3)), rng.uniform(0.3, 1))
         image.paste(slot.ink, box, mask=mask)
         quad = _corners(box)
         if slot.angle or slot.mirrored:

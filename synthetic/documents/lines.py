@@ -18,7 +18,7 @@ from PIL import Image, ImageDraw
 from references.recognition.data import collate_lines, required_frames
 from references.recognition.documents import DOCUMENT_ALPHABET
 from references.recognition.orientation import axes, rectified_strip
-from references.recognition.runtime import fit, ink
+from references.recognition.runtime import fit, ink, sign_ink
 from synthetic.imaging import jpeg, resize, warp
 
 from .layout import _amount, _paragraph
@@ -291,21 +291,22 @@ def field_fonts(corpus, fonts):
 
 
 def _sign_strip(data, text, rng):
-    # Perspective errors, sampling at a distance, and a little background
-    # left around each word after rectification.
+    # Vary stroke weight, viewing distance and crop alignment.
     h, w = data.shape
-    height = rng.randint(9, 45)
-    width = max(4 * len(text), round(height * w / h * rng.uniform(0.49, 1.09)))
+    if rng.random() < 0.3:
+        data = np.frombuffer(native.spread(data.tobytes(), (w, h), rng.uniform(-0.88, 0.84), 1), np.uint8).reshape(h, w)
+    height = rng.randint(10, 40)
+    width = max(8, 4 * len(text), round(height * w / h * rng.uniform(0.44, 1.12)))
     a = resize(data, (width, height), threads=1)
     if rng.random() < 0.78:
-        a = _blur(a, rng.uniform(0.32, min(1.85, height / 9)))
-    dx, dy = rng.uniform(-0.28, 0.28), rng.uniform(-0.18, 0.18)
+        a = _blur(a, rng.uniform(0.29, min(1.45, height / 8)))
+    dx, dy = rng.uniform(-0.30, 0.30), rng.uniform(-0.18, 0.18)
     matrix = np.float32([[1, dx, -dx * height / 2], [dy * height / width, 1, -dy * height / 2]])
-    left, right, top, bottom = (round(height * rng.uniform(-0.045, 0.19)) for _ in range(4))
+    left, right, top, bottom = (round(height * rng.uniform(-0.06, 0.2)) for _ in range(4))
     matrix[:, 2] -= matrix[:, :2] @ (left, top)
     a = warp(a, matrix, (width + left + right, height + top + bottom), threads=1)
     if rng.random() < 0.43:
-        # A second exposure displaced along the dominant motion axis.
+        # A displaced second exposure.
         delta = rng.randint(1, max(2, round(height * 0.16)))
         axis = rng.choice((0, 1, 1))
         shifted = a.take(np.arange(a.shape[axis]) - delta, axis=axis, mode="clip")
@@ -314,7 +315,17 @@ def _sign_strip(data, text, rng):
         noise = np.random.default_rng(rng.getrandbits(64))
         shadow = noise.integers(0, rng.randint(36, 166), size=(3, 5), dtype=np.uint8)
         a = np.minimum(a.astype(np.uint16) + resize(shadow, a.shape[::-1], threads=1), 255).astype(np.uint8)
-    if rng.random() < 0.55:
+    if rng.random() < 0.33:
+        b = a.astype(np.float32)
+        a = (b + (b - _blur(a, 1.3)) * rng.uniform(-0.52, 1.1)).clip(0, 255).astype(np.uint8)
+    if rng.random() < 0.24:
+        i = rng.randrange(a.shape[1])
+        span = slice(i, i + rng.randint(1, max(2, height // 5)))
+        a = a.copy()
+        a[:, span] = a[:, span] // 4 + rng.randrange(184)
+    if rng.random() < 0.3:
+        a = np.asarray(jpeg(a, rng.randint(24, 86)))
+    if rng.random() < 0.92:
         p = rng.randint(1, 8)
         k = a.size * p // 100
         values = np.partition(a.ravel(), [k, a.size - 1 - k])
@@ -323,37 +334,47 @@ def _sign_strip(data, text, rng):
     if top > 0 and rng.random() < 0.3:
         a = a.copy()
         a[: rng.randint(1, top)] = rng.randrange(256)
-    return strip_tensor(a, rng if rng.random() < 0.6 else None, text=text)[0], text
+    return strip_tensor(a, rng if rng.random() < 0.36 else None, text=text)[0], text
+
+
+def _sign_boxes(quads, columns, regions):
+    # Enclose all eight corners in the sign's frame.
+    pairs = np.flatnonzero(np.diff(np.maximum(columns, 0)) == 1)
+    boxes = np.asarray(quads, float)
+    a, b = boxes[pairs], boxes[pairs + 1]
+    frame = np.stack((b.mean(1) - a.mean(1), a[:, 3] - a[:, 0] + b[:, 2] - b[:, 1]), 1)
+    points = np.concatenate((a, b), 1) @ np.linalg.inv(frame)
+    both = np.where([[0, 0], [1, 0], [1, 1], [0, 1]], points.max(1)[:, None], points.min(1)[:, None])
+    boxes = np.concatenate((boxes, both @ frame))
+    if len(regions):
+        # One label per proposal.
+        regions = np.asarray(regions)
+        dist = np.linalg.norm(boxes[:, None] - regions, axis=3).max(2)
+        i, j = dist.argmin(1), np.arange(len(boxes))
+        use = (dist[j, i] < 0.46 * axes(boxes)[3]) & (dist.argmin(0)[i] == j)
+        boxes[use] = regions[i[use]]
+    return boxes, pairs
 
 
 def _sign_crops(pages, rng, propose):
-    # Match the current detector's proposals by all four corners. A merged,
-    # reversed or badly clipped word should never inherit a neighbor's label.
     for page in pages:
-        if page.layout != "signs":
+        if page.layout != "signs" or not page.lines:
             continue
         image = np.asarray(page.image)
-        regions = np.asarray(propose(image))
-        for line, quad in zip(page.lines, page.quads, strict=True):
-            q = np.array(quad)
-            u, v, w, h = axes(q)
-            if h < 6 or not h < w < 20 * h:
+        boxes, pairs = _sign_boxes(page.quads, [line.column for line in page.lines], propose(image))
+        texts = [line.text for line in page.lines]
+        texts += [texts[i] + " " + texts[i + 1] for i in pairs]
+        for text, box, u, v, w, h in zip(texts, boxes, *axes(boxes), strict=True):
+            if h < 6 or not 0.72 * h < w < 32 * h:
                 continue
-            if len(regions):
-                distance = np.linalg.norm(regions - q, axis=2).max(1)
-                i = distance.argmin()
-                if distance[i] < 0.58 * h:
-                    q = regions[i]
-                    u, v, w, h = axes(q)
-                    if not h < w < 20 * h:
-                        continue
-            margin = rng.uniform(-0.06, 0.11)
-            q = q + np.outer([-1, 1, 1, -1], margin * h / w * u) + np.outer([-1, -1, 1, 1], margin * v)
-            raw = rectified_strip(image, q, (round(40 * (w / h + 2 * margin) / (1 + 2 * margin)), 40))
-            lo, mid, hi = np.percentile(raw, [6, 50, 94])
-            if hi - lo >= 10:
-                a = raw - lo if mid + np.median(raw[[0, 1, -1, -2]]) < lo + hi else hi - raw
-                yield np.clip(a * (255 / (hi - lo)), 0, 255).astype(np.uint8), line.text
+            left, right = (rng.uniform(-0.09, 0.14) * h / w for _ in range(2))
+            y = rng.uniform(-0.10, 0.11)
+            q = box + np.outer([-left, right, right, -left], u) + np.outer([-y, -y, y, y], v)
+            span = 40 * w / h * (1 + left + right) / (1 + 2 * y)
+            raw = rectified_strip(image, q, (max(76, round(span * rng.uniform(0.95, 1.27))), 40))
+            pixels = sign_ink(raw, minimum=10)
+            if pixels is not None:
+                yield pixels, text
 
 
 def sign_batches(documents, corpus, fonts, rng, codec, steps, print_fonts, propose):
@@ -361,31 +382,32 @@ def sign_batches(documents, corpus, fonts, rng, codec, steps, print_fonts, propo
     print_stream = batches(documents, print_fonts, rng, codec, steps, stage="print_tuning")
     till = batches(documents, print_fonts, rng, codec, steps, stage="register")
     pages = corpus.windows(rng, 5)
+    vocabulary = corpus.recipe.get("vocabulary", ())
     crops = []
     for step in range(steps):
-        if step % 64 == 0:
+        if step % 48 == 0:
             crops = (crops + list(_sign_crops(next(pages), rng, propose)))[-512:]
-        if step % 5 == 1:
+        if step % 8 == 1:
             inputs, labels = next(fields)
             yield inputs, labels if inputs[2][1] else None
             continue
-        if step % 5 == 4:
-            thermal = (step // 5) % 2
+        if step % 8 == 4:
+            thermal = (step // 8) % 2
             images, lengths, _, _ = next(till if thermal else print_stream)
             yield (images[:12], lengths[:12], float(thermal)), None
             continue
-        if step % 3 == 0 and crops:
+        if step % 4 == 2 and crops:
             samples = [
                 (strip_tensor(a, text=t, occupancy=rng.uniform(0.79, 0.93))[0], t) for a, t in rng.choices(crops, k=32)
             ]
         else:
             samples = []
-            count = 2 if rng.random() < 0.14 else 1
+            count = 2 if rng.random() < 0.19 else 1
             for _ in range(4):
-                texts = [" ".join(sign_word(rng, rng.randrange(2)) for _ in range(count)) for _ in range(8)]
-                size = rng.randint(21, 54)
+                texts = [" ".join(sign_word(rng, rng.randrange(2), vocabulary) for _ in range(count)) for _ in range(8)]
+                size = rng.randint(18, 60)
                 batch = native_strips(
-                    rng.choice(fonts), size, rng.randint(350, 900), rng.random() ** 2 * size * 0.18, texts
+                    rng.choice(fonts), size, rng.randint(240, 985), rng.random() ** 3 * size * 0.28, texts
                 )
                 samples.extend(
                     _sign_strip(np.frombuffer(raw, np.uint8).reshape(h, w), t, rng)

@@ -3,8 +3,6 @@
 # This program is licensed under the Apache License 2.0.
 # See LICENSE or go to <https://www.apache.org/licenses/LICENSE-2.0> for full license details.
 
-from copy import deepcopy
-from math import log
 from typing import Any, cast
 
 import torch
@@ -43,9 +41,16 @@ class Loss(nn.Module):
         reduction: str = "mean",
     ) -> None:
         super().__init__()
+        # Cast class weights if possible
+        self.weight: Tensor | None
         if isinstance(weight, (float, int)):
-            weight = [weight, 1 - weight]
-        self.register_buffer("weight", torch.Tensor(weight) if isinstance(weight, list) else weight)
+            self.register_buffer("weight", torch.Tensor([weight, 1 - weight]))
+        elif isinstance(weight, list):
+            self.register_buffer("weight", torch.Tensor(weight))
+        elif isinstance(weight, Tensor):
+            self.register_buffer("weight", weight)
+        else:
+            self.weight: Tensor | None = None
         self.ignore_index: int = ignore_index
         # Set the reduction method
         if reduction not in {"none", "mean", "sum"}:
@@ -72,8 +77,7 @@ class FocalLoss(Loss):
     FL(p_t) = -\alpha_t (1 - p_t)^\gamma log(p_t)
     $$
 
-    where $\gamma$ is a positive focusing parameter. The mean divides by the number of
-    valid targets, preserving the scale of $\alpha_t$.
+    where $\gamma$ is a positive focusing parameter.
 
     Args:
         gamma: exponent parameter of the focal loss
@@ -142,8 +146,6 @@ class ClassBalancedWrapper(nn.Module):
     where $p$ is the predicted probability for class $y$, $n_y$ is the number of training
     samples for class $y$, and $\beta$ is exponential factor.
 
-    The wrapper keeps a copy of the criterion and its weights.
-
     Args:
         criterion: loss module
         num_samples: number of samples for each class
@@ -152,20 +154,16 @@ class ClassBalancedWrapper(nn.Module):
 
     def __init__(self, criterion: nn.Module, num_samples: Tensor, beta: float = 0.99) -> None:
         super().__init__()
-        if not 0 <= beta < 1 or num_samples.ndim != 1 or not ((num_samples > 0) & num_samples.isfinite()).all():
-            raise ValueError("expected positive class counts and 0 <= beta < 1")
-        self.criterion = deepcopy(criterion)
-        self.beta = beta
-        counts = num_samples.float()
-        # Near one, beta can round to one in float32.
-        denom = 1 - beta**counts if 1 - beta > torch.finfo(counts.dtype).eps else -torch.expm1(counts * log(beta))
-        weights = (1 - beta) / denom
-        if self.criterion.weight is not None:
-            weights = weights.to(self.criterion.weight.device) * self.criterion.weight
-        self.criterion.weight = weights
+        self.criterion = criterion
+        self.beta: float = beta
+        cb_weights = (1 - beta) / (1 - beta**num_samples)
+        if self.criterion.weight is None:
+            self.criterion.weight: Tensor | None = cb_weights
+        else:
+            self.criterion.weight *= cb_weights.to(device=self.criterion.weight.device)  # ty: ignore[invalid-argument-type]
 
     def forward(self, x: Tensor, target: Tensor) -> Tensor:
-        return cast(Tensor, self.criterion(x, target))
+        return cast(Tensor, self.criterion.forward(x, target))
 
     def __repr__(self) -> str:
         return f"{self.__class__.__name__}({self.criterion.__repr__()}, beta={self.beta})"
@@ -179,7 +177,7 @@ class MutualChannelLoss(Loss):
         weight: class weight for loss computation
         ignore_index: specifies target value that is ignored and do not contribute to gradient
         reduction: type of reduction to apply to the final loss
-        xi: number of channels per class. The diversity term needs a spatial dimension to affect the gradient.
+        xi: num of features per class
         alpha: diversity factor
     """
 
@@ -205,12 +203,8 @@ class MutualChannelLoss(Loss):
 
 
 class DiceLoss(Loss):
-    r"""Implements the dice loss from ["V-Net: Fully Convolutional Neural Networks for Volumetric Medical Image
+    """Implements the dice loss from ["V-Net: Fully Convolutional Neural Networks for Volumetric Medical Image
     Segmentation"](https://arxiv.org/pdf/1606.04797.pdf).
-
-    For each class, the loss is
-    $1-\frac{(1+\gamma)\sum_i p_i y_i+\epsilon}{\sum_i p_i+\gamma\sum_i y_i+\epsilon}$,
-    where $p_i$ and $y_i$ are the predicted and target probabilities across the batch.
 
     Args:
         weight: class weight for loss computation
@@ -252,8 +246,13 @@ class PolyLoss(Loss):
         >>> loss = PolyLoss()(logits, target)
         >>> loss.backward()
 
-    Ignored hard labels contribute zero. With `reduction="none"` the output
-    has shape `(N, ...)`. Soft targets weight the complete per-class Poly1 loss.
+    Note:
+        Out-of-range hard targets, including the default `ignore_index=-100`,
+        raise `RuntimeError` if present in the target. Only an in-range class index
+        can be ignored for sum/mean reduction. With `reduction="none"`, ignored
+        positions are not zeroed and hard-target losses are returned as a flat
+        tensor. See the [loss input guide](https://docs.fgfm.dev/holocron/reference/nn/#loss-functions)
+        for a loss that supports out-of-range ignored targets.
 
     Args:
         *args: positional weight, ignore_index and reduction arguments of

@@ -27,7 +27,7 @@ from holocron.trainer import resolve_device
 from holocron.utils import CTCCodec
 from references.classification._fonts import _sha256
 from references.recognition.ocr import ReceiptReader
-from references.recognition.orientation import order_features, regions, sensors, strip, thumbnail
+from references.recognition.orientation import adjust, order_features, regions, sensors, strip, thumbnail
 from references.recognition.page_detection import CropDirection, MixedDetector, code_head, direction_classifier
 from references.recognition.synth_ocr import indexed_rows
 from references.recognition.train import ctc_loss
@@ -162,12 +162,12 @@ def _sign_loss(net, prior, pixels, target):
     center = -F.max_pool2d(-label, 3, 1, 1)
     outside = 1 - F.max_pool2d(label, 3, 1, 1)
     gap = ((1 - score).square() * center).sum() + (score.square() * outside).sum()
-    return _geometry_loss(out, target) + 0.4 * gap / (label.sum() + 1) + 1.6 * replay + 0.35 * error
+    return _geometry_loss(out, target) + 0.65 * gap / (label.sum() + 1) + 2.0 * replay + 0.48 * error
 
 
 def _train(model, batches, loss, steps, stage, device="cpu", groups=None):
     model.to(device)
-    prior = deepcopy(model).eval().requires_grad_(False) if stage == "signs" else None
+    prior = deepcopy(model).eval().requires_grad_(False) if stage in {"signs", "joint"} else None
     with ThreadPoolExecutor(max_workers=1) as pool:
         pending = pool.submit(next, batches)
 
@@ -177,7 +177,7 @@ def _train(model, batches, loss, steps, stage, device="cpu", groups=None):
             if batch is not None:
                 pending = pool.submit(next, batches, None)
             if stage == "joint":
-                return loss(batch)
+                return loss(batch, prior)
             x, y = batch
             if isinstance(x, tuple):
                 image, lengths, profile = x
@@ -186,7 +186,7 @@ def _train(model, batches, loss, steps, stage, device="cpu", groups=None):
                 return loss(net, prior, x.to(device), y.to(device))
             return loss(net(x.to(device)), y.to(device))
 
-        lr = {"fields": 0.002, "signs": 0.00125, "joint": 0.000115}.get(stage, 0.003)
+        lr = {"fields": 0.002, "signs": 0.00125, "joint": 0.0002}.get(stage, 0.003)
         update = stage not in {"fields", "signs", "joint"}
         return optimize(model, step, lr, steps, stage, warmup=True, update_stats=update, groups=groups)
 
@@ -436,7 +436,7 @@ def _calibration(pages, scenes, propose):
     def pairs():
         for page in map(scenes._read, scenes.offsets[:2048]):
             gray = np.asarray(page.image)
-            boxes = np.asarray(propose(gray)[:64])
+            boxes = np.asarray(propose(gray))
             if len(boxes) and len(page.quads):
                 target, ok = crop_targets(
                     boxes.mean(1), boxes[:, 1] - boxes[:, 0], boxes[:, 3] - boxes[:, 0], page.quads
@@ -518,15 +518,22 @@ def _train_signs(args, base, pages, scenes, fonts):
     detector.oriented.requires_grad_(True)
     word_rng = random.Random(args.seed + 1)  # noqa: S311
 
+    direction = CropDirection().eval() if args.field_steps and base.get("rectify") else None
+    if direction:
+        direction.load_state_dict(base["direction"])
+
     @torch.no_grad()
     def propose(image):
         h, w = image.shape
-        scale = (word_rng.choice((704, 896, 1088)) if args.field_steps else 1152) / max(h, w)
+        scale = (word_rng.choice((896, 1056, 1200)) if args.field_steps else 1152) / max(h, w)
         size = tuple(max(8, 8 * round(d * scale / 8)) for d in (w, h))
         pixels = torch.from_numpy(resize(image, size, threads=1).copy()).float().div_(-255).add_(1)
         detector.oriented.eval()
         out = detector.orientation(pixels[None, None].to(device))[1][0].cpu().numpy()
-        return list(regions(out, np.array([w, h]) / size, strong=3, signs=True))
+        boxes = list(islice(regions(out, np.array([w, h]) / size, strong=3, signs=True), 64))
+        if not (direction and boxes):
+            return boxes
+        return adjust(image, boxes, lambda x: direction(torch.from_numpy(x)).numpy())
 
     if not args.field_steps:
         if args.detector_steps:
@@ -538,7 +545,6 @@ def _train_signs(args, base, pages, scenes, fonts):
         return
     reader = ReceiptReader(ConvCTCRecognizer(len(lines.ALPHABET)), scenes=True)
     reader.load_state_dict(base["reader"])
-    prior = deepcopy(reader).requires_grad_(False).eval().to(device)
     reader.base.requires_grad_(True)
     codec = CTCCodec(lines.ALPHABET)
     records = pages.recipe["fonts"]
@@ -546,27 +552,27 @@ def _train_signs(args, base, pages, scenes, fonts):
     stream = lines.sign_batches(pages, scenes, fonts, word_rng, codec, args.field_steps, print_fonts, propose)
     pair = torch.nn.ModuleList([detector, reader])
     groups = [
-        {"params": detector.oriented.parameters(), "lr": 0.0017},
+        {"params": detector.oriented.parameters(), "lr": 0.00056},
         {"params": reader.base.parameters()},
-        {"params": reader.adjust.parameters(), "lr": 0.00026},
+        {"params": reader.adjust.parameters(), "lr": 0.00045},
     ]
 
-    def step(batch):
+    def step(batch, prior):
         sample = next(stream, None)
         loss = 0
         if batch:
             pixels, target = batch
-            detector.oriented.train()
-            loss = _geometry_loss(detector.orientation(pixels.to(device))[1], target.to(device))
+            loss = _sign_loss(detector, prior[0], pixels.to(device), target.to(device))
         if sample:
             (x, lengths, profile), labels = sample
             x = x.to(device)
             out = reader(x, lengths, profile)
             if labels:
                 loss += ctc_loss(out, lengths, labels, codec).to(device)
-            weight = 0.018 if profile == (0, 4, 0) else 0.11 if labels else 1.5
-            ref = prior(x, lengths, profile)
-            loss += weight * F.kl_div(out, ref, reduction="sum", log_target=True) / len(x)
+            if profile != (0, 4, 0):
+                ref = prior[1](x, lengths, profile)
+                weight = 0.22 if labels else 1.35
+                loss += weight * F.kl_div(out, ref, reduction="sum", log_target=True) / len(x)
         return loss
 
     steps = max(args.detector_steps, args.field_steps)

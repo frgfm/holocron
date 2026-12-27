@@ -124,7 +124,7 @@ def export_coreml(
         ):
             raise ValueError("Core ML classifier must return FP32 logits with shape (1, classes)")
         references.append(output.detach().clone())
-    if hasattr(model, "reparametrize"):
+    if precision == "fp32" and hasattr(model, "reparametrize"):
         model.reparametrize()
     try:
         traced = torch.jit.trace(model, images.clone(), check_trace=False)
