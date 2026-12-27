@@ -255,7 +255,7 @@ def convnext_femto(
     ["A ConvNet for the 2020s"](https://arxiv.org/pdf/2201.03545.pdf)
 
     Args:
-        pretrained: If True, returns a model pre-trained on ImageNette
+        pretrained: no default weights are available
         checkpoint: If specified, the model's parameters will be set to the checkpoint's values
         progress: If True, displays a progress bar of the download to stderr
         kwargs: keyword args of [`ConvNeXt`][holocron.models.classification.convnext.ConvNeXt]
@@ -274,7 +274,7 @@ def convnext_pico(
     ["A ConvNet for the 2020s"](https://arxiv.org/pdf/2201.03545.pdf)
 
     Args:
-        pretrained: If True, returns a model pre-trained on ImageNette
+        pretrained: no default weights are available
         checkpoint: If specified, the model's parameters will be set to the checkpoint's values
         progress: If True, displays a progress bar of the download to stderr
         kwargs: keyword args of [`ConvNeXt`][holocron.models.classification.convnext.ConvNeXt]
@@ -293,7 +293,7 @@ def convnext_nano(
     ["A ConvNet for the 2020s"](https://arxiv.org/pdf/2201.03545.pdf)
 
     Args:
-        pretrained: If True, returns a model pre-trained on ImageNette
+        pretrained: no default weights are available
         checkpoint: If specified, the model's parameters will be set to the checkpoint's values
         progress: If True, displays a progress bar of the download to stderr
         kwargs: keyword args of [`ConvNeXt`][holocron.models.classification.convnext.ConvNeXt]
@@ -312,7 +312,7 @@ def convnext_tiny(
     ["A ConvNet for the 2020s"](https://arxiv.org/pdf/2201.03545.pdf)
 
     Args:
-        pretrained: If True, returns a model pre-trained on ImageNette
+        pretrained: no default weights are available
         checkpoint: If specified, the model's parameters will be set to the checkpoint's values
         progress: If True, displays a progress bar of the download to stderr
         kwargs: keyword args of [`ConvNeXt`][holocron.models.classification.convnext.ConvNeXt]
@@ -331,7 +331,7 @@ def convnext_small(
     ["A ConvNet for the 2020s"](https://arxiv.org/pdf/2201.03545.pdf)
 
     Args:
-        pretrained: If True, returns a model pre-trained on ImageNette
+        pretrained: no default weights are available
         checkpoint: If specified, the model's parameters will be set to the checkpoint's values
         progress: If True, displays a progress bar of the download to stderr
         kwargs: keyword args of [`ConvNeXt`][holocron.models.classification.convnext.ConvNeXt]
@@ -350,7 +350,7 @@ def convnext_base(
     ["A ConvNet for the 2020s"](https://arxiv.org/pdf/2201.03545.pdf)
 
     Args:
-        pretrained: If True, returns a model pre-trained on ImageNette
+        pretrained: no default weights are available
         checkpoint: If specified, the model's parameters will be set to the checkpoint's values
         progress: If True, displays a progress bar of the download to stderr
         kwargs: keyword args of [`ConvNeXt`][holocron.models.classification.convnext.ConvNeXt]
@@ -369,7 +369,7 @@ def convnext_large(
     ["A ConvNet for the 2020s"](https://arxiv.org/pdf/2201.03545.pdf)
 
     Args:
-        pretrained: If True, returns a model pre-trained on ImageNette
+        pretrained: no default weights are available
         checkpoint: If specified, the model's parameters will be set to the checkpoint's values
         progress: If True, displays a progress bar of the download to stderr
         kwargs: keyword args of [`ConvNeXt`][holocron.models.classification.convnext.ConvNeXt]
@@ -388,7 +388,7 @@ def convnext_xl(
     ["A ConvNet for the 2020s"](https://arxiv.org/pdf/2201.03545.pdf)
 
     Args:
-        pretrained: If True, returns a model pre-trained on ImageNette
+        pretrained: no default weights are available
         checkpoint: If specified, the model's parameters will be set to the checkpoint's values
         progress: If True, displays a progress bar of the download to stderr
         kwargs: keyword args of [`ConvNeXt`][holocron.models.classification.convnext.ConvNeXt]

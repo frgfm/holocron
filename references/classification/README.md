@@ -13,7 +13,7 @@ wget https://s3.amazonaws.com/fast-ai-imageclas/imagenette2-320.tgz
 tar -xvzf imagenette2-320.tgz
 ```
 
-From there, you can run your training with the following command
+Use `--pretrained` for transfer. Matching weights keep their classifier. New classes get a fresh projection. Train and validation labels must agree.
 
 ```
 uv run --project ../.. --no-sync python train.py imagenette2-320/ --arch darknet53 --lr 5e-3 -b 32 -j 16 --epochs 40 --opt adamp --sched onecycle

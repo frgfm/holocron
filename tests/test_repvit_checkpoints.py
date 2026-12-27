@@ -66,6 +66,8 @@ def test_official_checkpoint_preserves_single_or_distilled_logits(arch, distille
     state = _official_backbone(reference)
     for name, head in zip(("classifier", "classifier_dist")[: len(heads)], heads, strict=True):
         state.update({f"classifier.{name}.{key}": value for key, value in head.state_dict().items()})
+    if arch == "repvit_m1_0":  # Missing from the authors' 450-epoch file.
+        state.pop("features.1.token_mixer.0.conv.bn.num_batches_tracked")
     source_before = {key: value.clone() for key, value in state.items()}
     model = classification.__dict__[arch](num_classes=7).eval()
     model.load_official_state_dict(state)

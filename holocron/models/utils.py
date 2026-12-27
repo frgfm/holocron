@@ -291,7 +291,7 @@ def _checkpoint(
     arch: str,
     url: str,
     acc1: float,
-    acc5: float,
+    acc5: float | None,
     sha256: str,
     size: int,
     num_params: int,
@@ -300,17 +300,17 @@ def _checkpoint(
     dataset: Dataset = Dataset.IMAGENETTE,
 ) -> Checkpoint:
     preset = IMAGENETTE if dataset == Dataset.IMAGENETTE else IMAGENET
+    results = {Metric.TOP1_ACC: acc1}
+    if acc5 is not None:
+        results[Metric.TOP5_ACC] = acc5
     return Checkpoint(
-        evaluation=Evaluation(
-            dataset=dataset,
-            results={Metric.TOP1_ACC: acc1, Metric.TOP5_ACC: acc5},
-        ),
+        evaluation=Evaluation(dataset, results),
         meta=LoadingMeta(
             url=url, sha256=sha256, size=size, num_params=num_params, arch=arch, categories=preset.classes
         ),
-        # ImageNet-1K weights are timm ports, evaluated with bicubic resizing and crop_pct 0.875
+        # ImageNet-1K uses bicubic resizing and a crop fraction of 0.875.
         pre_processing=PreProcessing((3, 224, 224), preset.mean, preset.std, resize_size=_IMAGENETTE_VAL_RESIZE)
         if dataset == Dataset.IMAGENETTE
         else PreProcessing((3, 224, 224), preset.mean, preset.std, InterpolationMode.BICUBIC, resize_size=256),
-        recipe=TrainingRecipe(commit=commit, script="references/classification/train.py", args=train_args),
+        recipe=TrainingRecipe(commit, "references/classification/train.py" if train_args else None, train_args),
     )

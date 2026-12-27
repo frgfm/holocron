@@ -171,6 +171,12 @@ def test_onnx_repeated_export(arch, tmp_path):
     export_model(model, torch.rand(1, 3, 64, 64), tmp_path / "model.onnx")
 
 
+def test_pretrained_export_requires_matching_head():
+    args = argparse.Namespace(arch="repvit_m0_9", pretrained=True, checkpoint=None, num_classes=3, in_channels=3)
+    with pytest.raises(ValueError, match="class count"):
+        main(args)
+
+
 @pytest.mark.parametrize("trainer_checkpoint", [False, True])
 def test_onnx_checkpoint_cli(trainer_checkpoint, tmp_path):
     model = models.get_model("resnet18", num_classes=3, in_channels=1)

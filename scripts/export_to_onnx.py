@@ -124,14 +124,24 @@ def export_model(model, images, path):
 
 
 def main(args):
-    task = models.get_model_info(args.arch).task
+    info = models.get_model_info(args.arch)
+    task = info.task
     factory = getattr(getattr(models, task), args.arch)
     kwargs = {} if args.in_channels == 3 else {"in_channels": args.in_channels}
     if "pretrained_backbone" in inspect.signature(factory).parameters:
         kwargs["pretrained_backbone"] = False
     if args.num_classes is not None:
         kwargs["num_classes"] = args.num_classes
-    model = models.get_model(args.arch, pretrained=args.pretrained and args.checkpoint is None, **kwargs).eval()
+    pretrained = args.pretrained and args.checkpoint is None
+    if pretrained and task == "classification":
+        if not info.pretrained:
+            raise ValueError(f"No pretrained weights available for {args.arch}")
+        if args.num_classes is not None and (weights := models.list_checkpoints(args.arch)):
+            matches = [c for c in weights if len(c.meta.categories) == args.num_classes]
+            if len(matches) != 1:
+                raise ValueError("No unique pretrained checkpoint for this class count")
+            kwargs["checkpoint"] = matches[0]
+    model = models.get_model(args.arch, pretrained=pretrained, **kwargs).eval()
     if args.checkpoint is not None:
         state_dict = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
         model.load_state_dict(state_dict.get("model", state_dict), strict=True)

@@ -18,13 +18,14 @@
 - Export `model_from_hf_hub` from `holocron.models`.
 - Add experimental YOLO26 nano models for object detection and semantic segmentation, without pretrained weights.
 - Add `ConvCTCRecognizer` and `PairwiseLayout` for compact document OCR.
-- Import the RepViT authors' checkpoints.
+- Load the RepViT authors' ImageNet weights with `pretrained=True`.
 - Verify ONNX exports of all vision models on CPU, and export classifiers to Core ML.
 - Support CPU, CUDA, and Apple Silicon MPS training. Reference recipes now default to `--device auto`; use `--device cpu` to retain the previous CPU default.
 - Add opt-in AdamP Metal kernel fusion with ordinary fallback for unsupported configurations. Leave fusion disabled by default.
 
 ### Fixes
 
+- `mobileone_s0` through `mobileone_s3` now load their Imagenette weights with `pretrained=True`. Earlier versions returned random weights.
 - Correct AdamP projection and decay, Adan gradient history, AdaBelief variance and AdEMAMix decay. Resumed AdamP runs use the corrected rule.
 - Batch adaptive updates, keep LARS and LAMB norm ratios on the device, and apply LARS clipping before momentum. Lookahead now shares the base optimizer's parameter groups with schedulers and mixed precision.
 - Trainer: restore the full training state after `find_lr`, reject invalid losses in `check_setup` before updating weights, and restore the loss reduction after `plot_top_losses` fails.
