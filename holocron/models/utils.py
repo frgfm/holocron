@@ -59,7 +59,7 @@ def conv_sequence(
 
     from torch import nn
     from holocron.models.utils import conv_sequence
-    layers = conv_sequence(3, 32, nn.ReLU(), norm_layer=nn.BatchNorm2d(32), kernel_size=3, blurpool=True)
+    layers = conv_sequence(3, 32, nn.ReLU(), norm_layer=nn.BatchNorm2d, kernel_size=3, blurpool=True)
 
     Args:
         in_channels: number of channels of the input tensor

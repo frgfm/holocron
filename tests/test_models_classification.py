@@ -65,6 +65,13 @@ def test_scale_kernel():
         ScaleConv2d(2, 4, 4)
 
 
+def test_rexnet_block_settings():
+    with torch.device("meta"):
+        model = classification.ReXNet(act_layer=nn.ReLU(), norm_layer=partial(nn.GroupNorm, 1), drop_layer=nn.Dropout)
+    assert not any(isinstance(m, (nn.BatchNorm2d, nn.SiLU, nn.ReLU6)) for m in model.modules())
+    assert any(isinstance(m, nn.Dropout) and not m.inplace for m in model.features.modules())
+
+
 def test_resnet152_depth():
     with torch.device("meta"):
         assert len(classification.resnet152().features[-2]) == 36

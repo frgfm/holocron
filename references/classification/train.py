@@ -182,7 +182,9 @@ def _train(args, on_epoch_end=None, on_setup=None, *, model=None):
 
         print(f"Validation set loaded in {time.time() - st:.2f}s ({len(val_set)} samples in {len(val_loader)} batches)")
 
-    if model is None and args.arch == "resnet152" and args.legacy_resnet152 and (not args.pretrained or args.resume):
+    if model is None and args.arch == "resnet152" and args.legacy_resnet152:
+        if args.pretrained and not args.resume:
+            raise ValueError("No pretrained weights available for legacy ResNet-152")
         model = get_model(args.arch, num_classes=num_classes, legacy=True)
     if model is None:
         model = get_model(args.arch, pretrained=args.pretrained, num_classes=num_classes)
