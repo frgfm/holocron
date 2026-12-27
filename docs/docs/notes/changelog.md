@@ -5,7 +5,8 @@
 ### Compatibility
 
 - Remove the experimental `Scout` wrapper. Use `Lookahead` for fixed-rate synchronization.
-- `PolyLoss(reduction="none")` preserves hard target shape and zeros ignored positions. Soft targets weight the whole Poly1 term.
+- `PolyLoss(reduction="none")` preserves hard target shape and zeros ignored positions. Soft targets weight the whole Poly1 term. Half-precision logits use FP32 accumulation.
+- Classification accuracy excludes ignored hard labels. Binary validation also rejects non-finite loss.
 - Support PyTorch 2.16. Built-in and Hugging Face checkpoints saved in the format used before PyTorch 1.6 still load, and only tensors are accepted. The `coreml` extra requires PyTorch older than 2.16, because coremltools needs the removed `torch.jit.trace`.
 - Trainer checkpoints now use the current PyTorch format. PyTorch 2.16 cannot resume from older ones: load them with an earlier version and save them again with `torch.save`.
 - Require Pillow 13 or newer for its security fixes, and drop the `fastprogress` dependency.

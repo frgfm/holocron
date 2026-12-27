@@ -92,7 +92,11 @@ class ClassificationTrainer(Trainer):
                         out = out.unflatten(1, (-1, criterion.xi)).amax(2)
                     soft = target.ndim == out.ndim
                     labels = target.argmax(1) if soft else target
-                    valid = labels != getattr(criterion, "ignore_index", -100)
+                    valid = (
+                        torch.ones_like(labels, dtype=torch.bool)
+                        if soft
+                        else labels != getattr(criterion, "ignore_index", -100)
+                    )
                     n = scale = valid.sum()
                     if weight is not None and not soft:
                         scale = weight[labels.masked_fill(~valid, 0)].masked_fill(~valid, 0).sum()
@@ -159,9 +163,12 @@ class ClassificationTrainer(Trainer):
                     logits = logits.unflatten(1, (-1, criterion.xi)).amax(2)
                 if not self.is_binary and target.ndim == logits.ndim:
                     target = target.argmax(1)
+                elif not self.is_binary:
+                    loss = loss.masked_fill(target == getattr(criterion, "ignore_index", -100), -torch.inf)
                 batch = loss.flatten().float().cpu(), x, logits, target.flatten()
                 scores = torch.cat((best[0], batch[0]))
                 ids = scores.topk(min(num_samples, len(scores))).indices
+                ids = ids[scores[ids] != -torch.inf]
                 previous = len(best[0])
                 keep, add = ids[ids < previous], ids[ids >= previous] - previous
                 if len(add):
@@ -182,7 +189,7 @@ class ClassificationTrainer(Trainer):
         for ax, i in zip(axes.flat, losses.argsort(descending=True).tolist(), strict=False):
             ax.imshow(to_pil_image(images[i] * scale + shift))
             if self.is_binary:
-                ax.set_title(f"{losses[i]:.3} / {probs[i]:.2} / {targets[i]:.2}")
+                ax.set_title(f"{losses[i]:.3} / {probs[i]:.2} / {float(targets[i]):.2}")
             else:
                 ax.set_title(f"{losses[i]:.3} / {classes[preds[i]]} ({probs[i]:.1%}) / {classes[targets[i]]}")
             ax.axis("off")

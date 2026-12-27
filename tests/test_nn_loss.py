@@ -178,6 +178,8 @@ def test_cb_loss():
     assert torch.equal(base.weight, torch.ones(2))
     logits, labels = torch.randn(2, 2), torch.arange(2)
     torch.testing.assert_close(criterion(logits, labels), cross_entropy(logits, labels, torch.tensor([1, 1 / 1.99])))
+    half = nn.ClassBalancedWrapper(base.half(), counts, beta=1 - 2e-7)
+    torch.testing.assert_close(half.criterion.weight, torch.tensor([1, 0.5], dtype=torch.float16))
     for weight in (None, torch.ones(2, dtype=torch.long)):
         wrapped = nn.ClassBalancedWrapper(nn.FocalLoss(weight=weight), counts, beta=0.5)
         torch.testing.assert_close(wrapped.state_dict()["criterion.weight"], torch.tensor([1.0, 2 / 3]))
