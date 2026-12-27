@@ -77,6 +77,37 @@ def plot_samples(images, targets, num_samples=8):
     plt.show()
 
 
+class _CachedValidation:
+    """Reuse a prefix of the sequential, deterministic validation batches in host memory."""
+
+    def __init__(self, loader, budget):
+        if budget < 0:
+            raise ValueError("Validation cache size must be nonnegative")
+        self.loader, self.dataset = loader, loader.dataset
+        self.remaining, self.cache = budget, []
+
+    def __len__(self):
+        return math.ceil(len(self.dataset) / self.loader.batch_size)
+
+    def __iter__(self):
+        # Prefetch the suffix while replaying the prefix. Even an empty iterator preserves the loader's RNG draw.
+        start = len(self.cache) * self.loader.batch_size
+        self.loader.batch_sampler.sampler = range(start, len(self.dataset))
+        batches = iter(self.loader)
+        yield from self.cache
+        for batch in batches:
+            # CUDA rounds each pinned allocation up to a power of two.
+            size = sum(1 << (t.nbytes - 1).bit_length() if t.is_pinned() else t.nbytes for t in batch)
+            if size > self.remaining:
+                yield batch
+                yield from batches
+                return
+            self.remaining -= size
+            # Release worker shared memory. CUDA loaders already return pinned copies.
+            self.cache += [[t.clone() if t.is_shared() else t for t in batch]]
+            yield batch
+
+
 def main(args):
     if args.threads is not None:
         torch.set_num_threads(args.threads)
@@ -180,6 +211,8 @@ def _train(args, on_epoch_end=None, on_setup=None, *, model=None):
 
         val_loader = create_loader(val_set, args, training=False, worker_init_fn=worker_init_fn)
 
+        if args.val_cache_mib and not args.test_only:
+            val_loader = _CachedValidation(val_loader, args.val_cache_mib << 20)
         print(f"Validation set loaded in {time.time() - st:.2f}s ({len(val_set)} samples in {len(val_loader)} batches)")
 
     if model is None:
@@ -256,6 +289,7 @@ def get_parser():
     group.add_argument("--seed", default=0, type=int, help="random seed")
     add_loading_args(parser)
     parser.add_argument("--threads", type=int, help="CPU intra-op threads; defaults to PyTorch's current setting")
+    parser.add_argument("--val-cache-mib", type=int, default=0, help="host memory budget for validation tensors in MiB")
     # Transformations
     group = parser.add_argument_group("Transformations")
     group.add_argument("--train-crop-size", default=176, type=int, help="training image size")

@@ -140,6 +140,27 @@ def test_device_selection_and_legacy_cuda_indices(monkeypatch):
         ClassificationTrainer(model, None, None, None, torch.optim.SGD(model.parameters(), lr=0.1), gpu=0, device="cpu")
 
 
+@pytest.mark.parametrize(
+    ("budget", "hits", "workers"), [(0, 0, 0), (96, 1 if torch.cuda.is_available() else 2, 0), (144, 3, 0), (96, 2, 1)]
+)
+def test_validation_cache(budget, hits, workers):
+    from references.classification import train  # noqa: PLC0415
+
+    # Each full batch holds two 24-byte tensors, rounded to 32 bytes each when pinned.
+    data = torch.arange(7).share_memory_()
+    args = Namespace(batch_size=3, workers=workers, device="cpu" if workers else "auto")
+    loader = create_loader(TensorDataset(data, data), args, training=False)
+    cached = train._CachedValidation(loader, budget)
+    first = list(cached)
+    data.add_(7)  # Only uncached samples should change.
+    with torch.random.fork_rng(devices=[]):
+        expected = first[:hits] + list(loader)[hits:], torch.rand(1)
+    batches = list(cached)
+    assert len(cached) == 3
+    assert all(not t.is_shared() for batch in batches[:hits] for t in batch)
+    torch.testing.assert_close((batches, torch.rand(1)), expected)
+
+
 def test_mixup_loader_works_with_spawn():
     dataset = TensorDataset(torch.randn(4, 3, 8, 8), torch.arange(4) % 2)
     args = Namespace(batch_size=2, workers=1, device="cpu")

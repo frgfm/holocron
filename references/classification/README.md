@@ -6,6 +6,10 @@ Since I do not own enough computing power to iterate over ImageNet full training
 
 Follow the [shared installation instructions](../README.md#installation). Run the commands below from `references/classification`.
 
+Use `--val-cache-mib 65` to reuse up to 65 MiB of validation batches in host RAM. At 224 px on CUDA,
+each batch of 32 needs 32 MiB of pinned memory plus labels, so two fit. Workers and prefetching use
+extra RAM. Caching is off by default.
+
 Download [Imagenette](https://s3.amazonaws.com/fast-ai-imageclas/imagenette2-320.tgz) and extract it where you want
 
 ```bash
