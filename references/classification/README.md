@@ -19,6 +19,8 @@ From there, you can run your training with the following command
 uv run --project ../.. --no-sync python train.py imagenette2-320/ --arch darknet53 --lr 5e-3 -b 32 -j 16 --epochs 40 --opt adamp --sched onecycle
 ```
 
+For limited RAM, `-j 0` disables workers. Without random erasing, workers queue bytes and normalization runs once per batch. CUDA MixUp draws permutations on the GPU, so the same seed can produce different batches.
+
 ## Synthetic character classification
 
 From the repository root, prepare the checksum-verified starter fonts once:

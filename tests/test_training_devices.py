@@ -229,7 +229,9 @@ def test_benchmark_cli_writes_real_results_and_rejects_overwrite(tmp_path, monke
     original_loader = train.create_loader
 
     def checked_loader(dataset, *args, **kwargs):
-        normalize = next(op for op in dataset.transform.transforms if isinstance(op, train.T.Compose))
+        normalize = kwargs.get("normalize") or next(
+            op for op in dataset.transform.transforms if isinstance(op, train.T.Compose)
+        )
         image = torch.arange(192, dtype=torch.float32).reshape(8, 8, 3).permute(2, 0, 1) / 255
         # Only deserialize the transform created by this test.
         actual = pickle.loads(pickle.dumps(normalize))(image)  # noqa: S301 # nosec B301
