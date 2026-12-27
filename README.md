@@ -130,7 +130,7 @@ This needs a clone of the repository, uv and stable Rust, which builds one of it
 
 `PolyLoss` expects raw logits and either `torch.int64` class indices or soft
 class probabilities. See the [loss input guide and runnable example](https://docs.fgfm.dev/holocron/reference/nn/#loss-functions)
-for tensor shapes, target types and the current `ignore_index` limitations.
+for tensor shapes, target types and `ignore_index` behavior.
 
 
 ## Installation

@@ -5,6 +5,7 @@
 ### Compatibility
 
 - Remove the experimental `Scout` wrapper. Use `Lookahead` for fixed-rate synchronization.
+- `PolyLoss(reduction="none")` preserves hard target shape and zeros ignored positions. Soft targets weight the whole Poly1 term.
 - Support PyTorch 2.16. Built-in and Hugging Face checkpoints saved in the format used before PyTorch 1.6 still load, and only tensors are accepted. The `coreml` extra requires PyTorch older than 2.16, because coremltools needs the removed `torch.jit.trace`.
 - Trainer checkpoints now use the current PyTorch format. PyTorch 2.16 cannot resume from older ones: load them with an earlier version and save them again with `torch.save`.
 - Require Pillow 13 or newer for its security fixes, and drop the `fastprogress` dependency.
@@ -27,6 +28,7 @@
 
 - Correct AdamP projection and decay, Adan gradient history, AdaBelief variance and AdEMAMix decay. Resumed AdamP runs use the corrected rule.
 - Batch adaptive updates, keep LARS and LAMB norm ratios on the device, and apply LARS clipping before momentum. Lookahead now shares the base optimizer's parameter groups with schedulers and mixed precision.
+- Weight classification validation loss by sample count or class weight.
 - Trainer: restore the full training state after `find_lr`, reject invalid losses in `check_setup` before updating weights, and restore the loss reduction after `plot_top_losses` fails.
 - Trainer: let BatchNorm statistics update again after unfreezing.
 - Lookahead: save and restore complete checkpoints.
