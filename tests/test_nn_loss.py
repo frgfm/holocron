@@ -254,6 +254,16 @@ def test_dense_segmentation_losses_accumulate_in_float32(dtype, loss):
     assert torch.isfinite(logits.grad).all()
 
 
+@pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
+def test_dice_absent_classes(dtype):
+    x = torch.tensor([[[1], [0]]], dtype=dtype, requires_grad=True)
+    loss = F.dice_loss(x, x.detach())
+    assert loss.item() == 0
+    loss.backward()
+    assert torch.isfinite(x.grad).all()
+    assert F.dice_loss(x, 1 - x).item() == pytest.approx(1)
+
+
 def test_dice_loss():
     num_batches = 2
     num_classes = 4

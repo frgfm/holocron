@@ -524,23 +524,26 @@ def dice_loss(
         eps: epsilon to balance the loss and avoids division by zero
 
     Returns:
-        loss reduced with `reduction` method
+        Weighted mean Dice loss.
+
+    Raises:
+        ValueError: if shapes differ, lack spatial dimensions, or gamma or eps is non-positive
     """
-    inter = gamma * (x * target).flatten(2).sum((0, 2))
-    cardinality = (x + gamma * target).flatten(2).sum((0, 2))
-
-    dice_coeff = (inter + eps) / (cardinality + eps)
-
-    # Weight
+    if x.ndim < 3 or x.shape != target.shape:
+        raise ValueError("expected matching probability maps of shape (N, K, ...)")
+    if gamma <= 0 or eps <= 0:
+        raise ValueError("gamma and eps must be positive")
+    x, target = [t.float() if t.dtype in {torch.float16, torch.bfloat16} else t for t in (x, target)]
+    dims = (0, *range(2, x.ndim))
+    inter = (x * target).sum(dims)
+    pred, truth = x.sum(dims), target.sum(dims)
+    total = pred + gamma * truth
+    # Both-empty channels are perfect matches with zero gradient.
+    loss = ((pred - inter + gamma * (truth - inter)) / (total + eps)).masked_fill(total == 0, 0)
     if weight is None:
-        loss = 1 - (1 + 1 / gamma) * dice_coeff.mean()
-    else:
-        # Tensor type
-        if weight.type() != x.data.type():
-            weight = weight.type_as(x.data)
-        loss = 1 - (1 + 1 / gamma) * (weight * dice_coeff).sum() / weight.sum()
-
-    return loss
+        return loss.mean()
+    weight = weight.to(loss)
+    return (weight * loss).sum() / weight.sum().clamp_min(torch.finfo(loss.dtype).tiny)
 
 
 def poly_loss(
