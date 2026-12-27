@@ -5,7 +5,6 @@ import sys
 from argparse import Namespace
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
 
 import pytest
 import torch
@@ -141,21 +140,25 @@ def test_device_selection_and_legacy_cuda_indices(monkeypatch):
         ClassificationTrainer(model, None, None, None, torch.optim.SGD(model.parameters(), lr=0.1), gpu=0, device="cpu")
 
 
-@pytest.mark.parametrize(("budget", "hits"), [(0, 0), (96, 1 if torch.cuda.is_available() else 2), (144, 3)])
-def test_validation_cache(budget, hits):
+@pytest.mark.parametrize(
+    ("budget", "hits", "workers"), [(0, 0, 0), (96, 1 if torch.cuda.is_available() else 2, 0), (144, 3, 0), (96, 2, 1)]
+)
+def test_validation_cache(budget, hits, workers):
     from references.classification import train  # noqa: PLC0415
 
     # Each full batch holds two 24-byte tensors, rounded to 32 bytes each when pinned.
-    data = torch.arange(7)
-    loader = DataLoader(TensorDataset(data, data), batch_size=3, pin_memory=torch.cuda.is_available())
+    data = torch.arange(7).share_memory_()
+    args = Namespace(batch_size=3, workers=workers, device="cpu" if workers else "auto")
+    loader = create_loader(TensorDataset(data, data), args, training=False)
     cached = train._CachedValidation(loader, budget)
-    state = torch.get_rng_state()
-    expected = list(loader), list(loader), torch.rand(1)
-    loader.collate_fn = Mock(wraps=loader.collate_fn)
-    torch.set_rng_state(state)
+    first = list(cached)
+    data.add_(7)  # Only uncached samples should change.
+    with torch.random.fork_rng(devices=[]):
+        expected = first[:hits] + list(loader)[hits:], torch.rand(1)
+    batches = list(cached)
     assert len(cached) == 3
-    torch.testing.assert_close((list(cached), list(cached), torch.rand(1)), expected)
-    assert loader.collate_fn.call_count == 6 - hits
+    assert all(not t.is_shared() for batch in batches[:hits] for t in batch)
+    torch.testing.assert_close((batches, torch.rand(1)), expected)
 
 
 def test_mixup_loader_works_with_spawn():
