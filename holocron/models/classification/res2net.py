@@ -37,6 +37,10 @@ class ScaleConv2d(nn.Module):
     ) -> None:
         super().__init__()
 
+        if scale < 1 or planes % scale:
+            raise ValueError("planes must be divisible by a positive scale")
+        if kernel_size < 1 or kernel_size % 2 == 0:
+            raise ValueError("kernel_size must be positive and odd")
         self.scale: int = scale
         self.width: int = planes // scale
         self.conv = nn.ModuleList([
@@ -47,9 +51,9 @@ class ScaleConv2d(nn.Module):
                     act_layer,
                     norm_layer,
                     drop_layer,
-                    kernel_size=3,
+                    kernel_size=kernel_size,
                     stride=stride,
-                    padding=1,
+                    padding=kernel_size // 2,
                     groups=groups,
                     bias=(norm_layer is None),
                 )

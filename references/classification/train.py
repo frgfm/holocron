@@ -182,6 +182,8 @@ def _train(args, on_epoch_end=None, on_setup=None, *, model=None):
 
         print(f"Validation set loaded in {time.time() - st:.2f}s ({len(val_set)} samples in {len(val_loader)} batches)")
 
+    if model is None and args.arch == "resnet152" and args.legacy_resnet152 and (not args.pretrained or args.resume):
+        model = get_model(args.arch, num_classes=num_classes, legacy=True)
     if model is None:
         model = get_model(args.arch, pretrained=args.pretrained, num_classes=num_classes)
 
@@ -250,6 +252,7 @@ def get_parser():
     group.add_argument("data_path", type=str, help="path to dataset folder")
     group.add_argument("--dataset", default="imagenette", type=str, help="dataset to train on")
     group.add_argument("--arch", default="darknet19", type=str, help="architecture to use")
+    group.add_argument("--legacy-resnet152", action="store_true", help="Restore an 86-block third stage")
     group.add_argument("--pretrained", action="store_true", help="Use pre-trained models from the modelzoo")
     group.add_argument("--output-file", default="./checkpoints/checkpoint.pth", help="path where to save")
     group.add_argument("--resume", default="", help="resume from checkpoint")

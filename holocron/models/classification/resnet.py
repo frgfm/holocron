@@ -650,7 +650,7 @@ def resnet101(
     ["Deep Residual Learning for Image Recognition"](https://arxiv.org/pdf/1512.03385.pdf)
 
     Args:
-        pretrained: If True, returns a model pre-trained on ImageNet
+        pretrained: no default weights are available
         checkpoint: If specified, load that checkpoint on the model
         progress: If True, displays a progress bar of the download to stderr
         kwargs: keyword args of _resnet
@@ -658,6 +658,7 @@ def resnet101(
     Returns:
         torch.nn.Module: classification model
     """
+    checkpoint = _handle_legacy_pretrained(pretrained, checkpoint)
     return _resnet(checkpoint, progress, Bottleneck, [3, 4, 23, 3], [64, 128, 256, 512], **kwargs)
 
 
@@ -665,21 +666,25 @@ def resnet152(
     pretrained: bool = False,
     checkpoint: Checkpoint | None = None,
     progress: bool = True,
+    *,
+    legacy: bool = False,
     **kwargs: Any,
 ) -> ResNet:
     """ResNet-152 from
     ["Deep Residual Learning for Image Recognition"](https://arxiv.org/pdf/1512.03385.pdf)
 
     Args:
-        pretrained: If True, returns a model pre-trained on ImageNet
+        pretrained: no default weights are available
         checkpoint: If specified, load that checkpoint on the model
         progress: If True, displays a progress bar of the download to stderr
+        legacy: restore older Holocron checkpoints with 86 blocks in the third stage
         kwargs: keyword args of [`ResNet`][holocron.models.classification.resnet.ResNet]
 
     Returns:
         classification model
     """
-    return _resnet(checkpoint, progress, Bottleneck, [3, 8, 86, 3], [64, 128, 256, 512], **kwargs)
+    checkpoint = _handle_legacy_pretrained(pretrained, checkpoint)
+    return _resnet(checkpoint, progress, Bottleneck, [3, 8, 86 if legacy else 36, 3], [64, 128, 256, 512], **kwargs)
 
 
 class ResNeXt50_32x4d_Checkpoint(Enum):
@@ -744,7 +749,7 @@ def resnext101_32x8d(
     ["Aggregated Residual Transformations for Deep Neural Networks"](https://arxiv.org/pdf/1611.05431.pdf)
 
     Args:
-        pretrained: If True, returns a model pre-trained on ImageNet
+        pretrained: no default weights are available
         checkpoint: If specified, load that checkpoint on the model
         progress: If True, displays a progress bar of the download to stderr
         kwargs: keyword args of [`ResNet`][holocron.models.classification.resnet.ResNet]
@@ -754,6 +759,7 @@ def resnext101_32x8d(
     """
     kwargs["width_per_group"] = 8
     block_args = {"groups": 32}
+    checkpoint = _handle_legacy_pretrained(pretrained, checkpoint)
     return _resnet(
         checkpoint,
         progress,

@@ -11,6 +11,7 @@ from holocron.models.classification.darknetv2 import DarknetBodyV2
 from holocron.models.classification.darknetv3 import DarknetBodyV3
 from holocron.models.classification.darknetv4 import DarknetBodyV4
 from holocron.models.classification.repvit import _RepVGGDW  # noqa: PLC2701
+from holocron.models.classification.res2net import ScaleConv2d
 from holocron.models.classification.tridentnet import TridentConv2d
 from holocron.nn import SAM
 from holocron.optim import AdamP
@@ -56,6 +57,18 @@ def test_resnet_zero_init_residual(block, extras):
     norms = [module for module in residual.conv if isinstance(module, (nn.BatchNorm2d, nn.GroupNorm))]
     assert torch.count_nonzero(norms[-1].weight) == 0
     assert torch.all(norms[0].weight == 1)
+
+
+def test_scale_kernel():
+    assert ScaleConv2d(2, 4, 5).conv[0][0].kernel_size == (5, 5)
+    with pytest.raises(ValueError, match="odd"):
+        ScaleConv2d(2, 4, 4)
+
+
+def test_resnet152_depth():
+    with torch.device("meta"):
+        assert len(classification.resnet152().features[-2]) == 36
+        assert len(classification.resnet152(legacy=True).features[-2]) == 86
 
 
 def _test_classification_model(name, num_classes, pretrained):
