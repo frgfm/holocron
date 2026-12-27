@@ -33,6 +33,7 @@
 
 ### Performance and typing
 
+- Speed up AdamP on CUDA by batching moment and vector updates.
 - Import `huggingface_hub` and `matplotlib` only when needed, which makes `import holocron` faster.
 - Speed up `prefix_beam_decode` by 20 to 25% on a 64-line batch.
 - Ship the `py.typed` marker so type checkers read the package's annotations.
