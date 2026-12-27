@@ -294,22 +294,17 @@ class RepViT(nn.Sequential):
         prefixes = ("classifier.classifier.", "classifier.classifier_dist.")
         if not any(key.startswith(prefixes[1]) for key in state_dict):
             prefixes = prefixes[:1]
-        required = {
-            f"{prefix}{key}"
-            for prefix in prefixes
-            for key in (
-                "bn.weight",
-                "bn.bias",
-                "bn.running_mean",
-                "bn.running_var",
-                "bn.num_batches_tracked",
-                "l.weight",
-                "l.bias",
-            )
-        }
-        if state_dict.keys() != required:
-            raise ValueError("official checkpoint classifier is incomplete or has unexpected keys")
         head = cast(_BatchNormLinear, self.head)
+        required = {
+            f"{prefix}{name}.{key}": tensor.shape
+            for prefix in prefixes
+            for name, layer in zip(("bn", "l"), head, strict=True)
+            for key, tensor in layer.state_dict().items()
+        }
+        if state_dict.keys() != required.keys():
+            raise ValueError("official checkpoint classifier is incomplete or has unexpected keys")
+        if any(state_dict[k].shape != shape for k, shape in required.items()):
+            raise ValueError("official checkpoint does not match the classifier")
         norm = cast(nn.BatchNorm1d, head[0])
         weights = torch.zeros_like(state_dict["classifier.classifier.l.weight"])
         biases = torch.zeros_like(state_dict["classifier.classifier.l.bias"])

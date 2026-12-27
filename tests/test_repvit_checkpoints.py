@@ -70,6 +70,10 @@ def test_official_checkpoint_preserves_single_or_distilled_logits(arch, distille
         state.pop("features.1.token_mixer.0.conv.bn.num_batches_tracked")
     source_before = {key: value.clone() for key, value in state.items()}
     model = classification.__dict__[arch](num_classes=7).eval()
+    if distilled:
+        key = "classifier.classifier_dist.l.weight"
+        with pytest.raises(ValueError, match="does not match"):
+            model.load_official_state_dict({**state, key: state[key][:1]})
     model.load_official_state_dict(state)
     images = torch.randn(2, 3, 64, 64)
     with torch.inference_mode():
@@ -106,6 +110,8 @@ def test_official_import_rejects_unknown_keys_before_copying(bad_key):
 
 
 def test_official_import_rejects_incompatible_or_fused_models():
+    with pytest.raises(TypeError, match="Checkpoint"):
+        classification.repvit_m0_9(checkpoint=classification.RepViT_Checkpoint.M0_9)
     source = classification.repvit_m0_9()
     state = _official_backbone(source)
     incompatible = classification.repvit_m1_0()

@@ -124,6 +124,8 @@ def _handle_legacy_pretrained(
     default_checkpoint: Checkpoint | None = None,
 ) -> Checkpoint | None:
     checkpoint = checkpoint or (default_checkpoint if pretrained else None)
+    if checkpoint is not None and not isinstance(checkpoint, Checkpoint):
+        raise TypeError("expected a Checkpoint instance")
 
     if pretrained and checkpoint is None:
         logger.warning("Invalid model URL, using default initialization.")

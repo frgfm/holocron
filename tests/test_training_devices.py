@@ -168,6 +168,8 @@ def test_classifier_transfer(monkeypatch):
         assert train._classifier(args, ["a", "b"]).head[-1].out_features == 2
         args.test_only = True
         with pytest.raises(ValueError, match="classes"):
+            train._classifier(args, [str(i) for i in range(1000)])
+        with pytest.raises(ValueError, match="classes"):
             train._classifier(args, ["a", "b"])
 
 

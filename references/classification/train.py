@@ -5,6 +5,7 @@
 
 """Training script for image classification"""
 
+import hashlib
 import logging
 import math
 import time
@@ -21,7 +22,7 @@ from torchvision.transforms import v2 as T
 from torchvision.transforms.v2.functional import InterpolationMode, to_pil_image
 
 from holocron.experiments import evaluation_transform
-from holocron.models import get_model, get_model_info, list_checkpoints
+from holocron.models import get_model, get_model_info, list_checkpoints, presets
 from holocron.models.presets import CIFAR10 as CIF10
 from holocron.models.presets import IMAGENETTE
 from holocron.trainer import ClassificationTrainer
@@ -93,6 +94,11 @@ def _classifier(args, classes):
         raise ValueError(f"No pretrained weights available for {args.arch}")
     if classes == sorted(torchvision.datasets.Imagenette._WNID_TO_CLASS):
         classes = IMAGENETTE.classes
+    elif len(classes) == 1000:
+        # SHA256 of timm/data/_info/imagenet_synsets.txt, including the final newline.
+        digest = hashlib.sha256(("\n".join(classes) + "\n").encode()).hexdigest()
+        if digest == "70002b0ff5de60a3a17a82dbfcff291931f96225ddf941ad2e182fc39e183d15":
+            classes = presets.IMAGENET.classes
     match = next((c for c in list_checkpoints(args.arch) if c.meta.categories == classes), None)
     model = get_model(args.arch, pretrained=True, checkpoint=match)
     if match or (isinstance(model.default_cfg, dict) and model.default_cfg["classes"] == classes):
