@@ -99,6 +99,20 @@ def test_adamp_projection_and_decay(values, grad, expected):
     assert_close(p, p.new_tensor(expected), rtol=1e-8, atol=1e-9)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable")
+def test_adamp_cuda():
+    def run(device):
+        p, q, w = [nn.Parameter(tensor(x, device=device)) for x in ([1.0], [2.0], [[1.0, 2.0], [2.0, 1.0]])]
+        opt = optim.AdamP([p, q, w], amsgrad=True, weight_decay=0.1)
+        p.grad, w.grad = p.new_ones(1), w.new_tensor([[2.0, -1.0], [1.0, -2.0]])
+        opt.step()
+        q.grad = p.grad
+        opt.step()
+        return (p, q, w), opt.state_dict()["state"]
+
+    assert_close(run("cuda"), run("cpu"), check_device=False)
+
+
 def test_adamp_old_checkpoint(monkeypatch):
     monkeypatch.setattr(adamp, "_mps_adamp_shader", lambda: pytest.fail("CPU must not compile Metal"))
     p = nn.Parameter(torch.ones(2))
