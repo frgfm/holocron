@@ -3,13 +3,13 @@
 # This program is licensed under the Apache License 2.0.
 # See LICENSE or go to <https://www.apache.org/licenses/LICENSE-2.0> for full license details.
 
+import copy
 from collections import OrderedDict
 from collections.abc import Mapping
 from typing import Any, cast
 
 import torch
 from torch import Tensor, nn
-from torch.nn import functional as F
 from torchvision.ops import SqueezeExcitation
 
 from holocron.nn import GlobalAvgPool2d
@@ -48,31 +48,11 @@ class _ConvNorm(nn.Sequential):
         norm = nn.BatchNorm2d(out_channels)
         super().__init__(conv, norm)
 
-        if norm.weight is not None:
-            nn.init.constant_(norm.weight, bn_weight_init)
-        if norm.bias is not None:
-            nn.init.zeros_(norm.bias)
+        nn.init.constant_(norm.weight, bn_weight_init)
 
     @torch.no_grad()
     def reparametrize(self) -> nn.Conv2d:
-        conv, norm = cast(nn.Conv2d, self[0]), cast(nn.BatchNorm2d, self[1])
-        kernel, bias = fuse_conv_bn(conv, norm)
-        fused = nn.Conv2d(
-            conv.in_channels,
-            conv.out_channels,
-            conv.kernel_size,
-            conv.stride,
-            conv.padding,
-            conv.dilation,
-            conv.groups,
-            bias=True,
-            padding_mode=conv.padding_mode,
-            device=conv.weight.device,
-            dtype=conv.weight.dtype,
-        )
-        fused.weight.copy_(kernel)
-        cast(Tensor, fused.bias).copy_(bias)
-        return fused.train(self.training)
+        return nn.utils.fuse_conv_bn_eval(self[0], self[1])
 
 
 class _BatchNormLinear(nn.Sequential):
@@ -92,19 +72,10 @@ class _BatchNormLinear(nn.Sequential):
         running_mean, running_var = cast(Tensor, norm.running_mean), cast(Tensor, norm.running_var)
         scale = norm_weight / torch.sqrt(running_var + norm.eps)
         shift = norm_bias - running_mean * scale
-        fused = nn.Linear(
-            linear.in_features,
-            linear.out_features,
-            bias=True,
-            device=linear.weight.device,
-            dtype=linear.weight.dtype,
-        )
-        fused.weight.copy_(linear.weight * scale.unsqueeze(0))
-        fused_bias = cast(Tensor, fused.bias)
-        fused_bias.copy_(linear.weight @ shift)
-        if linear.bias is not None:
-            fused_bias.add_(linear.bias)
-        return fused.train(self.training)
+        fused = copy.deepcopy(linear)
+        fused.weight.mul_(scale)
+        cast(Tensor, fused.bias).addmv_(linear.weight, shift)
+        return fused
 
 
 class _Residual(nn.Module):
@@ -129,18 +100,13 @@ class _RepVGGDW(nn.Module):
     @torch.no_grad()
     def reparametrize(self) -> nn.Conv2d:
         conv3 = self.conv3.reparametrize()
-        conv3_bias, conv1_bias = cast(Tensor, conv3.bias), cast(Tensor, self.conv1.bias)
-
-        conv3.weight.add_(F.pad(self.conv1.weight, [1, 1, 1, 1]))
-        conv3.weight.add_(F.pad(torch.ones_like(self.conv1.weight), [1, 1, 1, 1]))
-        conv3_bias.add_(conv1_bias)
-
-        norm_weight, norm_bias = cast(Tensor, self.norm.weight), cast(Tensor, self.norm.bias)
-        running_mean, running_var = cast(Tensor, self.norm.running_mean), cast(Tensor, self.norm.running_var)
-        scale = norm_weight / torch.sqrt(running_var + self.norm.eps)
-        conv3.weight.mul_(scale.view(-1, 1, 1, 1))
-        conv3_bias.sub_(running_mean).mul_(scale).add_(norm_bias)
-        return conv3.train(self.training)
+        conv3.weight[..., 1, 1].add_(self.conv1.weight[..., 0, 0]).add_(1)
+        bias = cast(Tensor, conv3.bias)
+        bias.add_(self.conv1.bias)
+        kernel, offset = fuse_conv_bn(conv3, self.norm)
+        conv3.weight.copy_(kernel)
+        bias.copy_(offset)
+        return conv3
 
 
 class _RepViTBlock(nn.Module):
@@ -173,16 +139,10 @@ class _RepViTBlock(nn.Module):
         return self.channel_mixer(self.token_mixer(x))
 
     def reparametrize(self) -> None:
-        token_mixer = self.token_mixer
-        first = token_mixer[0]
-        if isinstance(first, (_ConvNorm, _RepVGGDW)):
-            token_mixer[0] = first.reparametrize()
-        if isinstance(token_mixer[-1], _ConvNorm):
-            token_mixer[-1] = token_mixer[-1].reparametrize()
-
-        channel_mixer = cast(nn.Sequential, self.channel_mixer.block)
-        channel_mixer[0] = cast(_ConvNorm, channel_mixer[0]).reparametrize()
-        channel_mixer[-1] = cast(_ConvNorm, channel_mixer[-1]).reparametrize()
+        for mixer in (self.token_mixer, self.channel_mixer.block):
+            for i, layer in enumerate(mixer):
+                if isinstance(layer, (_ConvNorm, _RepVGGDW)):
+                    mixer[i] = layer.reparametrize()
 
 
 class RepViT(nn.Sequential):

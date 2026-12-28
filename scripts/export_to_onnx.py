@@ -9,6 +9,7 @@ Holocron model ONNX export
 
 import argparse
 import inspect
+from copy import deepcopy
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -17,6 +18,7 @@ import onnxruntime
 import torch
 
 from holocron import models
+from holocron.models.utils import _can_fold  # noqa: PLC2701
 
 _RTOL, _ATOL = 1e-3, 3e-5
 
@@ -79,11 +81,15 @@ def export_model(model, images, path):
     Raises:
         ValueError: if either runtime produces non-finite outputs
     """
+    if fold := _can_fold(model):
+        model = deepcopy(model)
     model.eval()
     samples = (images, torch.zeros_like(images), torch.rand_like(images))
     references = [_outputs(model(sample)) for sample in samples]
     if hasattr(model, "to_deploy"):
         model = model.to_deploy()
+    elif fold:
+        model.reparametrize()
     path = Path(path)
     with TemporaryDirectory(dir=path.parent) as directory:
         candidate = Path(directory) / path.name

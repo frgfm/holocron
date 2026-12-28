@@ -6,7 +6,7 @@
 from collections import OrderedDict
 from collections.abc import Callable
 from enum import Enum
-from typing import Any, cast
+from typing import Any
 
 import torch
 from torch import nn
@@ -14,7 +14,7 @@ from torch import nn
 from holocron.nn import GlobalAvgPool2d, init
 
 from ..checkpoints import Checkpoint, _handle_legacy_pretrained
-from ..utils import _checkpoint, _configure_model, _imagenette_recipe, conv_sequence, fuse_conv_bn
+from ..utils import _check_eval, _checkpoint, _configure_model, _imagenette_recipe, _RepBranches, conv_sequence
 
 __all__ = [
     "RepBlock",
@@ -52,13 +52,11 @@ class RepBlock(nn.Module):
         if act_layer is None:
             act_layer = nn.ReLU(inplace=True)
 
-        self.branches: nn.Conv2d | nn.ModuleList = nn.ModuleList([
+        self.branches: nn.Conv2d | _RepBranches = _RepBranches([
             nn.Sequential(
-                *conv_sequence(inplanes, planes, None, norm_layer, kernel_size=3, padding=1, stride=stride),
-            ),
-            nn.Sequential(
-                *conv_sequence(inplanes, planes, None, norm_layer, kernel_size=1, padding=0, stride=stride),
-            ),
+                *conv_sequence(inplanes, planes, None, norm_layer, kernel_size=k, padding=k // 2, stride=stride)
+            )
+            for k in (3, 1)
         ])
 
         self.activation = act_layer
@@ -69,46 +67,12 @@ class RepBlock(nn.Module):
             self.branches.append(norm_layer(planes))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        out = self.branches(x) if isinstance(self.branches, nn.Conv2d) else sum(branch(x) for branch in self.branches)
-        return self.activation(out)
+        return self.activation(self.branches(x))
 
     def reparametrize(self) -> None:
-        """Reparametrize the block by fusing convolutions and BN in each branch, then fusing all branches
-
-        Raises:
-            TypeError: if `branches` is not a `nn.ModuleList`
-        """
-        if not isinstance(self.branches, nn.ModuleList):
-            raise TypeError("`branches` is not a `nn.ModuleList`")
-        inplanes = cast(nn.Sequential, self.branches[0])[0].weight.data.shape[1]
-        planes = cast(nn.Sequential, self.branches[0])[0].weight.data.shape[0]
-        # Instantiate the equivalent Conv 3x3
-        rep = nn.Conv2d(
-            inplanes, planes, 3, padding=1, bias=True, stride=cast(nn.Sequential, self.branches[0])[0].stride
-        )
-
-        # Fuse convolutions with their BN
-        fused_k3, fused_b3 = fuse_conv_bn(*self.branches[0])
-        fused_k1, fused_b1 = fuse_conv_bn(*self.branches[1])
-
-        # Conv 3x3
-        rep.weight.data = fused_k3
-        rep.bias = nn.Parameter(fused_b3)
-
-        # Conv 1x1
-        rep.weight.data[..., 1:2, 1:2] += fused_k1
-        rep.bias.data += fused_b1
-
-        # Identity
-        if len(self.branches) == 3:
-            scale_factor = self.branches[2].weight.data / (self.branches[2].running_var + self.branches[2].eps).sqrt()
-            # Identity is mapped as a diagonal matrix relatively to the out/in channel dimensions
-            rep.weight.data[range(planes), range(inplanes), 1, 1] += scale_factor
-            rep.bias.data += self.branches[2].bias.data
-            rep.bias.data -= scale_factor * self.branches[2].running_mean
-
-        # Update main branch & delete the others
-        self.branches = rep
+        """Fold the evaluation branches into one convolution."""
+        if isinstance(self.branches, _RepBranches):
+            self.branches = self.branches.reparametrize()
 
 
 class RepVGG(nn.Sequential):
@@ -116,7 +80,7 @@ class RepVGG(nn.Sequential):
     `"RepVGG: Making VGG-style ConvNets Great Again" <https://arxiv.org/pdf/2101.03697.pdf>`_
 
     Args:
-        num_blocks: list of number of blocks per stage
+        num_blocks: number of blocks after the stride-2 block of each stage in Holocron checkpoints
         planes: list of output channels of each stage
         width_multiplier: multiplier for the output channels of all stages apart from the last
         final_width_multiplier: multiplier for the output channels of the last stage
@@ -169,6 +133,7 @@ class RepVGG(nn.Sequential):
 
     def reparametrize(self) -> None:
         """Reparametrize the block by fusing convolutions and BN in each branch, then fusing all branches"""
+        _check_eval(self)
         self.features: nn.Sequential
         for stage in self.features:
             for block in stage:

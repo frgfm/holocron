@@ -12,6 +12,11 @@ from holocron.models.detection.yolo import _post_process  # noqa: PLC2701
 from scripts.export_to_onnx import _match_detections, _outputs, export_model, main  # noqa: PLC2701
 
 
+def test_export_custom_norm(tmp_path):
+    model = models.RepVGG([1, 1], [4, 8], 1, 1, norm_layer=lambda c: nn.GroupNorm(1, c))
+    export_model(model.eval(), torch.rand(1, 3, 32, 32), tmp_path / "custom.onnx")
+
+
 @torch.no_grad()
 def _calibrate(model, side, momentum=0.99):
     # Fresh running stats can make deep networks almost constant; emulate a training batch.
@@ -164,9 +169,13 @@ def test_onnx_verification_catches_frozen_image(arch, tmp_path):
 
 @pytest.mark.parametrize("arch", ["repvgg_a0", "mobileone_s0"])
 def test_onnx_repeated_export(arch, tmp_path):
+    torch.manual_seed(42)
     model = models.get_model(arch, num_classes=3).eval()
     export_model(model, torch.rand(1, 3, 64, 64), tmp_path / "model.onnx")
+    assert any(isinstance(m, nn.BatchNorm2d) for m in model.modules())
     model.reparametrize()
+    graph = onnx.load(tmp_path / "model.onnx").graph
+    assert sum(n.op_type == "Conv" for n in graph.node) == sum(isinstance(m, nn.Conv2d) for m in model.modules())
     export_model(model, torch.rand(1, 3, 64, 96), tmp_path / "model.onnx")
     export_model(model, torch.rand(1, 3, 64, 64), tmp_path / "model.onnx")
 

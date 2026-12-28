@@ -50,7 +50,7 @@ class LayerScale(nn.Module):
         self.weight = nn.Parameter(scale * torch.ones(chans))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return x * self.weight.reshape(1, -1, *((1,) * (x.ndim - 2)))
+        return x * self.weight.reshape((1, -1) + (1,) * (x.ndim - 2))
 
 
 class Bottlenext(_ResBlock):
@@ -113,6 +113,12 @@ class Bottlenext(_ResBlock):
             None,
         )
 
+    def forward(self, x: Tensor) -> Tensor:
+        # Without oneDNN, channels-last 7x7 depthwise convolutions use a slow CPU fallback.
+        if not torch.backends.mkldnn.is_available() and isinstance(x, Tensor) and x.device.type == "cpu":
+            x = x.contiguous()
+        return super().forward(x)
+
 
 class ConvNeXt(nn.Sequential):
     def __init__(
@@ -150,13 +156,12 @@ class ConvNeXt(nn.Sequential):
         )
 
         block_idx = 0
-        tot_blocks = sum(num_blocks)
+        step = stochastic_depth_prob / max(1, sum(num_blocks) - 1)
         for num_blocks_, planes_, oplanes in zip(num_blocks, planes, [*planes[1:], planes[-1]], strict=True):
             # adjust stochastic depth probability based on the depth of the stage block
-            sd_probs = [stochastic_depth_prob * (block_idx + idx) / (tot_blocks - 1.0) for idx in range(num_blocks_)]
             stage: list[nn.Module] = [
-                Bottlenext(planes_, act_layer, norm_layer, drop_layer, stochastic_depth_prob=sd_prob)
-                for _idx, sd_prob in zip(range(num_blocks_), sd_probs, strict=True)
+                Bottlenext(planes_, act_layer, norm_layer, drop_layer, stochastic_depth_prob=step * idx)
+                for idx in range(block_idx, block_idx + num_blocks_)
             ]
             if planes_ != oplanes:
                 stage.append(

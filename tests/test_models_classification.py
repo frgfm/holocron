@@ -6,7 +6,7 @@ from torch import nn
 from torch.utils.data import DataLoader, TensorDataset
 
 from holocron.models import classification
-from holocron.models.classification.convnext import LayerNorm2d
+from holocron.models.classification.convnext import Bottlenext, LayerNorm2d
 from holocron.models.classification.darknetv2 import DarknetBodyV2
 from holocron.models.classification.darknetv3 import DarknetBodyV3
 from holocron.models.classification.darknetv4 import DarknetBodyV4
@@ -76,44 +76,21 @@ def _test_classification_model(name, num_classes, pretrained):
     loss.backward()
 
 
-def test_repvgg_reparametrize():
+@pytest.mark.parametrize("factory", [classification.repvgg_a0, classification.mobileone_s0])
+def test_reparametrize(factory):
     torch.manual_seed(0)
-    num_classes = 10
-    batch_size = 2
-    x = torch.rand((batch_size, 3, 224, 224))
-    model = classification.repvgg_a0(pretrained=False, num_classes=num_classes).eval()
+    model = factory()
+    with pytest.raises(ValueError, match="eval"):
+        model.reparametrize()
+    x = torch.rand(1, 3, 32, 32)
     with torch.no_grad():
-        out = model(x)
-
-    # Reparametrize
-    model.reparametrize()
-    # Check that there is no longer any Conv1x1 or BatchNorm
-    for mod in model.modules():
-        assert not isinstance(mod, nn.BatchNorm2d)
-        if isinstance(mod, nn.Conv2d):
-            assert mod.weight.data.shape[2:] == (3, 3)
-    # Check that values are still matching
-    with torch.no_grad():
-        torch.testing.assert_close(out, model(x), rtol=1e-4, atol=1e-5)  # logit score, not prob
-
-
-def test_mobileone_reparametrize():
-    torch.manual_seed(0)
-    num_classes = 10
-    batch_size = 2
-    x = torch.rand((batch_size, 3, 224, 224))
-    model = classification.mobileone_s0(pretrained=False, num_classes=num_classes).eval()
-    with torch.no_grad():
-        out = model(x)
-
-    # Reparametrize
-    model.reparametrize()
-    # Check that there is no longer any Conv1x1 or BatchNorm
-    for mod in model.modules():
-        assert not isinstance(mod, nn.BatchNorm2d)
-    # Check that values are still matching
-    with torch.no_grad():
-        torch.testing.assert_close(out, model(x), rtol=1e-4, atol=1e-5)
+        expected = model.eval()(x)
+        model.reparametrize()
+        model.reparametrize()
+        assert not any(isinstance(m, nn.BatchNorm2d) or m.training for m in model.modules())
+        if factory is classification.repvgg_a0:
+            assert all(m.kernel_size == (3, 3) for m in model.modules() if isinstance(m, nn.Conv2d))
+        torch.testing.assert_close(model(x), expected, rtol=1e-4, atol=1e-5)
 
 
 @pytest.mark.parametrize(
@@ -157,6 +134,10 @@ def test_repvit_reparametrize(arch, training_params, deployment_params, dtype, t
     assert all(p.dtype == dtype for p in model.parameters())
     with torch.no_grad():
         torch.testing.assert_close(out, model(x), rtol=1e-4, atol=1e-5)
+
+
+def test_convnext_symbolic_trace():
+    torch.fx.symbolic_trace(Bottlenext(8).eval())
 
 
 def test_repvit_reparametrize_requires_eval():

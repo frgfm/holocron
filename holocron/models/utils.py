@@ -163,8 +163,8 @@ def fuse_conv_bn(conv: nn.Conv2d, bn: nn.BatchNorm2d) -> tuple[torch.Tensor, tor
     """Fuse convolution and batch normalization layers into a convolution with bias.
 
     from torch import nn
-    from holocron.utils import fuse_conv_bn
-    fuse_conv_bn(nn.Conv2d(3, 32, 3), nn.Batchnorm2d(32))
+    from holocron.models.utils import fuse_conv_bn
+    fuse_conv_bn(nn.Conv2d(3, 32, 3), nn.BatchNorm2d(32))
 
     Args:
         conv: the convolutional layer
@@ -176,21 +176,62 @@ def fuse_conv_bn(conv: nn.Conv2d, bn: nn.BatchNorm2d) -> tuple[torch.Tensor, tor
     Raises:
         AssertionError: if the number of output channels is not the same for both `conv` and `bn`
     """
-    # Check compatibility of both layers
-    if bn.bias.data.shape[0] != conv.weight.data.shape[0]:
+    if bn.num_features != conv.out_channels:
         raise AssertionError("expected same number of output channels for both `conv` and `bn`")
+    kernel, bias = nn.utils.fusion.fuse_conv_bn_weights(
+        conv.weight, conv.bias, bn.running_mean, bn.running_var, bn.eps, bn.weight, bn.bias
+    )
+    return kernel.detach(), bias.detach()
 
-    scale_factor = bn.weight.data / torch.sqrt(bn.running_var + bn.eps)  # type: ignore[operator, arg-type]
 
-    # Compute the new bias
-    fused_bias = bn.bias.data - scale_factor * bn.running_mean
-    if conv.bias is not None:
-        logger.warning("convolution layers placed before batch normalization should not have a bias.")
-        fused_bias += scale_factor * conv.bias.data
-    # Scale the kernel
-    fused_kernel = scale_factor.view(-1, 1, 1, 1) * conv.weight.data
+def _check_eval(model: nn.Module) -> None:
+    if model.training or any(m.training for m in model.modules() if isinstance(m, (nn.BatchNorm1d, nn.BatchNorm2d))):
+        raise ValueError("call eval() before reparametrizing")
 
-    return fused_kernel, fused_bias
+
+def _can_fold(model: nn.Module) -> bool:
+    # Custom normalization may depend on the input even in evaluation mode.
+    if not isinstance(model, (models.MobileOne, models.RepVGG, models.RepViT)):
+        return False
+    for block in model.modules():
+        if isinstance(block, _RepBranches):
+            for branch in block:
+                norm = branch[1] if isinstance(branch, nn.Sequential) and len(branch) == 2 else branch
+                if not isinstance(norm, nn.BatchNorm2d) or not norm.affine or not norm.track_running_stats:
+                    return False
+    return True
+
+
+class _RepBranches(nn.ModuleList):
+    """Sum parallel convolutions and an optional normalized identity."""
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return sum(branch(x) for branch in self)
+
+    @torch.no_grad()
+    def reparametrize(self) -> nn.Conv2d:
+        """Fold the branches into the largest convolution.
+
+        Returns:
+            Equivalent evaluation convolution.
+        """
+        main = max((b for b in self if isinstance(b, nn.Sequential)), key=lambda b: b[0].kernel_size)
+        conv = nn.utils.fuse_conv_bn_eval(*main)
+        center = conv.kernel_size[0] // 2
+        for branch in self:
+            if branch is main:
+                continue
+            if isinstance(branch, nn.Sequential):
+                kernel, bias = fuse_conv_bn(*branch)
+                view = conv.weight if kernel.shape == conv.weight.shape else conv.weight[..., 1:2, 1:2]
+                view.add_(kernel)
+                conv.bias.add_(bias)
+            else:
+                scale = branch.weight / (branch.running_var + branch.eps).sqrt()
+                kernel = conv.weight[..., center, center]
+                (kernel.diagonal() if conv.groups == 1 else kernel[:, 0]).add_(scale)
+                conv.bias.add_(branch.bias - scale * branch.running_mean)
+        return conv
 
 
 def model_from_hf_hub(repo_id: str, **kwargs: Any) -> nn.Module:

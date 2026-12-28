@@ -11,6 +11,7 @@ from enum import Enum
 from math import ceil
 from typing import Any
 
+import torch
 from torch import Tensor, nn
 
 from holocron.nn import GlobalAvgPool2d, init
@@ -138,7 +139,10 @@ class ReXBlock(nn.Module):
     def forward(self, x: Tensor) -> Tensor:
         out = self.conv(x)
         if self.use_shortcut:
-            out[:, : self.in_channels] += x
+            # Slice assignment exports a pair of full-size ScatterND operations.
+            if torch.jit.is_tracing() or torch.onnx.is_in_onnx_export():
+                return torch.cat((out[:, : self.in_channels] + x, out[:, self.in_channels :]), 1)
+            out[:, : self.in_channels].add_(x)
 
         return out
 

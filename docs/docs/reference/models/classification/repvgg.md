@@ -1,6 +1,6 @@
 # RepVGG
 
-The ResNet model is based on the ["RepVGG: Making VGG-style ConvNets Great Again"](https://arxiv.org/pdf/2101.03697.pdf) paper.
+RepVGG is based on the ["RepVGG: Making VGG-style ConvNets Great Again"](https://arxiv.org/pdf/2101.03697.pdf) paper.
 
 ## Architecture overview
 
@@ -16,6 +16,8 @@ The key takeaways from the paper are the following:
 
 
 ## Model builders
+
+Holocron counts the stride-2 block separately in each stage. Use Holocron weights for this layout.
 
 The following model builders can be used to instantiate a RepVGG model, with or
 without pre-trained weights. All the model builders internally rely on the

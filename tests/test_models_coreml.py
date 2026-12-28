@@ -207,12 +207,28 @@ def test_coreml_rejects_wrong_runtime(precision, coreml, monkeypatch, tmp_path):
     assert not list(tmp_path.iterdir())
 
 
+def test_coreml_folds_before_fp16_conversion(coreml, tmp_path):
+    model = models.RepVGG([1, 1], [4, 8], 1, 1).eval()
+    with pytest.warns(UserWarning, match="inference was not checked"):
+        path = export_coreml(model, torch.rand(1, 3, 32, 32), tmp_path / "m.mlpackage", precision="fp16", verify=False)
+    spec = coreml.utils.load_spec(str(path))
+    block = next(iter(spec.mlProgram.functions["main"].block_specializations.values()))
+    assert sum(op.type == "conv" for op in block.operations) == 4
+
+
 @pytest.mark.parametrize("actual", [[[1.0, 1.001]], [[1.1, 1.0]], [[float("inf"), 0.0]]])
 def test_coreml_fp16_rejects_invalid_prediction(actual):
     expected = torch.tensor([[1.001, 1.0]])
-    _check_prediction(torch.tensor([[1.002, 1.0]]), expected, "FP16", 0, fp16=True)
+    for folded in (False, True):
+        with pytest.raises(RuntimeError, match="FP16 verification"):
+            _check_prediction(torch.tensor(actual), expected, "FP16", 0, fp16=True, folded=folded)
+
+
+def test_coreml_fp16_folded_tolerance():
+    logits, expected = torch.tensor([[0.03, 0.0]]), torch.zeros(1, 2)
+    _check_prediction(logits, expected, "FP16", 0, fp16=True, folded=True)
     with pytest.raises(RuntimeError, match="FP16 verification"):
-        _check_prediction(torch.tensor(actual), expected, "FP16", 0, fp16=True)
+        _check_prediction(logits, expected, "FP16", 0, fp16=True)
 
 
 @pytest.mark.parametrize("options", [{"precision": "int8"}, {"compute_units": "neural_engine"}])
