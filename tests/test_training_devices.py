@@ -178,6 +178,22 @@ def test_mixup_loader_works_with_spawn():
     assert not loader.pin_memory
 
 
+def test_classifier_transfer(monkeypatch):
+    from references.classification import train  # noqa: PLC0415
+
+    monkeypatch.setattr("holocron.models.utils.load_pretrained_params", lambda *_args, **_kwargs: None)
+    args = Namespace(arch="rexnet1_0x", test_only=False)
+    with torch.device("meta"):
+        model = train._classifier(args, train.IMAGENETTE.classes)
+        assert model.default_cfg.meta.categories == train.IMAGENETTE.classes
+        assert train._classifier(args, ["a", "b"]).head[-1].out_features == 2
+        args.test_only = True
+        with pytest.raises(ValueError, match="classes"):
+            train._classifier(args, [str(i) for i in range(1000)])
+        with pytest.raises(ValueError, match="classes"):
+            train._classifier(args, ["a", "b"])
+
+
 def test_reference_optimizer_options():
     model = nn.Linear(1, 1)
     args = Namespace(opt="adan", lr=0.001, weight_decay=0)

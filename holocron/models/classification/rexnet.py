@@ -240,9 +240,14 @@ def _rexnet(
     depth_mult: float,
     **kwargs: Any,
 ) -> ReXNet:
-    # Build the model
-    model = ReXNet(width_mult, depth_mult, **kwargs)
-    return _configure_model(model, checkpoint, progress=progress)
+    outputs = len(checkpoint.meta.categories) if checkpoint else kwargs.get("num_classes", 1000)
+    classes = kwargs.pop("num_classes", outputs)
+    model = ReXNet(width_mult, depth_mult, num_classes=outputs, **kwargs)
+    _configure_model(model, checkpoint, progress=progress)
+    if classes != outputs:
+        head = model[-1]
+        head[1] = nn.Linear(head[1].in_features, classes)
+    return model
 
 
 class ReXNet1_0x_Checkpoint(Enum):

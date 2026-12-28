@@ -5,6 +5,7 @@
 
 """Training script for image classification"""
 
+import hashlib
 import logging
 import math
 import time
@@ -13,6 +14,7 @@ from pathlib import Path
 
 import numpy as np
 import torch
+import torchvision
 from torch import nn
 from torch.utils.data._utils.collate import default_collate
 from torchvision.datasets import CIFAR10, CIFAR100, ImageFolder
@@ -20,7 +22,7 @@ from torchvision.transforms import v2 as T
 from torchvision.transforms.v2.functional import InterpolationMode, to_pil_image
 
 from holocron.experiments import evaluation_transform
-from holocron.models import get_model
+from holocron.models import get_model, get_model_info, list_checkpoints, presets
 from holocron.models.presets import CIFAR10 as CIF10
 from holocron.models.presets import IMAGENETTE
 from holocron.trainer import ClassificationTrainer
@@ -118,6 +120,37 @@ def main(args):
     return _train(args)
 
 
+def _classifier(args, classes):
+    if not get_model_info(args.arch).pretrained:
+        raise ValueError(f"No pretrained weights available for {args.arch}")
+    if classes == sorted(torchvision.datasets.Imagenette._WNID_TO_CLASS):
+        classes = IMAGENETTE.classes
+    elif len(classes) == 1000:
+        # SHA256 of timm/data/_info/imagenet_synsets.txt, including the final newline.
+        digest = hashlib.sha256(("\n".join(classes) + "\n").encode()).hexdigest()
+        if digest == "70002b0ff5de60a3a17a82dbfcff291931f96225ddf941ad2e182fc39e183d15":
+            classes = presets.IMAGENET.classes
+    match = next((c for c in list_checkpoints(args.arch) if c.meta.categories == classes), None)
+    model = get_model(args.arch, pretrained=True, checkpoint=match)
+    if match or (isinstance(model.default_cfg, dict) and model.default_cfg["classes"] == classes):
+        return model
+    if args.test_only:
+        raise ValueError("pretrained classes differ from validation classes")
+    # Replace the projection even for equal-sized but unrelated label sets.
+    name = "classifier" if hasattr(model, "classifier") else "head"
+    head = model.get_submodule(name)
+    if isinstance(head, nn.Sequential):
+        name += f".{len(head) - 1}"
+        head = head[-1]
+    model.set_submodule(
+        name,
+        nn.Conv2d(head.in_channels, len(classes), 1)
+        if isinstance(head, nn.Conv2d)
+        else nn.Linear(head.in_features, len(classes)),
+    )
+    return model
+
+
 def _train(args, on_epoch_end=None, on_setup=None, *, model=None):
     print(args)
 
@@ -207,6 +240,8 @@ def _train(args, on_epoch_end=None, on_setup=None, *, model=None):
                 T.Compose([T.PILToTensor(), T.ConvertImageDtype(torch.float32), normalize]),
                 download=True,
             )
+        if train_loader is not None and train_set.class_to_idx != val_set.class_to_idx:
+            raise ValueError("training and validation classes must match in order")
         num_classes = len(val_set.classes)
 
         val_loader = create_loader(val_set, args, training=False, worker_init_fn=worker_init_fn)
@@ -216,7 +251,11 @@ def _train(args, on_epoch_end=None, on_setup=None, *, model=None):
         print(f"Validation set loaded in {time.time() - st:.2f}s ({len(val_set)} samples in {len(val_loader)} batches)")
 
     if model is None:
-        model = get_model(args.arch, pretrained=args.pretrained, num_classes=num_classes)
+        model = (
+            _classifier(args, (val_set if val_loader is not None else train_set).classes)
+            if args.pretrained and not args.resume
+            else get_model(args.arch, num_classes=num_classes)
+        )
 
     criterion = nn.CrossEntropyLoss(label_smoothing=args.label_smoothing)
 
