@@ -111,7 +111,10 @@ def diou_loss(boxes1: Tensor, boxes2: Tensor) -> Tensor:
 
 
 def _upcast(boxes: Tensor) -> Tensor:
-    return boxes if boxes.dtype in {torch.float32, torch.float64} else boxes.float()
+    if boxes.dtype in {torch.float32, torch.float64}:
+        return boxes
+    wide = boxes.dtype in {torch.int32, torch.int64} and boxes.device.type != "mps"
+    return boxes.double() if wide else boxes.float()
 
 
 def aspect_ratio(boxes: Tensor) -> Tensor:
@@ -123,6 +126,7 @@ def aspect_ratio(boxes: Tensor) -> Tensor:
     Returns:
         aspect ratio of shape [N]
     """
+    boxes = _upcast(boxes)
     w, h = (boxes[..., 2:] - boxes[..., :2]).unbind(-1)
     return torch.atan2(w, h.masked_fill((w == 0) & (h == 0), 1))
 

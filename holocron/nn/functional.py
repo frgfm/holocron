@@ -527,13 +527,19 @@ def dice_loss(
         Weighted mean Dice loss.
 
     Raises:
-        ValueError: if shapes differ, lack spatial dimensions, or gamma or eps is non-positive
+        ValueError: if map or weight shapes are invalid, or gamma or eps is non-positive
     """
     if x.ndim < 3 or x.shape != target.shape:
         raise ValueError("expected matching probability maps of shape (N, K, ...)")
     if gamma <= 0 or eps <= 0:
         raise ValueError("gamma and eps must be positive")
-    x, target = [t.float() if t.dtype in {torch.float16, torch.bfloat16} else t for t in (x, target)]
+    _check_weight(x, weight)
+    probs = _accumulate(x)
+    if x.dtype == torch.float16 and probs.requires_grad:
+        # Saturate only Dice's gradient before the cast back to half.
+        limit = torch.finfo(x.dtype).max
+        probs.register_hook(lambda grad: grad.clamp(-limit, limit))
+    x, target = probs, _accumulate(target)
     dims = (0, *range(2, x.ndim))
     inter = (x * target).sum(dims)
     pred, truth = x.sum(dims), target.sum(dims)
