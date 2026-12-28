@@ -16,7 +16,7 @@ from torchvision.models import get_model, get_model_weights
 from tqdm.auto import tqdm
 
 from holocron import trainer
-from holocron.nn import GlobalAvgPool2d
+from holocron.nn import GlobalAvgPool2d, MutualChannelLoss, PolyLoss
 from holocron.trainer.detection import assign_iou
 from references._common import run_training  # noqa: PLC2701
 
@@ -536,7 +536,9 @@ def test_top_losses_restore_reduction_after_error(monkeypatch):
 def test_top_loss_confidence_matches_selected_samples(monkeypatch):
     logits = torch.zeros(16, 3)
     logits[:, 1] = torch.arange(16)
-    loader = DataLoader(TensorDataset(logits.view(16, 3, 1, 1), torch.zeros(16, dtype=torch.long)), batch_size=16)
+    labels = torch.zeros(16, dtype=torch.long)
+    labels[:8] = -100
+    loader = DataLoader(TensorDataset(logits.view(16, 3, 1, 1), labels), batch_size=16)
     model = nn.Sequential(nn.Flatten(), nn.Linear(3, 3, bias=False))
     with torch.no_grad():
         model[1].weight.copy_(torch.eye(3))
@@ -544,7 +546,7 @@ def test_top_loss_confidence_matches_selected_samples(monkeypatch):
         model, loader, loader, nn.CrossEntropyLoss(), torch.optim.SGD(model.parameters(), lr=0.01)
     )
     monkeypatch.setattr(plt, "show", lambda **_kwargs: None)
-    learner.plot_top_losses((0, 0, 0), (1, 1, 1), ["A", "B", "C"], num_samples=8)
+    learner.plot_top_losses((0, 0, 0), (1, 1, 1), ["A", "B", "C"], num_samples=10)
     figure = plt.gcf()
     expected = logits.softmax(1).max(1).values[-8:].flip(0)
     assert all(f"({prob:.1%})" in axis.get_title() for prob, axis in zip(expected, figure.axes, strict=True))
@@ -562,6 +564,49 @@ def test_classification_trainer_few_classes():
     learner = trainer.ClassificationTrainer(model, train_loader, train_loader, criterion, optimizer)
     # Fewer than 5 classes
     assert learner.evaluate()["acc5"] == 0
+
+
+@pytest.mark.parametrize(
+    ("width", "criterion"),
+    [
+        (1, nn.BCEWithLogitsLoss()),
+        (2, nn.CrossEntropyLoss(weight=torch.tensor([1.0, 0.0]), label_smoothing=0.1)),
+        (2, nn.CrossEntropyLoss(weight=torch.zeros(2), reduction="sum")),
+        (4, MutualChannelLoss(weight=[1.0, 3.0]).eval()),
+        (2, PolyLoss(ignore_index=0)),
+    ],
+)
+def test_validation_partial_batch(width, criterion):
+    cls = trainer.BinaryClassificationTrainer if width == 1 else trainer.ClassificationTrainer
+    model = nn.Linear(1, width, bias=False)
+    with torch.no_grad():
+        model.weight.copy_(torch.arange(1, width + 1)[:, None])
+    learner = cls(model, None, None, criterion, torch.optim.SGD(model.parameters()))
+    x = torch.arange(3.0).view(-1, 1)
+    y = torch.tensor([[1.0], [1.0], [0.0]]) if width == 1 else torch.tensor([1, -100, 0])
+    if isinstance(criterion, PolyLoss):
+        y = torch.tensor([[0.7, 0.3], [0.2, 0.8], [0.8, 0.2]])
+    expected = criterion(model(x), y).item()
+    for size in (1, 2, 3):
+        learner.val_loader = DataLoader(TensorDataset(x, y), batch_size=size)
+        assert learner.evaluate()["val_loss"] == pytest.approx(expected)
+
+
+def test_composite_criterion():
+    class Composite(nn.Module):
+        def forward(self, x, y):
+            return self.criterion(x, y) + 1
+
+    loss = Composite()
+    loss.criterion = nn.CrossEntropyLoss().eval()
+    x, y = torch.ones(3, 1), torch.zeros(3, dtype=torch.long)
+    model = nn.Linear(1, 2)
+    learner = trainer.ClassificationTrainer(model, None, [(x, y)], loss, torch.optim.SGD(model.parameters()))
+    assert learner.evaluate()["val_loss"] == pytest.approx(loss(model(x), y).item())
+    assert loss.training
+    assert not loss.criterion.training
+    with pytest.raises(ValueError, match="reduction"):
+        learner.plot_top_losses((0,), (1,), ["A", "B"])
 
 
 def test_classification_validation_rejects_partial_nonfinite_loss():

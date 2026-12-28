@@ -65,12 +65,22 @@ def test_focal_loss():
         (1 - 1 / num_classes) * F.focal_loss(x, target, gamma=0), F.focal_loss(x, target, gamma=1), atol=1e-5
     )
 
+    x = torch.tensor([[100.0, 0.0]], requires_grad=True)
+    F.focal_loss(x, torch.zeros(1, dtype=torch.long), gamma=0.5).backward()
+    assert torch.isfinite(x.grad).all()
     assert repr(nn.FocalLoss()) == "FocalLoss(gamma=2.0, reduction='mean')"
 
 
+@pytest.mark.parametrize("loss", [F.focal_loss, F.poly_loss])
+def test_invalid_class_weights(loss):
+    with pytest.raises(ValueError):
+        loss(torch.ones(3, 2), torch.zeros(3, dtype=torch.long), weight=torch.ones(2, 1))
+
+
+@pytest.mark.parametrize("criterion", [nn.FocalLoss(gamma=0), nn.PolyLoss(eps=0)])
 @pytest.mark.parametrize("ignore_index", [255, -100, 0])
 @pytest.mark.parametrize("reduction", ["none", "sum", "mean"])
-def test_focal_loss_ignored_segmentation_pixels(ignore_index, reduction):
+def test_ignored_segmentation_pixels(criterion, ignore_index, reduction):
     logits = torch.randn(2, 3, 4, 5, requires_grad=True)
     target = torch.ones(2, 4, 5, dtype=torch.long)
     target[:, 0] = ignore_index
@@ -78,7 +88,8 @@ def test_focal_loss_ignored_segmentation_pixels(ignore_index, reduction):
     target = target.transpose(-1, -2)
     logits = logits.transpose(-1, -2)
     logits.retain_grad()
-    loss = F.focal_loss(logits, target, ignore_index=ignore_index, gamma=0, reduction=reduction)
+    criterion.ignore_index, criterion.reduction = ignore_index, reduction
+    loss = criterion(logits, target)
     expected = cross_entropy(logits, target, ignore_index=ignore_index, reduction=reduction)
     assert torch.allclose(loss, expected)
     loss.sum().backward()
@@ -166,33 +177,26 @@ def test_mc_loss():
 
 
 def test_cb_loss():
-    num_batches = 2
-    num_classes = 4
-    x = torch.rand(num_batches, num_classes, 20, 20)
-    beta = 0.99
-    num_samples = 10 * torch.ones(num_classes, dtype=torch.long)
-
-    # Identical target
-    target = (num_classes * torch.rand(num_batches, 20, 20)).to(torch.long)
-    base_criterion = CrossEntropyLoss()
-    base_loss = base_criterion(x, target)
-    criterion = nn.ClassBalancedWrapper(base_criterion, num_samples, beta=beta)
-
-    assert isinstance(criterion.criterion, CrossEntropyLoss)
-    assert criterion.criterion.weight is not None
-
-    # Value tests
-    loss_value = criterion(x, target)
-    assert loss_value.shape == base_loss.shape
-    # assert torch.allclose(criterion(x, target), (1 - beta) / (1 - beta ** num_samples[0]) * base_loss, atol=1e-5)
-    # With pre-existing weights
-    base_criterion = CrossEntropyLoss(weight=torch.ones(num_classes, dtype=torch.float32))
-    base_weights = base_criterion.weight.clone()
-    criterion = nn.ClassBalancedWrapper(base_criterion, num_samples, beta=beta)
-    assert not torch.equal(base_weights, criterion.criterion.weight)
-    # assert torch.allclose(criterion(x, target), (1 - beta) / (1 - beta ** num_samples[0]) * base_loss, atol=1e-5)
-
+    counts = torch.tensor([1, 2])
+    base = CrossEntropyLoss(weight=torch.ones(2))
+    criterion = nn.ClassBalancedWrapper(base, counts)
     assert repr(criterion) == "ClassBalancedWrapper(CrossEntropyLoss(), beta=0.99)"
+    assert torch.equal(base.weight, torch.ones(2))
+    logits, labels = torch.randn(2, 2), torch.arange(2)
+    torch.testing.assert_close(criterion(logits, labels), cross_entropy(logits, labels, torch.tensor([1, 1 / 1.99])))
+    double = nn.ClassBalancedWrapper(base.double(), counts)
+    torch.testing.assert_close(
+        double.criterion.weight, torch.tensor([1, 1 / 1.99], dtype=torch.double), atol=1e-14, rtol=0
+    )
+    with pytest.raises(ValueError):
+        nn.ClassBalancedWrapper(base, counts[:1])
+    half = nn.ClassBalancedWrapper(base.half(), counts, beta=1 - 2e-7)
+    torch.testing.assert_close(half.criterion.weight, torch.tensor([1, 0.5], dtype=torch.float16))
+    for weight in (None, torch.ones(2, dtype=torch.long)):
+        wrapped = nn.ClassBalancedWrapper(nn.FocalLoss(weight=weight), counts, beta=0.5)
+        torch.testing.assert_close(wrapped.state_dict()["criterion.weight"], torch.tensor([1.0, 2 / 3]))
+    with pytest.raises(ValueError):
+        nn.ClassBalancedWrapper(base, labels)
 
 
 @pytest.mark.parametrize("reduction", ["none", "sum", "mean"])
@@ -279,6 +283,13 @@ def test_poly_loss():
 
     x = torch.rand((num_batches, num_classes, 20, 20), requires_grad=True)
     target = (num_classes * torch.rand(num_batches, 20, 20)).to(torch.long)
+
+    mix = torch.zeros_like(x)
+    mix[:, :2] = 0.5
+    criterion = nn.PolyLoss(weight=[1, 2, 3, 4])
+    expected = sum(criterion(x, torch.full_like(target, i)) for i in (0, 1)) / 2
+    torch.testing.assert_close(criterion(x, mix), expected)
+    assert criterion(x, torch.full_like(target, -100)) == 0
 
     # Backprop
     out = F.poly_loss(x, target)
