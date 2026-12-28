@@ -108,6 +108,19 @@ def test_detection_target_device(device, trainer_cls):
     torch.testing.assert_close(learner.to_cuda(images, targets), (images, targets))
 
 
+def test_batch_normalization():
+    from references.classification import train  # noqa: PLC0415
+
+    pixels = torch.arange(256, dtype=torch.uint8).view(2, 1, 8, 16)
+    normalize = train.T.Normalize([0.4], [0.2], inplace=True)
+    loader = train._TrainLoader(
+        TensorDataset(pixels, torch.arange(2)), batch_size=2, normalize=normalize, mixup=None, device="cpu"
+    )
+    images, _ = next(iter(loader))
+    expected = torch.stack([normalize(train.T.ConvertImageDtype(torch.float32)(x)) for x in pixels])
+    torch.testing.assert_close(images, expected, rtol=0, atol=0)
+
+
 def test_device_selection_and_legacy_cuda_indices(monkeypatch):
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "device_count", lambda: 2)
@@ -266,7 +279,9 @@ def test_benchmark_cli_writes_real_results_and_rejects_overwrite(tmp_path, monke
     original_loader = train.create_loader
 
     def checked_loader(dataset, *args, **kwargs):
-        normalize = next(op for op in dataset.transform.transforms if isinstance(op, train.T.Compose))
+        normalize = kwargs.get("normalize") or next(
+            op for op in dataset.transform.transforms if isinstance(op, train.T.Compose)
+        )
         image = torch.arange(192, dtype=torch.float32).reshape(8, 8, 3).permute(2, 0, 1) / 255
         # Only deserialize the transform created by this test.
         actual = pickle.loads(pickle.dumps(normalize))(image)  # noqa: S301 # nosec B301

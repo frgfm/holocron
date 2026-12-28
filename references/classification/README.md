@@ -23,6 +23,8 @@ Use `--pretrained` for transfer. Matching weights keep their classifier. New cla
 uv run --project ../.. --no-sync python train.py imagenette2-320/ --arch darknet53 --lr 5e-3 -b 32 -j 16 --epochs 40 --opt adamp --sched onecycle
 ```
 
+For limited RAM, `-j 0` disables workers. Without random erasing, workers queue bytes and normalization runs once per batch. MixUp now samples in the main process instead of loader workers. CUDA also draws permutations on the GPU. Both changes can alter seeded batches.
+
 ## Synthetic character classification
 
 From the repository root, prepare the checksum-verified starter fonts once:

@@ -28,6 +28,8 @@ def test_mixup():
     # Generate all dependencies
     mix = utils.data.Mixup(num_classes, alpha=0.2)
     img, target = torch.rand((batch_size, *shape)), torch.arange(num_classes)[:batch_size]
+    with pytest.raises(ValueError, match="batch"):
+        mix(img.clone(), target[:-1])
     mix_img, mix_target = mix(img.clone(), target.clone())
     assert img.shape == (batch_size, *shape)
     assert not torch.equal(img, mix_img)

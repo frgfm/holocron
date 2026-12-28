@@ -3,11 +3,9 @@
 # This program is licensed under the Apache License 2.0.
 # See LICENSE or go to <https://www.apache.org/licenses/LICENSE-2.0> for full license details.
 
-
 import torch
 from torch import Tensor
 from torch.distributions.beta import Beta
-from torch.nn.functional import one_hot
 from torch.utils.data import default_collate
 
 __all__ = ["Mixup"]
@@ -16,6 +14,9 @@ __all__ = ["Mixup"]
 class Mixup(torch.nn.Module):
     """Implements a batch collate function with MixUp strategy from
     ["mixup: Beyond Empirical Risk Minimization"](https://arxiv.org/pdf/1710.09412.pdf).
+
+    Mixing updates floating-point inputs and already encoded targets in place.
+    The permutation uses the input device's random generator.
 
     Example:
         ```python
@@ -33,36 +34,28 @@ class Mixup(torch.nn.Module):
     def __init__(self, num_classes: int, alpha: float = 0.2) -> None:
         super().__init__()
         self.num_classes: int = num_classes
-        if alpha < 0:
-            raise ValueError("`alpha` only takes positive values")
-        self.alpha: float = alpha
+        if not 0 <= alpha < float("inf"):
+            raise ValueError("`alpha` must be finite and non-negative")
+        self.alpha = alpha
 
     def forward(self, inputs: Tensor, targets: Tensor) -> tuple[Tensor, Tensor]:  # noqa: D102
-        # Convert target to one-hot
-        if targets.ndim == 1:
-            # (N,) --> (N, C)
-            if self.num_classes > 1:
-                targets = one_hot(targets, num_classes=self.num_classes)
-            elif self.num_classes == 1:
-                targets = targets.unsqueeze(1)
-        targets = targets.to(dtype=inputs.dtype)
-
-        # Sample lambda
-        if self.alpha == 0:
-            return inputs, targets
-        lam = Beta(self.alpha, self.alpha).sample()
-
-        # Mix batch indices
-        batch_size = inputs.size()[0]
-        index = torch.randperm(batch_size)
-
-        # Create the new input and targets
-        mixed_input, mixed_target = inputs[index, :], targets[index]
-        mixed_input.mul_(1 - lam)
-        inputs.mul_(lam).add_(mixed_input)
-        mixed_target.mul_(1 - lam)
-        targets.mul_(lam).add_(mixed_target)
-
+        if len(inputs) != len(targets):
+            raise ValueError("input and target batch sizes must match")
+        if targets.ndim == 1 and self.num_classes > 1:
+            targets = inputs.new_zeros((len(inputs), self.num_classes)).scatter_(
+                1, targets[:, None].to(inputs.device), 1
+            )
+        else:
+            targets = targets.to(inputs)
+            if targets.ndim == 1:
+                targets = targets[:, None]
+        if self.alpha:
+            lam = Beta(self.alpha, self.alpha, validate_args=False).sample()
+            index = torch.randperm(len(inputs), device=inputs.device)
+            other = inputs.index_select(0, index).mul_(1 - lam)
+            inputs.mul_(lam).add_(other)
+            other = targets.index_select(0, index).mul_(1 - lam)
+            targets.mul_(lam).add_(other)
         return inputs, targets
 
     def collate(self, batch: list[tuple[Tensor, int]]) -> tuple[Tensor, Tensor]:
