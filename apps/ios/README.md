@@ -20,26 +20,24 @@ For a simulator, choose an iPhone destination and press **⌘R**. For a physical
 
 ## Scan text
 
-Choose **Holocron → Try mixed directions** to inspect upright, vertical, upside-down and mirrored print. **Text** keeps the line angles and makes mirrored words readable.
+Tap **Photos** to read a library image immediately, even when Live is on. For the camera, tap to focus and choose when to read.
 
-Allow camera access. In any mode, tap the part of the page you want to focus on. A prune square marks the target. The camera also adjusts exposure there when supported. Switch modes above the shutter.
+- **Capture** starts selected. Press the shutter for a still. As with Photos, the reader corrects small tilts and scans once.
+- **Live** highlights lines as you aim. The caption follows the center of the frame. Tap **Pause** to review the last analyzed frame. **Camera** resumes Live.
 
-- **Photo** opens by default. Press the shutter to capture a still, correct small tilts and run OCR once. Use it for fine print.
-- **Receipt** reads a till slip from the shutter or Photos. Try **Holocron → Try a receipt**.
-- **Live** highlights recognized lines as you aim. The caption shows the line nearest the center. Tap **Pause** to review and copy the last analyzed frame. **Camera** resumes Live.
-- **Field** reads the center strip up to 15 times a second. Pause to level the text and edit it.
+On **Page**, tap a line to copy it. For a small label, tap **Select area** and drag around it. The reader adapts to the crop and lets you edit the result. **Whole image** restores the page. **Text** keeps the layout and line angles until you edit the text.
 
-**Photos** reads an existing image. **Pages** opens the system document scanner for page correction and multipage capture. Use the arrows to read each page.
-
-On **Page**, select a line or drag with **Select area** to read a crop. **Whole image** restores the page. **Text** shows the layout until you edit a field, then shows the corrected copy. **Camera** discards the scan.
+Try **Holocron → Try mixed directions** for mirrored and rotated print. On supported devices, **Holocron → Scan multiple pages** opens the system document camera.
 
 Copy stays local. **Page options → Copy across devices** shares only text via Handoff for two minutes.
 
-All modes check for faint or reversed print before detecting lines. If grayscale loses contrast, OCR can use a single color channel. The app adjusts only the copy it reads. Glare and very low contrast can still hide characters.
+The reader checks for faint or reversed print. If grayscale loses contrast, it can use a single color channel. The app adjusts only the copy it reads.
 
 ### Check a receipt
 
-Receipt mode reads each row from left to right so a price stays beside its item. If the slip shows a rounding adjustment, check the final amount. Tap a value to edit it or its image to see the source line on **Page**. Choose between competing totals and confirm flagged digits. **Copy expense** requires all three fields and copies one tab-separated row. Always check the amount. To retry any scan, use **Page options → Read as receipt**.
+Try **Holocron → Try a receipt**. The **Receipt** tab appears when the reader recognizes a slip or finds a date and a labeled amount. Tap a field to edit it or its image to see the source line. Confirm flagged digits and check the final total. **Copy expense** copies the merchant, date and total as a tab-separated row.
+
+With an [automatic receipt model](../../references/recognition/COMPACT.md#automatic-receipts), the reader can select thermal print corrections and group prices with their items. If the tab is missing, choose **Page options → Extract expense** to retry once. If a regular page is mistaken for a receipt, **Read full page** retries the original image without receipt processing. Stills can trim white scanner margins. Live keeps the full frame so highlights stay aligned.
 
 ### Barcodes and QR codes
 
@@ -47,7 +45,7 @@ Tap **Holocron → Try barcodes and QR**, choose a photo or freeze a live frame.
 
 **Read code** asks Apple Vision to decode that crop on device. The example contains `LOT-FG8VCVG4X` and `9359076466588`. The app lets you copy a value only when all readable matches agree. It never opens links. Unreadable codes stay outlined.
 
-Except in Field, a miss on images up to 768 pixels triggers a 320-pixel retry. Nearby codes can share an outline.
+A miss on a full image up to 768 pixels triggers a 320-pixel retry. Nearby codes can share an outline.
 
 ### Timing and layout
 
@@ -57,7 +55,7 @@ Live accepts at most five frames per second, skipping frames while the model is 
 
 The app uses CPU. In an earlier mixed-direction build, 22 stored images on an iPhone 13 mini took a median 116 ms on CPU, 113 ms with the Neural Engine allowed and 139 ms with the GPU allowed. Transcripts matched across settings.
 
-In the iOS simulator, **Photos** loads a picture into the viewfinder. **Photo** waits for the shutter. **Live** automatically reads the loaded frame once. **Clear** removes it. Continuous capture, focus, the flashlight and the document scanner require a physical device.
+In the simulator, a sample receipt stands in for the camera. Tap the viewfinder to change the simulated frame. Live reads that frame once. Photos works as on the phone. Continuous capture, focus, the flashlight and the document scanner require a physical device.
 
 ## Export another checkpoint
 
@@ -69,11 +67,11 @@ uv sync --locked --group ocr --extra coreml --inexact
   checkpoints/ocr/mixed/model/ocr.pth checkpoints/ocr/mixed/coreml
 ```
 
-The default model supports Field and [thermal receipts](../../references/recognition/COMPACT.md#thermal-receipts). [Format 6](../../references/recognition/COMPACT.md#fields-and-plates) adds graphics and single-row plates. Clean the build folder when switching formats.
+The default model supports crops and [thermal receipts](../../references/recognition/COMPACT.md#thermal-receipts). [Format 6](../../references/recognition/COMPACT.md#fields-and-plates) adds graphics and single-row plates. Clean the build folder when switching formats.
 
 ## Model interface
 
-The models are [flexible-shape ML Programs](https://apple.github.io/coremltools/docs-guides/source/flexible-inputs.html). Convolutions use FP16 computation with 8-bit compressed weights on eligible layers. Layout uses FP32. Inputs and outputs use Float32 except for the reader lengths.
+One checkpoint supplies the Core ML programs. The app loads them on the first scan and reuses them across Photos, Capture and Live. The reader accepts a profile input to apply learned corrections for different kinds of print. The optional router classifies thumbnails. Layout and the router use FP32. The larger convolutional networks use FP16 with 8-bit compressed weights on eligible layers. Inputs and outputs use Float32 except for the reader lengths.
 
 The reader's batch normalization is folded into the exported convolutions. Padding to multiples of eight lets the detector combine matching feature maps directly. Each of the four overlapping bands has a separate Core ML instance, all loaded from the same package. The app joins the bands before finding connected lines and codes, processes independent crops and batches concurrently, and restores the original indices before predicting reading order.
 
@@ -83,10 +81,11 @@ The reader's batch normalization is folded into the exported convolutions. Paddi
 | direction | `images` [B,1,16,96], B up to 128, normalized ink | `logits` [B,5] for four axis flips or non-text. With `rectify`, [B,11] adds endpoint, height and shear offsets |
 | reader | `images` [B,1,32,W], B up to 16, W a multiple of 4 through 4104, paper +1 and ink −1. `lengths` [B] Int32 in frames. Format 5 adds `profile` [1], 0 for ordinary print or 1 for receipts | `logp` [W/4,B,173] with CTC blank at index 0 |
 | layout | `lines` [N,10], 1–512 lines, normalized boxes and six text statistics | `roles` [N,5] and `scores` [N,N] |
+| router (optional) | `images` [1,1,128,128] grayscale from 0 to 1, `aspect` [1] natural log of height over width | Positive `score` [1] selects the receipt reader |
 
 Format 6 appends graphics and plates to `codes`. Its three `profile` flags select receipt, field or plate corrections. Zeros read ordinary print.
 
-[Sign models](../../references/recognition/COMPACT.md#screens-and-signs) use `[0,4,0]` for street words. Detector input `skip` (Float32 [1]) omits upright `regions` at 1. Use 0 for all maps. Swift retries sparse pages with all maps unless several lines confirm a rotated layout.
+[Sign models](../../references/recognition/COMPACT.md#screens-and-signs) use `[0,4,0]` for street words. Detector input `skip` (Float32 [1]) selects all maps at 0 and omits upright text at 1. New exports also accept −1 for upright text and codes, and 2 for codes alone. Swift retries sparse pages with all maps unless several lines confirm a rotated layout.
 
 The app decodes still images at up to 2,560 pixels on the long side. It returns plain text and does not reconstruct table cells or math markup. For pages with more than 1,500 initial detections, scan a smaller section.
 

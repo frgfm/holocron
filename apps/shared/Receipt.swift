@@ -37,7 +37,10 @@ struct Receipt: Equatable {
     }
 
     init(_ lines: [OCR.Line]) {
-        let order = lines.indices.sorted { lines[$0].box.minY < lines[$1].box.minY }
+        // Compare positions in reading direction while retaining the original line indices.
+        let inverted = lines.allSatisfy { $0.transform.a == -1 && $0.transform.d == -1 }
+        let boxes = lines.map { inverted ? $0.box.applying(CGAffineTransform(scaleX: -1, y: -1)) : $0.box }
+        let order = lines.indices.sorted { boxes[$0].minY < boxes[$1].minY }
         let text = lines.map { $0.text.trimmingCharacters(in: .whitespaces) }
         let upper = text.map { $0.uppercased() }
         let names = order.prefix(7).filter { i in
@@ -51,10 +54,10 @@ struct Receipt: Equatable {
         } ?? Field()
         func prices(near i: Int) -> [Field] {
             var prices = [Field]()
-            let label = lines[i].box
+            let label = boxes[i]
             let whole = upper[i].contains(#/\b(?:RP|IDR|VND|KRW)\b/#)
             for j in order {
-                let box = lines[j].box
+                let box = boxes[j]
                 guard box.midX >= label.midX, abs(box.midY - label.midY) < (box.height + label.height) * 0.25
                 else { continue }
                 // A detached digit can be the missing first digit of the amount.

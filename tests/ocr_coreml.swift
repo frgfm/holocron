@@ -2,14 +2,14 @@
 import CoreImage
 import Foundation
 
-// Exercise the Swift decoder and the four packages shipped with the iPhone app.
+// Exercise the Swift decoder with the app's Core ML bundle.
 @main
 struct MixedPageTest {
     static func main() async throws {
         let reader = Reader()
         let field = try await reader.live(CIImage(color: .white).cropped(to: CGRect(x: 0, y: 0, width: 320, height: 80)), field: true)
         precondition(field.lines.isEmpty && field.codes.isEmpty)
-        func sample(_ name: String, receipt: Bool = false) async throws -> ResultPage {
+        func sample(_ name: String, receipt: Bool? = nil) async throws -> ResultPage {
             let url = URL(fileURLWithPath: "apps/shared/\(name).png")
             return try await reader.run(Data(contentsOf: url), receipt: receipt)
         }
@@ -23,7 +23,25 @@ struct MixedPageTest {
         precondition(expense.row.isEmpty)
         expense.amount.inferred = false
         precondition(expense.row.uppercased() == "ÉPICERIE DES LILAS\t26/07/19\t128,06")
+        let still = try await sample("Receipt")
+        let plain = try await sample("Receipt", receipt: false)
+        precondition(!plain.isReceipt)
+        let input = CIImage(cgImage: scan.image)
+        let preview = try await reader.live(input)
+        precondition(still.isReceipt == preview.isReceipt)
         let context = CIContext(options: [.workingColorSpace: NSNull()])
+        let flipped = input.oriented(.down)
+        let forced = try await reader.read(context.createCGImage(flipped, from: flipped.extent)!, receipt: true)
+        precondition(Receipt(forced.lines).row.uppercased() == expense.row.uppercased())
+        if FileManager.default.fileExists(atPath: Bundle.main.bundleURL.appendingPathComponent("router.mlmodelc").path) {
+            let inverted = try await reader.live(input.oriented(.down))
+            precondition(still.isReceipt && inverted.isReceipt)
+            precondition(Receipt(inverted.lines).row.uppercased() == expense.row.uppercased())
+        }
+        for result in [still, preview] { precondition(Receipt(result.lines).row.uppercased() == expense.row.uppercased()) }
+        let frame = input.extent.insetBy(dx: -248, dy: -240)
+        let full = try await reader.live(input.composited(over: CIImage(color: .white)).cropped(to: frame))
+        precondition(full.image.width == Int(frame.width) && full.image.height == Int(frame.height))
         let blue = CIColor(red: 173 / 255, green: 216 / 255, blue: 230 / 255)
         for (ink, paper) in [(blue, CIColor.white), (.white, .black), (.black, .white)] {
             let slip = CIImage(cgImage: scan.image).applyingFilter("CIFalseColor", parameters: [
@@ -105,7 +123,7 @@ struct MixedPageTest {
         precondition(qr == "LOT-FG8VCVG4X" && barcode == "9359076466588")
 
         let page = try await sample("Sample")
-        precondition(page.codes.isEmpty)
+        precondition(!page.isReceipt && page.codes.isEmpty)
         let crop = page.image.cropping(to: CGRect(x: 668, y: 124, width: 200, height: 64))!
         let label = try await reader.read(crop, field: true)
         precondition(label.lines.map(\.text) == ["Bureau 421"])

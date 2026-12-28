@@ -1,10 +1,12 @@
 import json
 import platform
+import zlib
 
 import pytest
 import torch
 
 from holocron.models.recognition import ConvCTCRecognizer, PairwiseLayout
+from references.recognition import train_router
 from references.recognition.export_coreml import align_decoder, export, pack_reader
 from references.recognition.ocr import ReceiptReader
 from references.recognition.page_detection import CropDirection, MixedDetector, direction_classifier, line_detector
@@ -70,8 +72,16 @@ def test_coreml_document_export(tmp_path, version):
     if version == 6:
         models["direction"].fit.reset_parameters()
         meta["signs"] = meta["rectify"] = True
-    torch.save({**meta, **{k: v.state_dict() for k, v in models.items()}}, checkpoint)
-    export(checkpoint, bundle)  # Runs the saved programs on multiple tensor shapes.
+    state = {**meta, **{k: v.state_dict() for k, v in models.items()}}
+    if version == 6:
+        models["router"] = train_router.ReceiptRouter()
+        train_router._attach(state, models["router"])
+    torch.save(state, checkpoint)
+    recipe = tmp_path / "recipe.json"
+    recipe.write_text(json.dumps({"vocabulary": [["Exit", "B12", "at"], ["exit", "arrêt", "hall"]]}))
+    export(checkpoint, bundle, sign_recipe=recipe if version == 6 else None)
+    if version == 6:
+        assert zlib.decompress((bundle / "street.words").read_bytes(), -15) == b"exit\nhall"
     assert {p.stem for p in bundle.glob("*.mlpackage")} == set(models)
     for name in models.keys() - {"layout"}:
         spec = ct.utils.load_spec(str(bundle / f"{name}.mlpackage"))
@@ -89,5 +99,6 @@ def test_coreml_document_export(tmp_path, version):
     assert metadata.get("scene_order") == meta.get("scene_order")
     assert metadata.get("rectify", False) == (version == 6)
     assert metadata.get("register", False) == (version == 5)
+    assert metadata.get("router", False) == (version == 6)
     with pytest.raises(FileExistsError):
         export(checkpoint, bundle)

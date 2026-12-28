@@ -9,6 +9,7 @@ import hashlib
 from contextlib import nullcontext
 from functools import partial
 
+from . import receipt_layouts
 from .capture import CAPTURES, _corners, _project, annotations, capture
 from .layout import ALL_LAYOUTS, LAYOUTS, SCENES, compose
 from .raster import BROWSER_RENDERERS, RENDERERS, browser, paint
@@ -28,6 +29,7 @@ def variants(
     detail="word",
     threads=4,
     vocabulary=(),
+    templates=(),
 ):
     """Yield (PIL image, annotations) pairs, independent of iteration order and shard boundaries.
 
@@ -57,9 +59,20 @@ def variants(
     with browser() if set(renderers).intersection(BROWSER_RENDERERS) else nullcontext() as session:
         for index in range(seed, seed + count):
             layout = layouts[index % len(layouts)]
-            lang = languages[index // len(layouts) % len(languages)]
+            cycle, language = divmod(index // len(layouts), len(languages))
+            lang = languages[language]
             planner = receipt if layout in {"receipt", "register"} else render_scene if layout in SCENES else compose
-            plan = planner(records, index, layout, lang)
+            shape = None
+            if templates and planner is receipt:
+                # Visit every template in each language before repeating a capture.
+                cycle, slot = divmod(cycle, len(templates))
+                shape = templates[slot]
+                cycle += slot
+            plan = (
+                receipt_layouts.replay(records, index, layout, lang, shape)
+                if shape
+                else planner(records, index, layout, lang)
+            )
             fields = (
                 {s.kind: s.text for s in plan.slots if s.kind in {"company", "date", "total"}}
                 if planner is receipt
@@ -68,7 +81,6 @@ def variants(
             source = f"print-v1-{index}-{lang}-{layout}"
             # Vary acquisition across layouts in a batch and across repeats
             # of the same (layout, language) pair, even for one-layout runs.
-            cycle = index // (len(layouts) * len(languages))
             modes = captures or (CAPTURES[(index % len(layouts) + cycle) % len(CAPTURES)],)
             for renderer in renderers:
                 clean, positions = paint(plan, renderer, session, advances=detail != "line")
@@ -78,8 +90,10 @@ def variants(
                     clean = thermal_print(clean, index, faded=layout == "register")
                 for mode in modes:
                     capture_seed = int.from_bytes(hashlib.sha256(f"{source}-{mode}".encode()).digest()[:8], "big")
+                    tabletop = shape is not None and mode == "photo"
+                    paper = receipt_layouts.shade(clean, shape, index) if tabletop else clean
                     image, matrix, settings = capture(
-                        clean, mode, capture_seed, threads=threads, signs=layout == "signs"
+                        paper, mode, capture_seed, threads=threads, signs=layout == "signs", extend=tabletop
                     )
                     lines = annotations(plan, positions, matrix, detail)
                     regions = [

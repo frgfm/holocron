@@ -63,7 +63,7 @@ struct ResultPage {
     let image: CGImage
     let lines: [OCR.Line]
     let codes: [Barcode]
-    let dense, field: Bool
+    let dense, isReceipt: Bool
     let ms: Int
 }
 
@@ -72,7 +72,7 @@ actor Reader {
     private var loading: Task<OCR, Error>?
     private lazy var context = CIContext(options: [.cacheIntermediates: false])
 
-    func run(_ data: Data?, receipt: Bool = false, field: Bool = false) async throws -> ResultPage {
+    func run(_ data: Data?, receipt: Bool? = nil, field: Bool = false) async throws -> ResultPage {
         guard let data, let source = CGImageSourceCreateWithData(data as CFData, nil),
               let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
                   kCGImageSourceCreateThumbnailFromImageAlways: true,
@@ -102,22 +102,28 @@ actor Reader {
         catch { loading = nil; throw error }
     }
 
-    func read(_ image: CGImage, straighten: Bool = true, receipt: Bool = false, field: Bool = false) async throws -> ResultPage {
+    func read(_ image: CGImage, straighten: Bool = true, receipt: Bool? = nil, field: Bool = false) async throws -> ResultPage {
         try Task.checkCancellation()
         var engine = try await models()
-        engine.receipt = receipt
+        engine.receipt = receipt == true
         engine.field = field
         try Task.checkCancellation()
         let start = CACurrentMediaTime()
+        var image = image
+        if !field, receipt != false, let slip = try await engine.slip(image, trim: straighten) {
+            image = slip
+            engine.receipt = true
+            engine.uprightSlip = receipt == nil
+        }
         if let lines = try await engine.panel(image) {
-            return ResultPage(image: image, lines: lines, codes: [], dense: false, field: field,
+            return ResultPage(image: image, lines: lines, codes: [], dense: false, isReceipt: false,
                               ms: Int((CACurrentMediaTime() - start) * 1000))
         }
         let guide = engine.textured && !field ? image : try engine.enhance(image) ?? image
         let (upright, input) = straighten && (!engine.textured || field) ? try await engine.straighten(image, guide) : (image, guide)
         let (lines, codes) = try await engine.recognize(input)
         try Task.checkCancellation()
-        return ResultPage(image: upright, lines: lines ?? [], codes: codes, dense: lines == nil, field: field,
+        return ResultPage(image: upright, lines: lines ?? [], codes: codes, dense: lines == nil, isReceipt: engine.receipt,
                           ms: Int((CACurrentMediaTime() - start) * 1000))
     }
 }

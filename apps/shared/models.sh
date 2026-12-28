@@ -27,3 +27,8 @@ for model in "$src"/*.mlpackage; do
     xcrun coremlcompiler compile "$model" "$1"
 done
 cp "$src/ocr.json" "$1/"
+if [ -f "$src/street.words" ]; then
+    cp "$src/street.words" "$1/"
+elif [ -f "$1/street.words" ]; then
+    rm "$1/street.words"
+fi

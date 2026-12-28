@@ -153,10 +153,11 @@ extension OCR {
     struct Candidate {
         let ink: Ink
         let region: Region
+        private static let levels = (0 ... 255).map { 1 - Float($0) / 127.5 }
         var flip = 0
         var evidence: Float = 0, gap: Float = 0
 
-        func prepared(_ key: Int? = nil) -> Strip {
+        func prepared(_ key: Int? = nil, direct: Bool = false) -> Strip {
             let f = key ?? flip
             let size = ink.bounds.size
             let local = CGRect(origin: .zero, size: size)
@@ -164,6 +165,18 @@ extension OCR {
             let v = region.y * ((f & 2 == 0 ? 2.0 : -2.0) / size.height)
             let origin = region.center - u * (size.width / 2) - v * (size.height / 2)
             let t = CGAffineTransform(a: u.x, b: u.y, c: v.x, d: v.y, tx: origin.x, ty: origin.y)
+            if direct {
+                let w = ink.pitch, pitch = (w + 11) / 4 * 4
+                var pixels = [Float](repeating: 1, count: pitch * 32)
+                for j in 0 ..< 28 {
+                    let src = (f & 2 == 0 ? j : 27 - j) * w
+                    let dst = (j + 2) * pitch + 4
+                    for i in 0 ..< w {
+                        pixels[dst + i] = Self.levels[Int(ink.data[src + (f & 1 == 0 ? i : w - 1 - i)])]
+                    }
+                }
+                return Strip(local: local, transform: t, pixels: pixels, ink: local, width: w)
+            }
             return ink.fit(local: local, frame: local, transform: t, flip: f)
         }
 
@@ -178,6 +191,15 @@ extension OCR {
                 }
             }
         }
+    }
+
+    // The receipt classifier recognizes layout even when the slip is upside down.
+    func upsideDown(_ boxes: [CGRect], _ page: [UInt8], _ width: Int) async throws -> Bool {
+        let samples = boxes.lazy.filter { $0.width > 4 * $0.height }.prefix(8).compactMap { b in
+            Region(center: Vec(b.midX, b.midY), x: Vec(b.width / 2, 0), y: Vec(0, b.height / 2)).crop(page, width)
+        }
+        let votes = try await directions(Array(samples))
+        return votes.filter { $0.flip == 3 }.count > max(1, votes.count / 2)
     }
 
     private func directions(_ candidates: [Candidate], keep: Bool = false) async throws -> [Candidate] {
@@ -265,8 +287,8 @@ extension OCR {
     }
 
     // Estimate offsets on a larger crop, keeping the detector and recognizer at one pass each.
-    private func refine(_ words: [Region], _ page: [UInt8], _ width: Int) async throws -> [Region] {
-        guard rectify, !field, let direction, !words.isEmpty else { return words }
+    private func refine(_ words: [Region], _ page: [UInt8], _ width: Int) async throws -> ([Region], [Float]) {
+        guard rectify, !field, let direction, !words.isEmpty else { return (words, []) }
         let bands = try await Self.concurrent(words) { q in
             let outer = Region(center: q.center, x: q.x + q.axis * (0.6 * q.height), y: q.y * 1.4)
             let raw = outer.sample(page, width, size: (96, 16)).data
@@ -283,7 +305,7 @@ extension OCR {
         let x = try tensor(bands.flatMap { $0 }, [words.count, 1, 16, 96])
         let logits = try await predict(direction, ["images": x], ["logits"])[0]
         guard logits.count == words.count * 11 else { throw Failure.model }
-        return words.enumerated().map { i, q in
+        return (words.enumerated().map { i, q in
             let k = 11 * i + 5
             func shift(_ d: Int, _ scale: Double, _ limit: Double) -> Double {
                 min(limit, max(-limit, Double(logits[k + d]) / scale))
@@ -298,7 +320,7 @@ extension OCR {
             let x = e * (0.5 * w + 0.375 * h * (r - l + 0.08 * dy))
             let out = Region(center: center, x: x, y: normal * (h * (0.125 + 0.52125 * dy)))
             return out.isWord ? out : q
-        }
+        }, logits)
     }
 
     func signs(_ regions: [Region], _ page: [UInt8], _ width: Int) async throws -> [Line] {
@@ -307,23 +329,39 @@ extension OCR {
         // baseline can belong to upright letters on a receding storefront.
         let views: [(Double, Double, Double)] = field
             ? [(0, 1, 1), (-0.12, 0.88, 1), (-0.26, 0.74, 1), (-0.32, 0.68, 1)]
-            : [(0.09, 0.90, 1.05), (-0.05, 0.80, 0.95), (0.20, 0.97, 1.25)]
-        let top = try await refine(Array(words.prefix(64)), page, width)
-        let extra = min(20, 128 - 2 * top.count)
+            : [(0.09, 0.90, 1.05), (-0.05, 0.80, 0.95), (0.34, 0.92, 1.00), (0.14, 0.81, 1.29), (0.09, 0.89, 0.76), (0.28, 1.02, 1.44)]
+        let (top, logits) = try await refine(Array(words.prefix(field ? 64 : 38)), page, width)
         let masks = try await Self.concurrent(Array(top.indices)) { [field] i in
             let r = top[i]
-            return views.prefix(field || i < extra ? views.count : 2).flatMap { dx, dy, scale in
+            return views.prefix(field || i < 8 ? views.count : i < 18 ? 3 : i < 26 ? 2 : 1).flatMap { dx, dy, scale in
                 let x = r.x * (1 + dx * r.height / r.width)
                 let y = dx > 0.15 && r.axis.x > 0.75 ? Vec(0, length(r.y) / r.axis.x) : r.y
                 let a = Region(center: r.center, x: x, y: y * dy)
                 let w = max(76, Int((40 * scale * a.width / a.height).rounded()))
-                let raw = a.sample(page, width, size: (w, 40)).data
+                // Sample signs directly at the reader's ink height (32 × 0.86).
+                let h = field ? 40 : 28
+                let w0 = field ? w : Int((Double(w) * 0.688).rounded())
+                let raw = a.sample(page, width, size: (w0, h)).data
                 return (field ? [true, false] : [false]).map {
-                    Candidate(ink: Ink(raw, width: w, bright: $0, sign: !field), region: a)
+                    Candidate(ink: Ink(raw, width: w0, bright: $0, sign: !field), region: a)
                 }
             }
         }
-        let turns = field ? [] : try await directions(masks.map { $0[0] }, keep: true)
+        // Reuse the four flip scores from the boundary pass on whole photos.
+        let turns: [Candidate]
+        if logits.isEmpty {
+            turns = field ? [] : try await directions(masks.map { $0[0] }, keep: true)
+        } else {
+            turns = top.indices.map { i in
+                var c = masks[i][0]
+                var s = Array(logits[i * 11 ..< i * 11 + 4])
+                if abs(c.region.axis.y) < 0.12 { s[0] += 1.5 }
+                c.flip = s.indices.max { s[$0] < s[$1] }!
+                s.sort(by: >)
+                c.gap = s[0] - s[1]
+                return c
+            }
+        }
         // Short signs often have symmetric letters. Use the other signs as a
         // tie breaker, separately for horizontal and vertical baselines.
         let votes = [false, true].map { vertical in
@@ -335,11 +373,11 @@ extension OCR {
         }
         let crops = try await Self.concurrent(Array(masks.indices)) { [field] i in
             let vertical = abs(masks[i][0].region.axis.x) < 0.65
-            if field && vertical { return masks[i].flatMap { [$0.prepared(0), $0.prepared(3)] } }
+            if field, vertical { return masks[i].flatMap { [$0.prepared(0), $0.prepared(3)] } }
             let pose = turns.isEmpty ? 0 : turns[i].gap > 10 ? turns[i].flip : votes[vertical ? 1 : 0]
-            return masks[i].map { $0.prepared(pose) }
+            return masks[i].map { $0.prepared(pose, direct: !field) }
         }
-        return try await best(crops, threshold: field ? 0.62 : 0.76, signs: true)
+        return try await best(crops, threshold: field ? 0.62 : common.isEmpty ? 0.76 : 0.88 / 1.24, signs: true)
     }
 
     func select(_ boxes: inout [CGRect], _ regions: [Region], _ page: [UInt8], _ width: Int) async throws -> ([Line], Bool) {
@@ -361,6 +399,8 @@ extension OCR {
         let ids = multiple ? Array(lines.indices) : possible
         var results = try await read(Self.concurrent(ids) { lines[$0].prepared() })
         var support = 0, side = 0, top = 0.0, bottom = Double.infinity
+        let pageLabels = rectify && !receipt && !field
+        var left = Double(width), right = 0.0
         var extras = [Line](), uncertain = [Int]()
         for (index, i) in possible.enumerated() {
             guard let line = results[multiple ? i : index], line.confidence >= 0.7 else { continue }
@@ -373,13 +413,18 @@ extension OCR {
             support += 1
             if abs(2 * q.x.y) > max(0.6 * q.width, 2.5 * q.height) {
                 side += 1
+                if pageLabels, line.text.contains(where: \.isLetter) {
+                    left = min(left, line.box.midX)
+                    right = max(right, line.box.midX)
+                }
                 // An isolated vertical strip on a receipt may span a column of prices.
                 if !receipt, n >= 5, line.text.split(separator: " ").contains(where: { $0.count >= 3 }) { extras.append(line) }
             } else if n >= 5, line.confidence > 0.92, lines[i].flip != 0 { uncertain.append(index) }
         }
         guard support > 0 else { return ([], false) }
-        // A single row of diagonal chart ticks must not reorder the entire page.
-        let distributed = side >= (sparse ? 1 : 2) && top > bottom
+        // Opposite axis labels can share the same height. A single row of
+        // diagonal chart ticks must not reorder the entire page.
+        let distributed = side >= (sparse || pageLabels ? 1 : 2) && (top > bottom || right - left > 0.35 * Double(width))
         let mixed = small || (Double(support) >= quorum && (support * 3 >= count || distributed))
         if mixed {
             // Check weak flips against the upright reading before discarding it.

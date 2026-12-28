@@ -10,11 +10,12 @@ import json
 import math
 import random
 import string
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from functools import partial
 from importlib.util import find_spec
-from itertools import chain, islice
+from itertools import chain, count, islice
 from pathlib import Path
 
 import holocron_print as native
@@ -165,17 +166,48 @@ def _sign_loss(net, prior, pixels, target):
     return _geometry_loss(out, target) + 0.65 * gap / (label.sum() + 1) + 2.0 * replay + 0.48 * error
 
 
+def _localize(net, prior, pixels, target, *, steps):
+    # Keep normalization fixed. Average the previous detector's estimates
+    # across camera scales and pixel offsets, away from the wrapped edges.
+    out = net.orientation(pixels)[1]
+    ref = prior.orientation(pixels)[1]
+    step = next(steps)
+    if step % 4 != 3:
+        signs = pixels[2:]
+        side = (136, 224, 176)[step % 4]
+        dx, dy = torch.randint(-3, 4, (2,)).tolist()
+        view = (1 - signs if step % 7 < 3 else signs).roll((2 * dy, 2 * dx), (2, 3))
+        view = F.interpolate(view, side, mode="bilinear", align_corners=False)
+        other = F.interpolate(prior.orientation(view)[1], ref.shape[-2:], mode="bilinear", align_corners=False)
+        other[:, 1] -= math.log(side / signs.shape[-1])
+        other = other.roll((-dy, -dx), (2, 3))
+        ref[2:, :, 8:-8, 8:-8].lerp_(other[:, :, 8:-8, 8:-8], 0.48)
+    prob = ref[:, :1].sigmoid()
+    delta = F.smooth_l1_loss(out[:, 1:], ref[:, 1:], reduction="none", beta=0.18)
+    error = (delta * prob).sum((1, 2, 3)) / prob.sum((1, 2, 3)).clamp_min(1)
+    mask = F.binary_cross_entropy_with_logits(out[:, :1], prob, reduction="none").mean((1, 2, 3))
+    # Rehearse print from the frozen detector. Only signs get new labels.
+    return (
+        _geometry_loss(out[2:], target[2:])
+        + 0.95 * error[:2].mean()
+        + 3.8 * mask[:2].mean()
+        + 0.28 * error[2:].mean()
+        + 1.3 * mask[2:].mean()
+    )
+
+
 def _train(model, batches, loss, steps, stage, device="cpu", groups=None):
     model.to(device)
     prior = deepcopy(model).eval().requires_grad_(False) if stage in {"signs", "joint"} else None
     with ThreadPoolExecutor(max_workers=1) as pool:
-        pending = pool.submit(next, batches)
+        # Cover the pause every 44 steps while the next sign pages decode.
+        depth = 32 if stage == "signs" and torch.device(device).type == "cuda" else 1
+        pending = deque(pool.submit(next, batches, None) for _ in range(min(depth, steps)))
 
         def step(net):
-            nonlocal pending
-            batch = pending.result()
+            batch = pending.popleft().result() if pending else None
             if batch is not None:
-                pending = pool.submit(next, batches, None)
+                pending.append(pool.submit(next, batches, None))
             if stage == "joint":
                 return loss(batch, prior)
             x, y = batch
@@ -507,7 +539,12 @@ def _train_signs(args, base, pages, scenes, fonts):
         base["detector"][key] = F.pad(base["detector"][key], (0, 0, 0, 0, 0, 4))
     detector.load_state_dict(base["detector"])
     base.pop("detector_scenes_sha256", None)
-    if args.detector_steps and {"labels", "dispatch"}.issubset(pages.recipe["configuration"]["layouts"]):
+    localize = not (args.field_steps or args.refine_steps)
+    if (
+        not localize
+        and args.detector_steps
+        and {"labels", "dispatch"}.issubset(pages.recipe["configuration"]["layouts"])
+    ):
         base["scene_order"] = train_order(pages) or base["scene_order"]
     base["parameters"].update(detector=sum(p.numel() for p in detector.parameters()), order=len(base["scene_order"]))
     if sum(base["parameters"].values()) >= 350000:
@@ -537,7 +574,9 @@ def _train_signs(args, base, pages, scenes, fonts):
 
     if not args.field_steps:
         if args.detector_steps:
-            base["history"] += _train(detector, batches, _sign_loss, args.detector_steps, "signs", device)
+            loss = partial(_localize, steps=count(1)) if localize else _sign_loss
+            groups = [{"params": detector.oriented.parameters(), "lr": 0.00032}] if localize else None
+            base["history"] += _train(detector, batches, loss, args.detector_steps, "signs", device, groups)
             base["detector"] = detector.cpu().state_dict()
         if args.refine_steps:
             detector.eval().to(device)

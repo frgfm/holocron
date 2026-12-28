@@ -90,6 +90,8 @@ def export(checkpoint, output, corpus=None):
     }
     if net.metadata["format"] >= 3:
         inputs["direction"] = ({"images": torch.zeros(2, 1, 16, 96)}, {"images": {0: "batch"}})
+    if net.metadata.get("router"):
+        inputs["router"] = ({"images": torch.zeros(1, 1, 128, 128), "aspect": torch.zeros(1)}, {})
     if net.metadata["format"] >= 5:
         inputs["reader"][0]["profile"] = torch.ones(3 if net.metadata["format"] == 6 else 1)
     with TemporaryDirectory(dir=output.parent) as tmp:
@@ -125,7 +127,7 @@ def export(checkpoint, output, corpus=None):
         meta["checkpoint_sha256"] = _sha256(checkpoint)
         if "scene_order" in net.metadata:
             meta["scene_order"] = net.metadata["scene_order"]
-        meta.update({key: True for key in ("register", "signs", "rectify") if net.metadata.get(key)})
+        meta.update({key: True for key in ("register", "signs", "rectify", "router") if net.metadata.get(key)})
         (bundle / "metadata.json").write_text(json.dumps(meta, ensure_ascii=False) + "\n", encoding="utf-8")
         bundle.rename(output)
 

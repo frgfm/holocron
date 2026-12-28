@@ -145,9 +145,10 @@ apps/shared/models.sh "$compiled"
 xcrun swiftc -O -parse-as-library apps/shared/{OCR,Orientation,Reader,Receipt}.swift \
   references/recognition/score_receipts.swift -o "$compiled/score"
 "$compiled/score" "$mix/slips/pages.jsonl"
+"$compiled/score" "$mix/slips/pages.jsonl" --auto
 ```
 
-On these 300 synthetic photos, 215 merchants, 276 dates, 278 totals and 190 complete rows matched before edits, ignoring case. Missing and ambiguous fields count as misses. `review` counts rows that require confirmation or edits.
+With the receipt profile forced, 215 merchants, 276 dates, 278 totals and 190 complete rows matched on these 300 synthetic photos before edits, ignoring case. Missing and ambiguous fields count as misses. `review` counts rows requiring confirmation or edits. Add `--auto` to test the camera path. `routed` counts automatic receipt selections.
 
 ### Dense pages and narrow fields
 
@@ -223,9 +224,24 @@ signs=(python -m references.recognition.train_mixed --device mps \
   --detector-steps 12000 --refine-steps 7200 --output-dir "$mix/refined"
 ```
 
-The second run freezes the reader and refits reading order on `labels` and `dispatch`. Omit `--refine-steps` to skip crop correction. Set `--detector-steps 0` to train only the 105-parameter correction.
+The second run freezes the reader and refits reading order on `labels` and `dispatch`. Set `--detector-steps 0` for crop correction alone. Omit both `--field-steps` and `--refine-steps` to tune only the oriented detector on shifted and rescaled signs.
 
 [Export all four graphs and metadata together](../../apps/ios/README.md#export-another-checkpoint). Check full photos, crops (`--field`), receipts and mixed pages.
+
+If you rendered signs with `--sign-words`, pass `--sign-recipe "$mix/signs/recipe.json"` to `export_coreml` to bundle the same vocabulary. Swift uses it to rank likely readings of street signs. Omit it for greedy decoding. Report which decoder you used.
+
+### Automatic receipts
+
+After format 6 training, teach the reader to recognize a receipt before detecting lines. Use [training layouts](../../synthetic/README.md#receipts) and include ordinary documents and scenes as counterexamples.
+
+```sh
+"${render[@]}" --receipt-layouts "$run/engine/layouts.jsonl" --layouts receipt register \
+  --captures photo scan --seed 9200000 --pages 2048 --output "$mix/tickets"
+python -m references.recognition.train_router "$mix/refined/ocr.pth" "$mix/photo.pth" \
+  --pages "$mix/tickets/pages.jsonl" "$mix/blocks/pages.jsonl" "$mix/signs/pages.jsonl"
+```
+
+The 146-parameter classifier reads a thumbnail. Folding redundant reading-order biases frees 144 parameters. Export all five graphs together. Test unseen stores, faint totals and portrait photos of other subjects. Explicit `--receipt` and `--field` requests bypass the classifier.
 
 ## Prepare training data
 

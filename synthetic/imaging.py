@@ -31,13 +31,15 @@ def inverse(m):
 
 def perspective(src, dest):
     # Four corner pairs determine the homography up to a common scale.
-    system = np.zeros((8, 8))
-    system[:4, :2] = system[4:, 3:5] = src
-    system[:4, 2] = system[4:, 5] = 1
-    system[:, 6:] = -(dest.T[:, :, None] * src).reshape(8, 2)
-    params = np.ones(9)
-    params[:8] = np.linalg.solve(system, dest.T.ravel())
-    return params.reshape(3, 3)
+    shape = src.shape[:-2]
+    system = np.zeros((*shape, 8, 8))
+    system[..., :4, :2] = system[..., 4:, 3:5] = src
+    system[..., :4, 2] = system[..., 4:, 5] = 1
+    rhs = dest.swapaxes(-1, -2)
+    system[..., 6:] = -(rhs[..., None] * src[..., None, :, :]).reshape(*shape, 8, 2)
+    params = np.ones((*shape, 9))
+    params[..., :8] = np.linalg.solve(system, rhs.reshape(*shape, 8, 1))[..., 0]
+    return params.reshape(*shape, 3, 3)
 
 
 def project(points, matrix):
