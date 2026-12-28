@@ -108,6 +108,19 @@ def test_detection_target_device(device, trainer_cls):
     torch.testing.assert_close(learner.to_cuda(images, targets), (images, targets))
 
 
+def test_batch_normalization():
+    from references.classification import train  # noqa: PLC0415
+
+    pixels = torch.arange(256, dtype=torch.uint8).view(2, 1, 8, 16)
+    normalize = train.T.Normalize([0.4], [0.2], inplace=True)
+    loader = train._TrainLoader(
+        TensorDataset(pixels, torch.arange(2)), batch_size=2, normalize=normalize, mixup=None, device="cpu"
+    )
+    images, _ = next(iter(loader))
+    expected = torch.stack([normalize(train.T.ConvertImageDtype(torch.float32)(x)) for x in pixels])
+    torch.testing.assert_close(images, expected, rtol=0, atol=0)
+
+
 def test_device_selection_and_legacy_cuda_indices(monkeypatch):
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "device_count", lambda: 2)

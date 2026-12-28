@@ -136,7 +136,9 @@ def _train(args, on_epoch_end=None, on_setup=None, *, model=None):
             find_image_size(train_set)
             return None
 
-        classes = IMAGENETTE.classes if train_set.classes == sorted(Imagenette._WNID_TO_CLASS) else train_set.classes
+        classes = train_set.classes
+        if imagenette and classes == sorted(getattr(Imagenette, "_WNID_TO_CLASS", ())):
+            classes = IMAGENETTE.classes
         num_classes = len(classes)
         train_loader = create_loader(
             train_set,

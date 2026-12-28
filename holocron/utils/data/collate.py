@@ -3,18 +3,12 @@
 # This program is licensed under the Apache License 2.0.
 # See LICENSE or go to <https://www.apache.org/licenses/LICENSE-2.0> for full license details.
 
-
-from functools import lru_cache
-
 import torch
 from torch import Tensor
 from torch.distributions.beta import Beta
 from torch.utils.data import default_collate
 
 __all__ = ["Mixup"]
-
-
-_beta = lru_cache(maxsize=1)(Beta)
 
 
 class Mixup(torch.nn.Module):
@@ -40,11 +34,13 @@ class Mixup(torch.nn.Module):
     def __init__(self, num_classes: int, alpha: float = 0.2) -> None:
         super().__init__()
         self.num_classes: int = num_classes
-        if alpha < 0:
-            raise ValueError("`alpha` must be non-negative")
+        if not 0 <= alpha < float("inf"):
+            raise ValueError("`alpha` must be finite and non-negative")
         self.alpha = alpha
 
     def forward(self, inputs: Tensor, targets: Tensor) -> tuple[Tensor, Tensor]:  # noqa: D102
+        if len(inputs) != len(targets):
+            raise ValueError("input and target batch sizes must match")
         if targets.ndim == 1 and self.num_classes > 1:
             targets = inputs.new_zeros((len(inputs), self.num_classes)).scatter_(
                 1, targets[:, None].to(inputs.device), 1
@@ -54,7 +50,7 @@ class Mixup(torch.nn.Module):
             if targets.ndim == 1:
                 targets = targets[:, None]
         if self.alpha:
-            lam = _beta(self.alpha, self.alpha).sample()
+            lam = Beta(self.alpha, self.alpha, validate_args=False).sample()
             index = torch.randperm(len(inputs), device=inputs.device)
             other = inputs.index_select(0, index).mul_(1 - lam)
             inputs.mul_(lam).add_(other)

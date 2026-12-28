@@ -9,6 +9,8 @@
 - Trainer checkpoints now use the current PyTorch format. PyTorch 2.16 cannot resume from older ones: load them with an earlier version and save them again with `torch.save`.
 - Require Pillow 13 or newer for its security fixes, and drop the `fastprogress` dependency.
 - API template: `confidence` is now a softmax probability instead of an independent sigmoid score. Values are lower for the same image, so review any threshold you set.
+- `RandomZoomOut` requires `0 < low <= high <= 1`. At `(1, 1)` it fits the image to the requested canvas.
+- Classification MixUp uses the main process and draws permutations on the input device. The same seed can produce different batches.
 
 ### New features
 
