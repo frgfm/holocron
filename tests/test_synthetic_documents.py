@@ -81,6 +81,11 @@ def test_receipt_reconstruction(tmp_path, records):
     check_text(photo, "word")
     assert clean["fields"] == photo["fields"] != other["fields"]
     assert photo["lines"][-1]["text"] == photo["fields"]["total"]
+    width, height, rows = shapes[0]
+    pages = variants(records, 0, 4, layouts=["receipt"], templates=[*shapes, (width + 20, height, rows)])
+    assert {(r["source_size"][0], r["language"]) for _, r in pages} == {
+        (w, lang) for w in (width, width + 20) for lang in ("en", "fr")
+    }
     profile.write_text(json.dumps({"width": 230, "height": 180, "boxes": []}))
     with pytest.raises(ValueError, match="no usable"):
         receipt_layouts.load_layouts(profile)

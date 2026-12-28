@@ -10,7 +10,8 @@ struct ScoreReceipts {
     }
 
     static func main() async throws {
-        guard CommandLine.arguments.count == 2 else { throw CocoaError(.fileReadInvalidFileName) }
+        let auto = CommandLine.arguments.last == "--auto"
+        guard CommandLine.arguments.count == (auto ? 3 : 2) else { throw CocoaError(.fileReadInvalidFileName) }
         let manifest = URL(fileURLWithPath: CommandLine.arguments[1])
         let root = manifest.deletingLastPathComponent()
         let images = root.appending(path: "images", directoryHint: .isDirectory).resolvingSymlinksInPath()
@@ -21,7 +22,8 @@ struct ScoreReceipts {
             let image = root.appending(path: sample.image).resolvingSymlinksInPath()
             guard sample.split == "held", image.deletingLastPathComponent() == images,
                   Set(sample.fields.keys) == ["company", "date", "total"] else { throw CocoaError(.fileReadCorruptFile) }
-            let page = try await reader.run(Data(contentsOf: image), receipt: true)
+            let page = try await reader.run(Data(contentsOf: image), receipt: !auto)
+            if auto { counts["routed", default: 0] += page.isReceipt ? 1 : 0 }
             let receipt = Receipt(page.lines)
             let predicted = ["company": receipt.merchant.value, "date": receipt.date.value, "total": receipt.amount.value]
             let matches = predicted.filter { $0.value.uppercased() == sample.fields[$0.key]?.uppercased() }

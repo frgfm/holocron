@@ -1462,8 +1462,9 @@ struct OCR {
         guard !lines.isEmpty else { return [] }
         if receipt {
             var heights = lines.map { Float($0.box.height) }
-            return Self.clusters(lines, 0.65 * Self.median(&heights), \.box.maxY)
+            let ordered = Self.clusters(lines, 0.65 * Self.median(&heights), \.box.maxY)
                 .flatMap { $0.sorted { $0.box.minX < $1.box.minX } }
+            return lines.allSatisfy { $0.transform.a == -1 } ? ordered.reversed() : ordered
         }
         // Once column order is known, only classify the margins with a sample of body context.
         let sample = columns ? lines.indices.filter {
@@ -1539,9 +1540,14 @@ struct OCR {
     }
 
     private func upright(_ boxes: [CGRect], _ page: [UInt8], _ width: Int) async throws -> [Line] {
+        let inverted = receipt ? try await upsideDown(boxes, page, width) : false
         let crops = try await Self.concurrent(boxes) { box in
             guard let (ink, tight) = crop(box, page, width) else {
                 return Strip(local: box, transform: .identity, pixels: [Float](repeating: 1, count: 384), ink: box, width: 4)
+            }
+            if inverted {
+                let turn = CGAffineTransform(a: -1, b: 0, c: 0, d: -1, tx: 2 * box.midX, ty: 2 * box.midY)
+                return ink.fit(local: box, frame: tight.applying(turn), transform: turn, flip: 3)
             }
             return ink.fit(local: box, frame: tight, transform: .identity, occupancy: field ? 0.81 : 0.86)
         }

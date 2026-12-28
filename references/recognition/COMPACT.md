@@ -145,9 +145,10 @@ apps/shared/models.sh "$compiled"
 xcrun swiftc -O -parse-as-library apps/shared/{OCR,Orientation,Reader,Receipt}.swift \
   references/recognition/score_receipts.swift -o "$compiled/score"
 "$compiled/score" "$mix/slips/pages.jsonl"
+"$compiled/score" "$mix/slips/pages.jsonl" --auto
 ```
 
-On these 300 synthetic photos, 215 merchants, 276 dates, 278 totals and 190 complete rows matched before edits, ignoring case. Missing and ambiguous fields count as misses. `review` counts rows that require confirmation or edits.
+With the receipt profile forced, 215 merchants, 276 dates, 278 totals and 190 complete rows matched on these 300 synthetic photos before edits, ignoring case. Missing and ambiguous fields count as misses. `review` counts rows requiring confirmation or edits. Add `--auto` to test the camera path. `routed` counts automatic receipt selections.
 
 ### Dense pages and narrow fields
 

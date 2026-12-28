@@ -46,6 +46,8 @@ private struct Review: View {
     @State private var receipt = Receipt([])
     @State private var index = 0
     @State private var page: ResultPage?
+    @State private var whole: ResultPage?
+    @State private var expenseImage: CGImage?
     @State private var choosing = false
     @State private var crop: CGImage?
     @State private var edited: String?
@@ -61,7 +63,7 @@ private struct Review: View {
     @State private var decoded: String?
 
     var body: some View {
-        let hasReceipt = page?.isReceipt == true || (receipt.date.line != nil && !receipt.totals.isEmpty)
+        let hasReceipt = crop == nil && (page?.isReceipt == true || (receipt.date.line != nil && !receipt.totals.isEmpty))
         let lines = page?.lines.filter { hasReceipt || !bodyOnly || ($0.role != "header" && $0.role != "footer") } ?? []
         let codes = page?.codes ?? []
         let tabs: [Tab] = [.page, .text] + (hasReceipt ? [.receipt] : []) + (codes.isEmpty ? [] : [.codes])
@@ -113,6 +115,9 @@ private struct Review: View {
                     if tab == .page { Toggle("Show highlights", isOn: $boxes) }
                     if !hasReceipt, tab != .codes, edited == nil { Toggle("Hide headers and footers", isOn: $bodyOnly) }
                     Divider()
+                    if let page, crop == nil, !hasReceipt {
+                        Button("Extract expense", systemImage: "receipt") { restart(); expenseImage = page.image }
+                    }
                     Button("Run again", systemImage: "arrow.clockwise") { restart(crop) }
                 } label: { Image(systemName: "ellipsis").frame(width: 44, height: 44) }
                     .accessibilityLabel("Page options")
@@ -209,6 +214,8 @@ private struct Review: View {
             do {
                 let result: ResultPage
                 if let crop { result = try await reader.read(crop, field: true) }
+                else if let whole { page = whole; self.whole = nil; return }
+                else if let expenseImage { result = try await reader.read(expenseImage, receipt: true) }
                 else {
                     result = switch source {
                     case let .frozen(frame): revision == 0 ? frame : try await reader.read(frame.image)
@@ -220,6 +227,7 @@ private struct Review: View {
                 }
                 guard !Task.isCancelled else { return }
                 if crop == nil { receipt = Receipt(result.lines) }
+                if expenseImage != nil { tab = .receipt; expenseImage = nil }
                 page = result
             } catch let cause {
                 if !Task.isCancelled { error = cause.localizedDescription }
@@ -296,12 +304,14 @@ private struct Review: View {
     }
 
     private func restart(_ area: CGImage? = nil) {
+        if area != nil, crop == nil { whole = page }
+        expenseImage = nil
         crop = area
         if area != nil { bodyOnly = false }
         edited = nil
         choosing = false
         if tab == .codes || tab == .receipt { tab = .page }
-        receipt = Receipt([])
+        if whole == nil { receipt = Receipt([]) }
         error = nil; page = nil; copied = false; selection = nil; selectedCode = nil; revision += 1
     }
 }

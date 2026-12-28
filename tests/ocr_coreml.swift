@@ -27,6 +27,11 @@ struct MixedPageTest {
         let input = CIImage(cgImage: scan.image)
         let preview = try await reader.live(input)
         precondition(still.isReceipt == preview.isReceipt)
+        if FileManager.default.fileExists(atPath: Bundle.main.bundleURL.appendingPathComponent("router.mlmodelc").path) {
+            let inverted = try await reader.live(input.oriented(.down))
+            precondition(still.isReceipt && inverted.isReceipt)
+            precondition(Receipt(inverted.lines).row.uppercased() == expense.row.uppercased())
+        }
         for result in [still, preview] { precondition(Receipt(result.lines).row.uppercased() == expense.row.uppercased()) }
         let frame = input.extent.insetBy(dx: -248, dy: -240)
         let full = try await reader.live(input.composited(over: CIImage(color: .white)).cropped(to: frame))

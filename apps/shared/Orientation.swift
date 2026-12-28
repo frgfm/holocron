@@ -193,6 +193,15 @@ extension OCR {
         }
     }
 
+    // The receipt classifier recognizes layout even when the slip is upside down.
+    func upsideDown(_ boxes: [CGRect], _ page: [UInt8], _ width: Int) async throws -> Bool {
+        let samples = boxes.lazy.filter { $0.width > 4 * $0.height }.prefix(8).compactMap { b in
+            Region(center: Vec(b.midX, b.midY), x: Vec(b.width / 2, 0), y: Vec(0, b.height / 2)).crop(page, width)
+        }
+        let votes = try await directions(Array(samples))
+        return votes.filter { $0.flip == 3 }.count > max(1, votes.count / 2)
+    }
+
     private func directions(_ candidates: [Candidate], keep: Bool = false) async throws -> [Candidate] {
         guard let direction, !candidates.isEmpty else { return [] }
         var logits = [[Float]]()

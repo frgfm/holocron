@@ -59,9 +59,15 @@ def variants(
     with browser() if set(renderers).intersection(BROWSER_RENDERERS) else nullcontext() as session:
         for index in range(seed, seed + count):
             layout = layouts[index % len(layouts)]
-            lang = languages[index // len(layouts) % len(languages)]
+            cycle, language = divmod(index // len(layouts), len(languages))
+            lang = languages[language]
             planner = receipt if layout in {"receipt", "register"} else render_scene if layout in SCENES else compose
-            shape = templates[(index // len(layouts)) % len(templates)] if templates and planner is receipt else None
+            shape = None
+            if templates and planner is receipt:
+                # Visit every template in each language before repeating a capture.
+                cycle, slot = divmod(cycle, len(templates))
+                shape = templates[slot]
+                cycle += slot
             plan = (
                 receipt_layouts.replay(records, index, layout, lang, shape)
                 if shape
@@ -75,7 +81,6 @@ def variants(
             source = f"print-v1-{index}-{lang}-{layout}"
             # Vary acquisition across layouts in a batch and across repeats
             # of the same (layout, language) pair, even for one-layout runs.
-            cycle = index // (len(layouts) * len(languages))
             modes = captures or (CAPTURES[(index % len(layouts) + cycle) % len(CAPTURES)],)
             for renderer in renderers:
                 clean, positions = paint(plan, renderer, session, advances=detail != "line")
