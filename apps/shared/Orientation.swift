@@ -193,7 +193,7 @@ extension OCR {
         }
     }
 
-    // The receipt classifier recognizes layout even when the slip is upside down.
+    // A half-turn preserves the layout of rows on a page or receipt.
     func upsideDown(_ boxes: [CGRect], _ page: [UInt8], _ width: Int) async throws -> Bool {
         let samples = boxes.lazy.filter { $0.width > 4 * $0.height }.prefix(8).compactMap { b in
             Region(center: Vec(b.midX, b.midY), x: Vec(b.width / 2, 0), y: Vec(0, b.height / 2)).crop(page, width)
@@ -201,8 +201,7 @@ extension OCR {
         let votes = try await directions(Array(samples))
         let inverted = votes.filter { $0.flip == 3 }
         guard inverted.count >= 2 else { return false }
-        // A few symmetric price rows can outvote the merchant. Confirm the
-        // half-turn with the same lines in both directions before flipping all.
+        // Confirm the half-turn on a few lines. Price rows can look symmetric.
         let pairs = try await read(inverted.prefix(4).flatMap { [$0.prepared(0), $0.prepared(3)] })
         var gain: Float = 0
         for i in stride(from: 0, to: pairs.count, by: 2) {
@@ -333,11 +332,11 @@ extension OCR {
     }
 
     func signs(_ regions: [Region], _ page: [UInt8], _ width: Int, large: [Region] = []) async throws -> [Line] {
-        // Interleave both scales so the highest scoring regions from each
-        // receive the most crop variants. Read all crops in the same batches.
-        let multiscale = !large.isEmpty
+        // Interleave scales so the best regions from each get more crop variants.
+        let extra = large.lazy.filter { $0.isWord && $0.height >= 18 }.prefix(18)
+        let multiscale = !field && !extra.isEmpty
         var words = Array(regions.lazy.filter(\.isWord).prefix(field ? 64 : multiscale ? 30 : 38))
-        for (i, q) in large.lazy.filter({ $0.isWord && $0.height >= 18 }).prefix(18).enumerated() {
+        for (i, q) in extra.enumerated() {
             words.insert(q, at: min(2 * i + 1, words.count))
         }
         // Try both polarities on selected words. In a street scene a sloped

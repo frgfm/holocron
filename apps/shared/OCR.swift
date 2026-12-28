@@ -43,7 +43,7 @@ struct OCR {
     private static let edge = 1536
     private static let bandHeight = 384
     var receipt = false
-    var uprightOnly = false
+    var uprightOnly = false // Skip angled detection on automatic receipts and aligned pages.
     private var grayPage: (CGImage, [UInt8])?
     var field = false
     var textured = false
@@ -164,23 +164,15 @@ struct OCR {
             }
             if !receipt, let scaled = process(gray, w, width, height, { vImageScale_Planar8(&$0, &$1, nil, 0) }) { return scaled }
         }
-        // ImageIO commonly supplies an opaque, unpacked sRGB thumbnail.
-        // Leave other channel orders, profiles and cropped providers to Core Graphics.
+        // Leave other channel orders, profiles and cropped images to Core Graphics.
         if !rgb, !receipt, uprightOnly || (streetPhoto && max(width, height) > 1024),
            width == image.width, height == image.height,
            image.bitmapInfo.rawValue == CGImageAlphaInfo.noneSkipFirst.rawValue,
            image.bitsPerPixel == 32, image.colorSpace?.name == CGColorSpace.sRGB,
-           let data = image.dataProvider?.data, CFDataGetLength(data) == image.bytesPerRow * height {
-            var gray = [UInt8](repeating: 0, count: width * height)
-            let err = (data as Data).withUnsafeBytes { bytes in
-                gray.withUnsafeMutableBytes { dst in
-                    var src = vImage_Buffer(data: UnsafeMutableRawPointer(mutating: bytes.baseAddress!), height: UInt(height), width: UInt(width), rowBytes: image.bytesPerRow)
-                    var out = vImage_Buffer(data: dst.baseAddress!, height: UInt(height), width: UInt(width), rowBytes: width)
-                    return vImageMatrixMultiply_ARGB8888ToPlanar8(&src, &out, [0, 77, 150, 29], 256, nil, 128, 0)
-                }
-            }
-            if err == kvImageNoError { return gray }
-        }
+           let data = image.dataProvider?.data, CFDataGetLength(data) == image.bytesPerRow * height,
+           let gray = process(data as Data, width, width, height, pitch: image.bytesPerRow, {
+               vImageMatrixMultiply_ARGB8888ToPlanar8(&$0, &$1, [0, 77, 150, 29], 256, nil, 128, 0)
+           }) { return gray }
         let pitch = width * (rgb ? 4 : 1)
         var plane = [UInt8](repeating: 255, count: pitch * height)
         try plane.withUnsafeMutableBytes { bytes in
@@ -195,12 +187,13 @@ struct OCR {
         return plane
     }
 
-    private func process(_ gray: [UInt8], _ w: Int, _ width: Int, _ height: Int,
+    private func process(_ pixels: some ContiguousBytes, _ w: Int, _ width: Int, _ height: Int, pitch: Int? = nil,
                          _ transform: (inout vImage_Buffer, inout vImage_Buffer) -> vImage_Error) -> [UInt8]? {
         var result = [UInt8](repeating: 0, count: width * height)
-        let err = gray.withUnsafeBytes { src in
+        let stride = pitch ?? w
+        let err = pixels.withUnsafeBytes { src in
             result.withUnsafeMutableBytes { dst in
-                var a = vImage_Buffer(data: UnsafeMutableRawPointer(mutating: src.baseAddress!), height: UInt(gray.count / w), width: UInt(w), rowBytes: w)
+                var a = vImage_Buffer(data: UnsafeMutableRawPointer(mutating: src.baseAddress!), height: UInt(src.count / stride), width: UInt(w), rowBytes: stride)
                 var b = vImage_Buffer(data: dst.baseAddress!, height: UInt(height), width: UInt(width), rowBytes: width)
                 return transform(&a, &b)
             }
@@ -408,36 +401,34 @@ struct OCR {
         let paper = Ink.levels(gray, 1).1
         let ink = gray.count(where: { Int($0) < paper - 10 })
         if aspect > 0.25, score > -1, paper < 235, 5 * ink < 2 * gray.count { return image }
-        // After averaging to a thumbnail, rows of print vary more across
-        // baselines than along them. Keep both heads for sparse or mixed labels.
-        if page.height >= 960, image === page {
-            // Fine print that fills the page needs the full detector resolution.
-            let large = page.height > 1152
-            if large, 9 * ink > 2 * gray.count { return nil }
-            func margin(_ col: Int, _ step: Int) -> Bool {
-                var energy = 0
-                for row in 1 ..< 128 {
-                    var contrast = 0
-                    for j in 0 ..< 9 {
-                        let i = row * 128 + col + step * j
-                        let p = Int(gray[i])
-                        contrast += max(0, abs(p - Int(gray[i + step])) - abs(p - Int(gray[i - 128])))
-                    }
-                    energy += max(0, contrast - 36)
+        // On the thumbnail, aligned print varies more across rows than along them.
+        guard page.height >= 960, image === page else { return nil }
+        // Fine print that fills the page needs the full detector resolution.
+        let large = page.height > 1152
+        if large, 9 * ink > 2 * gray.count { return nil }
+        func margin(_ col: Int, _ step: Int) -> Bool {
+            var energy = 0
+            for row in 1 ..< 128 {
+                var contrast = 0
+                for j in 0 ..< 9 {
+                    let i = row * 128 + col + step * j
+                    let p = Int(gray[i])
+                    contrast += max(0, abs(p - Int(gray[i + step])) - abs(p - Int(gray[i - 128])))
                 }
-                return energy > 1024
+                energy += max(0, contrast - 36)
             }
-            var x = 0, y = 0, rows = 0
-            for row in 8 ..< 120 {
-                let before = y
-                for i in row * 128 + 8 ..< row * 128 + 120 {
-                    x += abs(Int(gray[i]) - Int(gray[i + 1]))
-                    y += abs(Int(gray[i]) - Int(gray[i + 128]))
-                }
-                if y - before > 3 * 112 { rows += 1 }
-            }
-            uprightOnly = rows > 40 && 2 * y > (large ? 5 : 4) * x && !margin(0, 1) && !margin(127, -1)
+            return energy > 1024
         }
+        var x = 0, y = 0, rows = 0
+        for row in 8 ..< 120 {
+            let before = y
+            for i in row * 128 + 8 ..< row * 128 + 120 {
+                x += abs(Int(gray[i]) - Int(gray[i + 1]))
+                y += abs(Int(gray[i]) - Int(gray[i + 128]))
+            }
+            if y - before > 3 * 112 { rows += 1 }
+        }
+        uprightOnly = rows > 40 && 2 * y > (large ? 5 : 4) * x && !margin(0, 1) && !margin(127, -1)
         return nil
     }
 
@@ -517,19 +508,14 @@ struct OCR {
 
     // Find the angle that concentrates horizontal edges on the fewest rows.
     mutating func straighten(_ image: CGImage, _ guide: CGImage) async throws -> (CGImage, CGImage) {
-        // Apply one transform to the original and its high-contrast copy.
-        func aligned(_ warp: (CGImage) -> CGImage?) throws -> (CGImage, CGImage) {
-            guard let page = warp(image), let input = image === guide ? page : warp(guide) else { throw Failure.image }
-            return (page, input)
-        }
         let w = 48, h = field ? min(320, max(128, image.height)) : 768
         let a = try pixels(guide, width: w, height: h)
         let corners = [a[0], a[w - 1], a[a.count - w], a[a.count - 1]]
         // Keep the original tilt-only preprocessing for format 2 checkpoints.
         if !field, (!receipt || !uprightOnly || image.width < 768), direction != nil,
            corners.filter({ $0 < 235 }).count >= 3, let warp = perspective(guide),
-           let corrected = try? aligned(warp) {
-            return corrected
+           let page = warp(image), let input = image === guide ? page : warp(guide) {
+            return (page, input)
         }
         let ratio = Double(image.width) * Double(h) / Double(image.height * w)
         @Sendable func score(_ k: Int) -> Double {
@@ -554,33 +540,29 @@ struct OCR {
               scores[best] > scores[angles.count / 2] * (field ? 1.05 : 1.015) else { return (image, guide) }
         let angle = angles[best]
         let width = image.width, height = image.height
-        if !receipt, image === guide, let (_, gray) = grayPage,
-           let rotated = process(gray, width, width, height, {
-               vImageRotate_Planar8(&$0, &$1, nil, Float(angle) * .pi / 1440, 255, vImage_Flags(kvImageBackgroundColorFill))
-           }),
-           let result = try grayImage(rotated, width) {
-            grayPage = (result, rotated)
-            return (result, result)
-        }
-        return try aligned { source in
-            let color = source !== guide
-            guard let ctx = CGContext(
-                data: nil,
-                width: width,
-                height: height,
-                bitsPerComponent: 8,
-                bytesPerRow: 0,
-                space: color ? CGColorSpaceCreateDeviceRGB() : CGColorSpaceCreateDeviceGray(),
-                bitmapInfo: color ? CGImageAlphaInfo.noneSkipLast.rawValue : 0
-            ) else { return nil }
+        func rotate(_ source: CGImage, color: Bool = false) throws -> CGImage {
+            guard let ctx = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+                                      space: color ? CGColorSpaceCreateDeviceRGB() : CGColorSpaceCreateDeviceGray(),
+                                      bitmapInfo: color ? CGImageAlphaInfo.noneSkipLast.rawValue : 0)
+            else { throw Failure.image }
             let rect = CGRect(x: 0, y: 0, width: width, height: height)
             ctx.setFillColor(gray: 1, alpha: 1); ctx.fill(rect)
             ctx.translateBy(x: rect.midX, y: rect.midY)
             ctx.rotate(by: CGFloat(angle) * .pi / 1440)
             ctx.interpolationQuality = .high
             ctx.draw(source, in: rect.offsetBy(dx: -rect.midX, dy: -rect.midY))
-            return ctx.makeImage()
+            guard let result = ctx.makeImage() else { throw Failure.image }
+            return result
         }
+        let page = try rotate(image, color: image.colorSpace?.model == .rgb)
+        if !receipt, image === guide, let (source, gray) = grayPage, source === image,
+           let rotated = process(gray, width, width, height, {
+               vImageRotate_Planar8(&$0, &$1, nil, Float(angle) * .pi / 1440, 255, vImage_Flags(kvImageBackgroundColorFill))
+           }) {
+            grayPage = (page, rotated)
+            return (page, page)
+        }
+        return try (page, image === guide && page.colorSpace?.model != .rgb ? page : rotate(guide))
     }
 
     // Partition small items into a bounded number of tasks. Reassemble
@@ -617,9 +599,9 @@ struct OCR {
 
     private static let ink: [Float] = (0 ... 255).map { 1 - Float($0) / 255 }
 
-    private func detect(_ image: CGImage, edge: Int, codesOnly: Bool = false, reverse: Bool = false) async throws
-        -> (w: Int, h: Int, stride: Int, scale: Vec, normal: [Float], angled: [Float], codes: [Barcode], art: [Float])
-    {
+    private typealias Maps = (w: Int, h: Int, stride: Int, scale: Vec, normal: [Float], angled: [Float], codes: [Barcode], art: [Float])
+
+    private func detect(_ image: CGImage, edge: Int, codesOnly: Bool = false, reverse: Bool = false) async throws -> Maps {
         let scale = Double(edge) / Double(max(image.width, image.height))
         // Preserve the vertical pitch of fine print while reducing horizontal work.
         let narrow = uprightOnly && !receipt && image.height <= 1152 && !codesOnly
@@ -729,17 +711,21 @@ struct OCR {
         return try await full.scan(image)
     }
 
-    // At a smaller scale a whole shop sign fits in the detector's receptive
-    // field. Reverse the contrast here but keep the original ink for reading.
+    // Keep horizontal detections if crosshatching overwhelms the angled map.
+    private func orientedParts(_ m: inout Maps, fallback: Bool) throws -> [Component] {
+        guard !m.angled.isEmpty else { return [] }
+        do {
+            let parts = try components(&m.angled, stride: m.stride / 2, width: (m.w + 1) / 2, height: (m.h + 1) / 2,
+                                       threshold: streetPhoto ? 0.75 : sparse ? -2.4 : -1.05, peak: streetPhoto ? 3.25 : 2.1, minimum: 3)
+            return streetPhoto ? parts.sorted { $0.score > $1.score } : parts
+        } catch Failure.dense where fallback { return [] }
+    }
+
+    // Fit large signs into the detector's receptive field. Read the original ink.
     private func largeSigns(_ image: CGImage) async throws -> [Region] {
         var m = try await detect(image, edge: 768, reverse: true)
-        let stride = m.stride / 2
-        let parts: [Component]
-        do {
-            parts = try components(&m.angled, stride: stride, width: (m.w + 1) / 2, height: (m.h + 1) / 2,
-                                   threshold: 0.75, peak: 3.25, minimum: 3)
-        } catch Failure.dense { return [] }
-        return try await angled(parts.sorted { $0.score > $1.score }, data: m.angled, stride: stride, scale: m.scale)
+        let parts = try orientedParts(&m, fallback: true)
+        return try await angled(parts, data: m.angled, stride: m.stride / 2, scale: m.scale)
     }
 
     private func scan(_ sourceImage: CGImage) async throws -> ([Line]?, [Barcode]) {
@@ -816,19 +802,7 @@ struct OCR {
             )
             // On an upright receipt, a column of prices can resemble a vertical word.
             let slip = receipt && h > w && horizontal.lazy.filter { $0.right - $0.left > w / 12 }.prefix(12).count == 12
-            let others: [Component]
-            do {
-                others = slip || maps.angled.isEmpty ? [] : try components(
-                    &maps.angled, stride: width / 2, width: (w + 1) / 2, height: (h + 1) / 2,
-                    threshold: streetPhoto ? 0.75 : (sparse ? -2.4 : -1.05),
-                    peak: streetPhoto ? 3.25 : 2.1, minimum: 3
-                )
-            } catch Failure.dense where !horizontal.isEmpty {
-                // Crosshatching can overwhelm the angled branch on an otherwise readable page.
-                others = []
-            }
-            // Clutter near the top of a photo must not exhaust the crop budget.
-            let ranked = streetPhoto ? others.sorted { $0.score > $1.score } : others
+            let ranked = slip ? [] : try orientedParts(&maps, fallback: !horizontal.isEmpty)
             let geometry = maps.angled
             async let candidates = angled(ranked, data: geometry, stride: width / 2, scale: scale)
             if streetPhoto {
@@ -1347,15 +1321,14 @@ struct OCR {
             let lines = options[index ..< index + group.count].compactMap { $0 }.filter {
                 $0.confidence >= threshold && $0.text.lazy.filter { $0.isLetter || $0.isNumber }.prefix(3).count == 3
             }
-            guard !lines.isEmpty else { return nil }
             let votes = lines.reduce(into: [String: Float]()) { $0[$1.text, default: 0] += 1 }
             func score(_ line: Line) -> Float {
-                let copies = votes[line.text]!
+                let copies = votes[line.text, default: 0]
                 guard signs && !field else { return line.confidence + 0.014 * copies }
                 if wideScene { return line.signScore + 0.018 * copies }
                 return line.confidence + 0.021 * copies + 0.0025 * Float(min(10, line.text.count))
             }
-            let best = lines.max(by: { score($0) < score($1) })!
+            guard let best = lines.max(by: { score($0) < score($1) }) else { return nil }
             if wideScene, best.confidence < 0.737, votes[best.text] == 1 { return nil }
             // Repeated bars often look like a short word. Check a second crop.
             if signs, !field, best.text.count == 3, best.confidence < threshold + 0.05,
@@ -1596,9 +1569,8 @@ struct OCR {
         guard !lines.isEmpty else { return [] }
         if receipt {
             var heights = lines.map { Float($0.box.height) }
-            let ordered = Self.clusters(lines, 0.65 * Self.median(&heights), \.box.maxY)
+            return Self.clusters(lines, 0.65 * Self.median(&heights), \.box.maxY)
                 .flatMap { $0.sorted { $0.box.minX < $1.box.minX } }
-            return lines.allSatisfy { $0.transform.a == -1 } ? ordered.reversed() : ordered
         }
         // Once column order is known, only classify the margins with a sample of body context.
         let sample = columns ? lines.indices.filter {
@@ -1675,7 +1647,7 @@ struct OCR {
 
     private func upright(_ boxes: [CGRect], _ page: [UInt8], _ width: Int) async throws -> [Line] {
         let scale = field || (uprightOnly && !receipt && page.count / width > 1152) ? 0.81 : 0.86
-        let inverted = receipt ? try await upsideDown(boxes, page, width) : false
+        let inverted = receipt || uprightOnly ? try await upsideDown(boxes, page, width) : false
         let crops = try await Self.concurrent(boxes) { box in
             guard let (ink, tight) = crop(box, page, width) else {
                 return Strip(local: box, transform: .identity, pixels: [Float](repeating: 1, count: 384), ink: box, width: 4)
@@ -1728,6 +1700,8 @@ struct OCR {
                 lines.append(line)
             } else { margin.append(line) }
         }
-        return try await order(lines, size, columns: columns && extras.isEmpty) + margin
+        var ordered = try await order(lines, size, columns: columns && extras.isEmpty)
+        if (receipt || uprightOnly), lines.allSatisfy({ $0.transform.a == -1 }) { ordered.reverse() }
+        return ordered + margin
     }
 }
