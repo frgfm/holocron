@@ -196,17 +196,6 @@ private struct Preview: UIViewRepresentable {
     func updateUIView(_: Surface, context _: Context) {}
 }
 
-enum ScanMode: String, CaseIterable {
-    case photo = "Photo", receipt = "Receipt", live = "Live", field = "Field"
-}
-
-private extension CGRect {
-    var field: CGRect {
-        let w = min(width, 3 * height) * 0.9
-        return CGRect(x: midX - w / 2, y: midY - w / 6, width: w, height: w / 3)
-    }
-}
-
 struct Capture: View {
     @StateObject private var camera = Camera()
     @Environment(\.scenePhase) private var phase
@@ -216,28 +205,32 @@ struct Capture: View {
     @State private var picking = false
     @State private var failed = false
     @State private var result: ResultPage?
-    @State private var frameSize = CGSize(width: 3, height: 4)
     @State private var liveError: String?
     #if targetEnvironment(simulator)
-        @State private var frame: Data?
+        @State private var simulated: PhotosPickerItem?
+        @State private var frame = Capture.example("Receipt")
     #endif
     let reader: Reader
-    @Binding var mode: ScanMode
+    @Binding var live: Bool
     let accept: (Source) -> Void
 
-    private var live: Bool { mode == .live || mode == .field }
     private var active: Bool { phase == .active && !document && !picking }
-    private var ready: Bool { camera.status == .ready || camera.status == .shooting }
     #if targetEnvironment(simulator)
-        private var reading: Bool { active && live && frame != nil }
+        private var ready: Bool { frame != nil }
     #else
-        private var reading: Bool { active && live && ready }
+        private var ready: Bool { camera.status == .ready || camera.status == .shooting }
     #endif
+    private var reading: Bool { active && live && ready }
 
     var body: some View {
+        let canCapture = ready && (!live || result != nil)
         VStack(spacing: 0) {
             HStack(spacing: 9) {
                 Menu {
+                    if VNDocumentCameraViewController.isSupported {
+                        Button("Scan multiple pages", systemImage: "doc.on.doc") { document = true }.disabled(!ready)
+                        Divider()
+                    }
                     Button("Try mixed directions", systemImage: "text.viewfinder") { sample("Sample") }
                     Button("Try barcodes and QR", systemImage: "qrcode") { sample("Codes") }
                     Button("Try a receipt", systemImage: "receipt") { sample("Receipt") }
@@ -249,32 +242,25 @@ struct Capture: View {
                             .foregroundStyle(Color.pruneLight).accessibilityHidden(true)
                         Text("Holocron").font(.title3.weight(.semibold)).tracking(-0.6)
                         Image(systemName: "chevron.down").font(.caption2.weight(.bold)).foregroundStyle(.secondary)
-                    }
-                }.accessibilityLabel("Holocron")
+                    }.dynamicTypeSize(...DynamicTypeSize.large).frame(minHeight: 44)
+                }.accessibilityLabel("Holocron").disabled(camera.status == .shooting)
                 Spacer()
-                #if targetEnvironment(simulator)
-                    Text("Simulator").font(.caption.monospaced()).foregroundStyle(.secondary)
-                #else
-                    if ready {
-                        Button { camera.light() } label: {
-                            Image(systemName: camera.lit ? "flashlight.on.fill" : "flashlight.off.fill")
-                                .foregroundStyle(camera.lit ? Color.pruneLight : .white)
-                                .frame(width: 44, height: 44)
-                        }.accessibilityLabel(camera.lit ? "Turn off light" : "Turn on light")
-                    }
-                #endif
+                Picker("Camera", selection: $live) {
+                    Text("Capture").tag(false)
+                    Text("Live").tag(true)
+                }
+                .pickerStyle(.segmented).frame(maxWidth: 162)
+                .disabled(camera.status == .shooting)
+                .sensoryFeedback(.selection, trigger: live)
             }.frame(height: 54).padding(.horizontal, 18)
             ZStack {
                 Color(white: 0.10)
                 #if targetEnvironment(simulator)
-                    if let frame, let image = UIImage(data: frame) {
-                        Image(uiImage: image).resizable().scaledToFit()
-                    } else {
-                        Button { picking = true } label: {
-                            Label("Load a photo into the viewfinder", systemImage: "photo")
-                                .font(.subheadline).foregroundStyle(.secondary).padding()
-                        }
-                    }
+                    PhotosPicker(selection: $simulated, matching: .images) {
+                        if let frame, let image = UIImage(data: frame) {
+                            Image(uiImage: image).resizable().scaledToFit()
+                        } else { ProgressView() }
+                    }.accessibilityLabel("Change simulated camera image")
                 #else
                     if ready { Preview(camera: camera).allowsHitTesting(false) }
                     if camera.status == .starting { ProgressView().tint(Color.pruneLight) }
@@ -295,7 +281,7 @@ struct Capture: View {
                     }
                 #endif
                 if reading {
-                    LiveOverlay(page: result, error: liveError, frame: mode == .field ? frameSize : nil)
+                    LiveOverlay(page: result, error: liveError)
                         .allowsHitTesting(false)
                 } else {
                     FrameGuide().stroke(
@@ -321,16 +307,6 @@ struct Capture: View {
             .clipShape(RoundedRectangle(cornerRadius: 18))
             .contentShape(Rectangle())
             .onTapGesture { tap in camera.focus(at: tap) }
-            HStack(spacing: 0) {
-                ForEach(ScanMode.allCases, id: \.self) { choice in
-                    Button { mode = choice } label: {
-                        Text(choice.rawValue)
-                            .font(.subheadline.weight(mode == choice ? .bold : .medium))
-                            .foregroundStyle(mode == choice ? Color.pruneLight : Color.white.opacity(0.65))
-                            .frame(minWidth: 66, minHeight: 44).contentShape(Rectangle())
-                    }.accessibilityAddTraits(mode == choice ? .isSelected : [])
-                }
-            }.disabled(camera.status == .shooting).sensoryFeedback(.selection, trigger: mode)
             HStack {
                 Button { picking = true } label: { tool("photo", "Photos") }
                 Spacer()
@@ -341,25 +317,18 @@ struct Capture: View {
                             if live { Image(systemName: "pause.fill").font(.title2).foregroundStyle(.white) }
                         }
                 }.accessibilityLabel(live ? "Freeze text" : "Capture text")
-                    .disabled(live && result == nil)
-                #if !targetEnvironment(simulator)
-                    .disabled(!ready)
-                #endif
-                    .opacity(live && result == nil ? 0.45 : 1)
+                    .disabled(!canCapture).opacity(canCapture ? 1 : 0.45)
                 Spacer()
-                #if targetEnvironment(simulator)
-                    Button { frame = nil; photo = nil } label: { tool("xmark.circle", "Clear") }
-                        .disabled(frame == nil)
-                #else
-                    if VNDocumentCameraViewController.isSupported {
-                        Button { document = true } label: { tool("doc.on.doc", "Pages") }.disabled(!ready)
-                    } else { Color.clear.frame(width: 72, height: 56) }
-                #endif
+                Button { camera.light() } label: {
+                    tool(camera.lit ? "flashlight.on.fill" : "flashlight.off.fill", "Light")
+                        .foregroundStyle(camera.lit ? Color.pruneLight : .white)
+                }.accessibilityLabel(camera.lit ? "Turn off light" : "Turn on light")
+                    .disabled(camera.status != .ready).opacity(camera.status == .ready ? 1 : 0.4)
             }.padding(.horizontal, 24).disabled(camera.status == .shooting)
                 .frame(height: 94)
         }
         .buttonStyle(.plain)
-        .task(id: reading ? mode : nil) {
+        .task(id: reading) {
             result = nil
             liveError = nil
             guard reading else { return }
@@ -373,31 +342,27 @@ struct Capture: View {
                     camera.stream(frames, enabled: true)
                     defer { camera.stream(frames, enabled: false) }
                     for await buffer in frames.pipe.stream {
-                        let next = ContinuousClock.now + .milliseconds(mode == .field ? 66 : 200)
+                        let next = ContinuousClock.now + .milliseconds(200)
                         try await readLive(CIImage(cvPixelBuffer: buffer).oriented(.right))
                         try await Task.sleep(until: next, clock: .continuous)
                     }
-                    if !Task.isCancelled { liveError = "Live unavailable. Switch to Photo." }
+                    if !Task.isCancelled { liveError = "Live unavailable. Switch to Capture." }
                 #endif
             } catch {
                 if !Task.isCancelled { result = nil; liveError = error.localizedDescription }
             }
         }
         .photosPicker(isPresented: $picking, selection: $photo, matching: .images)
+        .onChange(of: photo) { if let photo { accept(.photo(photo)) } }
         #if targetEnvironment(simulator)
-            .task(id: photo) {
+            .task(id: simulated) {
+                guard let simulated else { return }
                 frame = nil
-                guard let photo else { return }
-                guard let data = try? await photo.loadTransferable(type: Data.self),
-                      UIImage(data: data) != nil
-                else {
-                    if !Task.isCancelled { failed = true }
-                    return
-                }
-                if !Task.isCancelled { frame = data }
+                let data = try? await simulated.loadTransferable(type: Data.self)
+                guard !Task.isCancelled else { return }
+                if let data, UIImage(data: data) != nil { frame = data }
+                else { frame = Capture.example("Receipt"); failed = true }
             }
-        #else
-            .onChange(of: photo) { if let photo { accept(.photo(photo, field: mode == .field)) } }
         #endif
             .task(id: active) { if active { await camera.start() } else { camera.stop() }}
             .onDisappear { camera.stop() }
@@ -416,10 +381,8 @@ struct Capture: View {
 
     private func readLive(_ image: CIImage) async throws {
         do {
-            let field = mode == .field
-            let page = try await reader.live(field ? image.cropped(to: image.extent.field.integral) : image, field: field)
+            let page = try await reader.live(image)
             try Task.checkCancellation()
-            frameSize = image.extent.size
             result = page
             liveError = nil
         } catch OCR.Failure.dense {
@@ -429,10 +392,12 @@ struct Capture: View {
         }
     }
 
+    private static func example(_ name: String) -> Data? {
+        Bundle.main.url(forResource: name, withExtension: "png").flatMap { try? Data(contentsOf: $0) }
+    }
+
     private func sample(_ name: String) {
-        guard let url = Bundle.main.url(forResource: name, withExtension: "png"),
-              let data = try? Data(contentsOf: url) else { failed = true; return }
-        mode = name == "Receipt" ? .receipt : .photo
+        guard let data = Self.example(name) else { failed = true; return }
         accept(.snap(data))
     }
 
@@ -442,7 +407,7 @@ struct Capture: View {
             return
         }
         #if targetEnvironment(simulator)
-            if let frame { accept(.snap(frame)) } else { picking = true }
+            if let frame { accept(.snap(frame)) }
         #else
             camera.take { data in
                 if let data { accept(.snap(data)) } else { failed = true }
@@ -454,14 +419,15 @@ struct Capture: View {
         VStack(spacing: 7) {
             Image(systemName: symbol).font(.title2)
             Text(name).font(.caption.weight(.medium))
-        }.frame(width: 72, height: 60).contentShape(Rectangle())
+        }.dynamicTypeSize(...DynamicTypeSize.accessibility1)
+            .lineLimit(1).minimumScaleFactor(0.75)
+            .frame(width: 72, height: 72).contentShape(Rectangle())
     }
 }
 
 private struct LiveOverlay: View {
     let page: ResultPage?
     let error: String?
-    let frame: CGSize?
 
     var body: some View {
         let size = CGSize(width: page?.image.width ?? 1, height: page?.image.height ?? 1)
@@ -476,13 +442,7 @@ private struct LiveOverlay: View {
         let code = codes.first { $0.contains(center, padding: size.width * 0.02) } ?? (lines.isEmpty ? codes.first : nil)
         let index = code == nil ? lines.indices.min { distance(lines[$0]) < distance(lines[$1]) } : nil
         let caption = code?.type ?? index.map { lines[$0].text }
-        return GeometryReader { geo in
-            let bounds = CGRect(origin: .zero, size: geo.size)
-            let rect = frame.map { AVMakeRect(aspectRatio: $0, insideRect: bounds).field } ?? bounds
-            Highlights(lines: lines, size: size, selection: index, codes: codes, selectedCode: code)
-                .overlay { if frame != nil { FrameGuide().stroke(.white, lineWidth: 2).shadow(radius: 2) } }
-                .frame(width: rect.width, height: rect.height).position(x: bounds.midX, y: bounds.midY)
-        }
+        return Highlights(lines: lines, size: size, selection: index, codes: codes, selectedCode: code)
             .overlay(alignment: .bottom) {
                 Text(error ?? caption ?? (page == nil ? "Reading…" : "No text found"))
                     .font(.body.weight(.medium)).lineLimit(2).minimumScaleFactor(0.8)

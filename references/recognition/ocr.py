@@ -9,7 +9,13 @@ import torch
 
 from holocron.models.recognition import ConvCTCRecognizer, PairwiseLayout
 from holocron.trainer import resolve_device
-from references.recognition.page_detection import CropDirection, MixedDetector, direction_classifier, line_detector
+from references.recognition.page_detection import (
+    CropDirection,
+    MixedDetector,
+    ReceiptRouter,
+    direction_classifier,
+    line_detector,
+)
 from references.recognition.runtime import PRINT_ROLES, ROLES, CompactOCR, main
 
 
@@ -100,7 +106,8 @@ class DocumentOCR(CompactOCR):
         self.scan = scan
         self.receipt = receipt
         self.field = field
-        self.multiple = 4 if self.device.type == "cpu" else 128
+        # Extra padded frames change the right edge of the CTC context.
+        self.multiple = 128 if self.device.type == "mps" else 4
         self.detector = (
             MixedDetector(codes=version >= 4, scenes=version == 6, signs=checkpoint.get("signs", False))
             if version >= 3
@@ -114,6 +121,12 @@ class DocumentOCR(CompactOCR):
         if version >= 5:
             self.reader = ReceiptReader(self.reader, scenes=version == 6)
         self.layout = PairwiseLayout(len(checkpoint["roles"]))
+        if "router" in checkpoint:
+            self.router = ReceiptRouter()
+            self.router.load_state_dict(checkpoint.pop("router"))
+            self.router.eval().to(self.device)
+            self.layout.local.bias = self.layout.global_nodes.bias = None
+            checkpoint["router"] = True
         for name, model in (("detector", self.detector), ("reader", self.reader), ("layout", self.layout)):
             model.load_state_dict(checkpoint.pop(name))
             model.eval()
@@ -124,9 +137,15 @@ class DocumentOCR(CompactOCR):
         self.metadata = checkpoint
 
     @torch.inference_mode()
-    def _run(self, name, **inputs):
+    def _run(self, name, *, skip_upright=False, **inputs):
+        if skip_upright:
+            _, _, angles, codes = self.detector.detect(torch.from_numpy(inputs["images"]).to(self.device))
+            return None, angles.cpu().numpy(), codes.cpu().numpy()
+        # A fixed field profile skips the unused receipt and plate projections.
         tensors = [
-            torch.from_numpy(a).to(self.device if name != "layout" and k != "lengths" else "cpu")
+            tuple(a.tolist())
+            if k == "profile" and a.shape == (3,) and not a[0] and not a[2]
+            else torch.from_numpy(a).to(self.device if name != "layout" and k != "lengths" else "cpu")
             for k, a in inputs.items()
         ]
         output = getattr(self, name)(*tensors)

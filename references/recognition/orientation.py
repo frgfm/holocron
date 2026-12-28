@@ -5,8 +5,6 @@
 
 """Fit a line axis to each connected strip and recover its reading direction."""
 
-import math
-
 import holocron_print as native
 import numpy as np
 from PIL import Image
@@ -19,24 +17,34 @@ _CORNERS = np.array([[0, 1, 2, 3], [1, 0, 3, 2], [3, 2, 1, 0], [2, 3, 0, 1]])
 
 def rectified_strip(image, quad, output=None):
     # Keep array inputs as arrays so many crops can share the same page pixels.
-    points = np.array(quad, np.float32)
-    sides = np.linalg.norm(points - points[[3, 0, 1, 2]], axis=1)
-    w = max(1, round(float((sides[1] + sides[3]) / 2)))
-    h = max(1, round(float((sides[0] + sides[2]) / 2)))
+    points = np.asarray(quad, np.float32)
     if output:
         w, h = output
+    else:
+        sides = np.linalg.norm(points - points[[3, 0, 1, 2]], axis=1)
+        w = max(1, round(float((sides[1] + sides[3]) / 2)))
+        h = max(1, round(float((sides[0] + sides[2]) / 2)))
+    return next(rectified_strips(image, points[None], [(w, h)]))
+
+
+def rectified_strips(image, quads, sizes):
     # Clip before cropping. Pillow fills out-of-page pixels with black.
     pil = isinstance(image, Image.Image)
     size = image.size if pil else image.shape[::-1]
-    lo = np.clip(np.floor(points.min(0)).astype(int) - 2, 0, np.subtract(size, 1))
-    hi = np.clip(np.ceil(points.max(0)).astype(int) + 2, lo + 1, size)
-    crop = np.asarray(image.crop((*lo, *hi)).convert("L")) if pil else image[lo[1] : hi[1], lo[0] : hi[0]]
-    points -= lo
-    target = np.array([[0, 0], [w, 0], [w, h], [0, h]], np.float32)
+    points = np.asarray(quads, np.float32)
+    lo = np.clip(np.floor(points.min(1)).astype(int) - 2, 0, np.subtract(size, 1))
+    hi = np.clip(np.ceil(points.max(1)).astype(int) + 2, lo + 1, size)
+    target = np.float32(sizes)[:, None] * np.float32([[0, 0], [1, 0], [1, 1], [0, 1]])
     # Quads describe pixel edges. The sampler maps integer pixel centers.
     # Without the half-pixel translation a reflection loses the last column.
-    pixels = warp(crop, perspective(target - 0.5, points - 0.5), (w, h), border=255, cubic=True)
-    return Image.fromarray(pixels) if pil else pixels
+    maps = perspective(target - 0.5, points - lo[:, None].astype(np.float32) - 0.5)
+
+    for start, end, matrix, output in zip(lo, hi, maps, sizes, strict=True):
+        crop = (
+            np.asarray(image.crop((*start, *end)).convert("L")) if pil else image[start[1] : end[1], start[0] : end[0]]
+        )
+        pixels = warp(crop, matrix, output, border=255, cubic=True)
+        yield Image.fromarray(pixels) if pil else pixels
 
 
 def thumbnail(coverage, rng=None):
@@ -55,40 +63,41 @@ def regions(out, scale, *, strong=2.1, signs=False):
     # The long axis of the center pixels is more precise than an average
     # angle, especially on long lines. The learned axis handles short labels.
     active = np.flatnonzero(out[0] >= (1.3 if signs else -1.05)).astype(np.int32)
-    groups = native.components(active, out.shape[:0:-1])
+    groups = [g for g in native.components(active, out.shape[:0:-1]) if len(g) >= 3]
+    if not groups:
+        return
+    lengths = np.fromiter(map(len, groups), np.intp)
+    start = lengths.cumsum() - lengths
+    ids = np.repeat(np.arange(len(groups)), lengths)
+    y, x = np.divmod(np.concatenate(groups), out.shape[2])
+    score, z, a, b = out[:, y, x]
+    peak = np.maximum.reduceat(score, start)
+    keep = np.flatnonzero(peak >= strong)
     if signs:
-        scores = out[0].ravel()
-        groups.sort(key=lambda g: scores[g].max(), reverse=True)
-    for group in groups:
-        if len(group) < 3:
-            continue
-        y, x = np.divmod(group, out.shape[2])
-        data = out[:, y, x]
-        if data[0].max() < strong:
-            continue
-        height = 16 * math.exp(float(np.clip(np.median(data[1]), -3, 3)))
-        coords = np.stack((x, y), axis=1) * 2 + 1
-        center = coords.mean(0)
-        points = coords - center
-        xx, xy, _, yy = (points.T @ points).ravel()
-        angle = math.atan2(2 * xy, xx - yy) / 2
-        if max(xx, yy) < 0.22 * len(group) * height**2:
-            a, b = data[2:].mean(1)
-            angle = math.atan2(b, a) / 2
-        if angle < -math.pi / 4:
-            angle += math.pi
-        delta = math.remainder(angle, math.pi / 2)
-        if abs(delta) < math.radians(2 if signs else 4):
-            angle -= delta
-        axis = np.array([math.cos(angle), math.sin(angle)])
-        normal = np.array([-axis[1], axis[0]])
-        offsets = points @ axis
-        left = offsets.min() - 1 - 0.24 * height
-        right = offsets.max() + 1 + 0.24 * height
-        top = center - normal * (0.66 * height)
-        bottom = center + normal * (0.66 * height)
-        quad = np.array([top + left * axis, top + right * axis, bottom + right * axis, bottom + left * axis])
-        yield quad * scale
+        keep = keep[(-peak[keep]).argsort(kind="stable")]
+    # The two middle elements coincide for odd groups.
+    z = z[np.lexsort((z, ids))]
+    mid = start + lengths // 2
+    height = 16 * np.exp(((z[mid] + z[mid - 1 + lengths % 2]) * 0.5).astype(float).clip(-3, 3))
+
+    def total(value):
+        return np.add.reduceat(value, start)
+
+    center = np.stack((2 * total(x) / lengths + 1, 2 * total(y) / lengths + 1), 1)
+    dx, dy = np.stack((x, y)) * 2 + 1 - center[ids].T
+    xx, xy, yy = total(dx * dx), total(dx * dy), total(dy * dy)
+    short = np.maximum(xx, yy) < 0.22 * lengths * height**2
+    theta = np.where(short, np.arctan2(total(b) / lengths, total(a) / lengths), np.arctan2(2 * xy, xx - yy)) / 2
+    theta[theta < -np.pi / 4] += np.pi
+    snap = np.rint(theta / (np.pi / 2)) * (np.pi / 2)
+    theta = np.where(abs(theta - snap) < np.deg2rad(2 if signs else 4), snap, theta)
+    axis = np.stack((np.cos(theta), np.sin(theta)), 1)
+    offsets = dx * axis[ids, 0] + dy * axis[ids, 1]
+    left = axis * (np.minimum.reduceat(offsets, start) - 1 - 0.24 * height)[:, None]
+    right = axis * (np.maximum.reduceat(offsets, start) + 1 + 0.24 * height)[:, None]
+    v = axis[:, ::-1] * [-0.66, 0.66] * height[:, None]
+    corners = np.stack((left - v, right - v, right + v, left + v), 1)
+    yield from (center[:, None] + corners)[keep] * scale
 
 
 def strip(image, quad, *, extend=False):
@@ -395,7 +404,7 @@ def sensors(image, q):
     x = u * (0.6 * h / w)[:, None]
     y = v * 0.2
     wide = q + np.stack((-x - y, x - y, x + y, y - x), 1)
-    pictures = np.stack([rectified_strip(image, box, (96, 16)) for box in wide])
+    pictures = np.stack(tuple(rectified_strips(image, wide, [(96, 16)] * len(wide))))
     lo, mid, hi = np.percentile(pictures, [6, 50, 94], axis=(1, 2), keepdims=True)
     flip = mid + 3 * pictures[:, [0, -1], 12:-12].mean((1, 2), keepdims=True) < 2 * (lo + hi)
     pixels = (pictures - lo) / np.maximum(8, hi - lo)

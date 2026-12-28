@@ -7,6 +7,7 @@
 
 import argparse
 import json
+import zlib
 from copy import deepcopy
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -32,17 +33,18 @@ class AlignedUp(torch.nn.Module):
 
 
 class SceneDetector(torch.nn.Module):
-    """Skip the full-resolution decoder when the app only needs angles and codes."""
+    """Share the encoder and run only the required text branches."""
 
     def __init__(self, model, image):
         super().__init__()
-        self.net = torch.jit.trace_module(
-            model, {"detect": image, "upright": model.detect(image)[:2]}, check_trace=False
-        )
+        first, second, features, _ = model.shared(image)
+        self.net = torch.jit.trace_module(model, {"shared": image, "upright": (first, second)}, check_trace=False)
+        self.angles = torch.jit.trace(model.oriented, features, check_trace=False)
 
     def forward(self, images: torch.Tensor, skip: torch.Tensor):
-        first, second, angles, codes = self.net.detect(images)
-        # A small placeholder keeps the same output names on both paths.
+        first, second, features, codes = self.net.shared(images)
+        # -1 upright, 0 both, 1 rotated, 2 codes only. Keep the output names stable.
+        angles = self.angles(features) if torch.abs(skip[0] - 0.5) < 1 else codes * 0
         normal = self.net.upright(first, second) if skip[0] < 0.5 else codes[:, :3] * 0
         return normal, angles, codes
 
@@ -95,7 +97,7 @@ def pack_reader(reader, threshold):
 
 
 @torch.inference_mode()
-def export(checkpoint: Path, output: Path) -> None:
+def export(checkpoint: Path, output: Path, *, sign_recipe: Path | None = None) -> None:
     import coremltools as ct  # ty: ignore[import-not-found]  # noqa: PLC0415
     import coremltools.optimize.coreml as opt  # ty: ignore[import-not-found]  # noqa: PLC0415
 
@@ -111,14 +113,35 @@ def export(checkpoint: Path, output: Path) -> None:
     with TemporaryDirectory(dir=output.parent) as tmp:
         folder = Path(tmp) / "Models"
         folder.mkdir()
+        if sign_recipe:
+            terms = json.loads(sign_recipe.read_text(encoding="utf-8")).get("vocabulary", ())
+            words = sorted({
+                w.lower() for group in terms for w in group if 3 <= len(w) <= 12 and w.isascii() and w.isalpha()
+            })
+            if not words or not net.metadata.get("signs"):
+                raise ValueError("expected a sign checkpoint and a recipe with --sign-words")
+            # Raw DEFLATE matches NSData.decompressed(using: .zlib).
+            compressor = zlib.compressobj(9, wbits=-15)
+            (folder / "street.words").write_bytes(compressor.compress("\n".join(words).encode()) + compressor.flush())
 
         def convert(name, inputs, outputs, examples):
             model = getattr(net, name)
             deployed = pack_reader(model, 512) if name == "reader" and version >= 5 else model
+            if name == "router":
+                # Fold the non-affine norms explicitly. Tracing them directly
+                # can change the decision even on uniformly white inputs.
+                deployed = deepcopy(model)
+                layers = deployed.features
+                for i in (0, 4):
+                    layers[i] = torch.nn.utils.fuse_conv_bn_eval(layers[i], layers[i + 1])
+                    layers[i + 1] = torch.nn.Identity()
+            # Keep the small decision graphs in FP32. Reduced precision can
+            # give the router a large score on a uniformly white thumbnail.
+            full = name in {"layout", "router"}
             if name == "detector" and net.metadata.get("signs"):
                 traced = torch.jit.script(SceneDetector(model, examples[0][0]))
                 inputs.append(ct.TensorType("skip", shape=(1,), dtype=np.float32))
-                examples = [(*args, torch.tensor([flag])) for args in examples for flag in (0.0, 1.0)]
+                examples = [(*args, torch.tensor([flag])) for args in examples for flag in (-1.0, 0.0, 1.0, 2.0)]
             else:
                 traced = torch.jit.trace(deployed, examples[0], check_trace=False)
             program = ct.convert(
@@ -126,10 +149,10 @@ def export(checkpoint: Path, output: Path) -> None:
                 inputs=inputs,
                 outputs=[ct.TensorType(key, dtype=np.float32) for key in outputs],
                 minimum_deployment_target=ct.target.iOS17,
-                compute_precision=ct.precision.FLOAT32 if name == "layout" else ct.precision.FLOAT16,
+                compute_precision=ct.precision.FLOAT32 if full else ct.precision.FLOAT16,
                 compute_units=ct.ComputeUnit.CPU_ONLY,
             )
-            if name != "layout":
+            if not full:
                 # Keep small sign projections in FP16 without changing fusion.
                 threshold = 8192 if name == "reader" and net.metadata.get("signs") else 512
                 quantizer = opt.OpLinearQuantizerConfig(mode="linear_symmetric", weight_threshold=threshold)
@@ -140,14 +163,16 @@ def export(checkpoint: Path, output: Path) -> None:
             for args in examples:
                 results = saved.predict({i.name: a.numpy() for i, a in zip(inputs, args, strict=True)})
                 expected = model(*args[:1]) if name == "detector" else model(*args)
-                if name == "detector" and len(args) == 2 and args[1].item():
-                    expected = torch.zeros_like(expected[2][:, :3]), *expected[1:]
+                if name == "detector" and len(args) == 2:
+                    flag = args[1].item()
+                    normal, angles, codes = expected
+                    expected = normal if flag <= 0 else codes[:, :3] * 0, angles if flag in {0, 1} else codes * 0, codes
                 for key, tensor in zip(outputs, expected if isinstance(expected, tuple) else (expected,), strict=True):
                     value = results[key]
                     if value.shape != tuple(tensor.shape) or not np.isfinite(value).all():
                         raise ValueError(f"invalid {name} output {key}")
                     error = np.abs(value - tensor.numpy()).mean()
-                    if error > (0.001 if name == "layout" else 0.25):
+                    if error > (0.001 if full else 0.25):
                         raise ValueError(f"{name} mean absolute error {error}")
                     print(name, key, value.shape, float(error))
 
@@ -199,10 +224,20 @@ def export(checkpoint: Path, output: Path) -> None:
             ["roles", "scores"],
             [(torch.rand(n, 10, generator=rng),) for n in (5, 1, 29)],
         )
+        if net.metadata.get("router"):
+            convert(
+                "router",
+                [ct.TensorType("images", shape=(1, 1, 128, 128)), ct.TensorType("aspect", shape=(1,))],
+                ["score"],
+                [
+                    (torch.ones(1, 1, 128, 128), torch.zeros(1)),
+                    (torch.rand(1, 1, 128, 128, generator=rng), torch.tensor([0.6])),
+                ],
+            )
         info = {key: net.metadata[key] for key in ("alphabet", "roles", "parameters")}
         if version >= 3:
             info.update(format=version, scene_order=net.metadata["scene_order"])
-        info.update({key: True for key in ("register", "signs", "rectify") if net.metadata.get(key)})
+        info.update({key: True for key in ("register", "signs", "rectify", "router") if net.metadata.get(key)})
         info["checkpoint_sha256"] = _sha256(checkpoint)
         (folder / "ocr.json").write_text(json.dumps(info, ensure_ascii=False) + "\n", encoding="utf-8")
         folder.rename(output)
@@ -212,6 +247,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("checkpoint", type=Path)
     parser.add_argument("output", type=Path)
+    parser.add_argument("--sign-recipe", type=Path, help="Reuse a synthetic sign vocabulary in the Swift decoder")
     args = parser.parse_args()
     torch.set_num_threads(2)
-    export(args.checkpoint, args.output)
+    export(args.checkpoint, args.output, sign_recipe=args.sign_recipe)

@@ -24,6 +24,7 @@ from .capture import CAPTURES
 from .engine import variants
 from .layout import ALL_LAYOUTS, LAYOUTS
 from .raster import BROWSER_RENDERERS, RENDERERS
+from .receipt_layouts import load_layouts
 
 
 def get_parser():
@@ -31,6 +32,7 @@ def get_parser():
     parser.add_argument("--font-dir", required=True, type=Path)
     parser.add_argument("--manifest", type=Path)
     parser.add_argument("--sign-words", type=Path, nargs=2, metavar=("EN", "FR"), help="ranked word lists")
+    parser.add_argument("--receipt-layouts", type=Path, help="text-free JSONL from synthetic/receipt_layouts.swift")
     parser.add_argument("--held-out", nargs="+", default=["Noto Serif", "Ubuntu"])
     parser.add_argument("--split", choices=("train", "held"), default="train")
     parser.add_argument("--layouts", nargs="+", choices=ALL_LAYOUTS, default=LAYOUTS)
@@ -87,6 +89,11 @@ def main(args):
         if any(len(w) > 24 or not allowed.issuperset(w) for group in words for w in group):
             raise ValueError("expected up to 24 document characters per word")
         recipe["vocabulary"] = words
+    if args.receipt_layouts:
+        if not {"receipt", "register"}.intersection(args.layouts):
+            raise ValueError("--receipt-layouts needs a receipt or register layout")
+        options["templates"] = load_layouts(args.receipt_layouts)
+        recipe["receipt_layouts_sha256"] = _sha256(args.receipt_layouts)
     examples = variants(selected, args.seed, args.pages, **options, vocabulary=words)
     args.output.mkdir(parents=True, exist_ok=True)
     if any(args.output.iterdir()):

@@ -10,7 +10,7 @@ import pytest
 import torch
 from PIL import Image, ImageDraw
 
-from references.recognition import export, train_document, train_mixed
+from references.recognition import export, train_document, train_mixed, train_router
 from references.recognition.data import inspect_fonts
 from references.recognition.documents import DOCUMENT_ALPHABET
 from references.recognition.evaluate_document import external_pages
@@ -18,7 +18,7 @@ from references.recognition.ocr import DocumentOCR, ReceiptReader
 from references.recognition.runtime import CompactOCR, rectified_strip
 from references.recognition.synth_ocr import training_records
 from synthetic.documents import __main__ as exporter
-from synthetic.documents import lines
+from synthetic.documents import lines, receipt_layouts
 from synthetic.documents.audit import audit, check_geometry, check_text
 from synthetic.documents.capture import annotations, capture
 from synthetic.documents.corpus import Corpus, document
@@ -67,6 +67,23 @@ def test_projection_and_supervision(records, layout):
     row["lines"][0]["quad"][0][0] += 3
     with pytest.raises(ValueError, match="corners"):
         check_geometry(row)
+
+
+def test_receipt_reconstruction(tmp_path, records):
+    profile = tmp_path / "geometry.jsonl"
+    boxes = [[16, y, 128, y + 14] for y in range(10, 160, 30)] + [[165, 70, 212, 84]]
+    profile.write_text(json.dumps({"width": 230, "height": 180, "boxes": boxes[::-1]}))
+    shapes = receipt_layouts.load_layouts(profile)
+    assert [len(row[2]) for row in shapes[0][2]] == [1, 1, 2, 1, 1]
+    pages = variants(records, 12, 2, layouts=["receipt"], templates=shapes, captures=["clean", "photo"])
+    clean, photo, other, _ = [r for _, r in pages]
+    check_geometry(photo)
+    check_text(photo, "word")
+    assert clean["fields"] == photo["fields"] != other["fields"]
+    assert photo["lines"][-1]["text"] == photo["fields"]["total"]
+    profile.write_text(json.dumps({"width": 230, "height": 180, "boxes": []}))
+    with pytest.raises(ValueError, match="no usable"):
+        receipt_layouts.load_layouts(profile)
 
 
 def test_determinism_independent_of_batches_and_modes(records):
@@ -307,8 +324,26 @@ def _check_signs(checkpoint, folder, args):
     np.testing.assert_allclose(scene._run("reader", **x), cpu._run("reader", **x), atol=1e-4)
     refined = train(folder / "ocr.pth", folder / "geometry")
     assert sum(refined.metadata["parameters"].values()) < 350000
-    torch.testing.assert_close(refined.reader.state_dict(), scene.reader.state_dict(), rtol=0, atol=0)
+    for model in ("reader", "direction", "layout"):
+        a, b = (getattr(net, model).state_dict() for net in (scene, refined))
+        torch.testing.assert_close(a, b, rtol=0, atol=0)
+    state = refined.detector.state_dict()
+    changed = [k for k, v in scene.detector.state_dict().items() if not torch.equal(v, state[k])]
+    assert changed
+    assert all(k.startswith("oriented.") for k in changed)
+    assert scene.metadata["scene_order"] == refined.metadata["scene_order"]
     assert refined.metadata["parameters"]["order"] == len(refined.metadata["scene_order"]) == 17
+    data = torch.load(folder / "ocr.pth", map_location="cpu", weights_only=True)
+    train_router._attach(data, train_router.ReceiptRouter())
+    assert sum(data["parameters"].values()) == sum(scene.metadata["parameters"].values()) + 2
+    torch.save(data, folder / "routed.pth")
+    auto = DocumentOCR(folder / "routed.pth")
+    lines = torch.rand(12, 10)
+    torch.testing.assert_close(scene.layout(lines), auto.layout(lines))
+    export.export(folder / "routed.pth", folder / "routed")
+    runtime = CompactOCR(folder / "routed")
+    inputs = {"images": np.ones((1, 1, 128, 128), np.float32), "aspect": np.zeros(1, np.float32)}
+    np.testing.assert_allclose(runtime._run("router", **inputs), auto._run("router", **inputs), atol=1e-5)
 
 
 def _check_profiles(extended, *models):
@@ -329,8 +364,15 @@ def _check_export(mixed, target, bundle):
     assert cpu.metadata.get("register", False) == ("register" in mixed.metadata)
     for name, shape in (("detector", (1, 1, 80, 112)), ("direction", (7, 1, 16, 96))):
         x = np.random.default_rng(42).random(shape, dtype=np.float32)
-        for a, b in zip(mixed._run(name, images=x), cpu._run(name, images=x), strict=True):
+        outputs = mixed._run(name, images=x)
+        for a, b in zip(outputs, cpu._run(name, images=x), strict=True):
             np.testing.assert_allclose(a, b, rtol=1e-4, atol=1e-4)
+        if name == "detector" and mixed.metadata.get("signs"):
+            for engine in mixed, cpu:
+                page, *maps = engine._run(name, images=x, skip_upright=True)
+                assert page is None
+                for a, b in zip(outputs[1:], maps, strict=True):
+                    np.testing.assert_allclose(a, b, rtol=1e-4, atol=1e-4)
     return cpu
 
 

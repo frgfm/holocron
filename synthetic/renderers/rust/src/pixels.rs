@@ -294,6 +294,60 @@ pub fn resize(
     })
 }
 
+fn histogram(src: &[u8]) -> [usize; 256] {
+    let mut hist = [0usize; 256];
+    for &p in src {
+        hist[p as usize] += 1;
+    }
+    for i in 1..256 {
+        hist[i] += hist[i - 1];
+    }
+    hist
+}
+
+// Linear percentiles of a byte plane. Preserve fractional ranks on thin strokes.
+#[pyfunction]
+pub fn sign_ink(src: &[u8], size: Size, field: bool, minimum: f64) -> PyResult<Option<Vec<u8>>> {
+    check(size, src.len())?;
+    let (w, h) = size;
+    if h < 2 {
+        return Err(PyValueError::new_err("sign requires two rows"));
+    }
+    let hist = histogram(src);
+    let at = |i: f64| hist.partition_point(|&n| n <= i as usize) as f64;
+    let q = |fraction: f64| {
+        let p = (src.len() - 1) as f64 * fraction;
+        let x = at(p);
+        let y = at(p.ceil());
+        if p.fract() < 0.5 {
+            x + (y - x) * p.fract()
+        } else {
+            y - (y - x) * (1. - p.fract())
+        }
+    };
+    let ranks = if field {
+        [0.02, 0.5, 0.98]
+    } else {
+        [0.07, 0.5, 0.93]
+    };
+    let [lo, mid, hi] = ranks.map(q);
+    if hi - lo < minimum {
+        return Ok(None);
+    }
+    let n = 2 * w;
+    let edge = src[..n]
+        .iter()
+        .chain(&src[src.len() - n..])
+        .map(|&v| v as u64)
+        .sum::<u64>();
+    let light = mid + 3. * (edge as f64 / (2 * n) as f64) < 2. * (lo + hi);
+    let scale = 255. / (hi - lo).max(1.);
+    let lut: [u8; 256] = std::array::from_fn(|p| {
+        ((if light { p as f64 - lo } else { hi - p as f64 }) * scale) as u8
+    });
+    Ok(Some(src.iter().map(|&v| lut[v as usize]).collect()))
+}
+
 // Quantile normalization and tightly cropped coverage for a single text line.
 #[pyfunction]
 pub fn ink(src: &[u8], size: Size, scan: bool) -> PyResult<(Vec<u8>, usize)> {
@@ -305,13 +359,7 @@ pub fn ink(src: &[u8], size: Size, scan: bool) -> PyResult<(Vec<u8>, usize)> {
 pub fn ink_bounds(src: &[u8], size: Size, scan: bool) -> PyResult<(Vec<u8>, [usize; 4])> {
     check(size, src.len())?;
     let (w, h) = size;
-    let mut hist = [0usize; 256];
-    for &p in src {
-        hist[p as usize] += 1;
-    }
-    for i in 1..256 {
-        hist[i] += hist[i - 1];
-    }
+    let hist = histogram(src);
     let q = |fraction: f64| hist.partition_point(|&n| (n as f64) < fraction * src.len() as f64);
     let (mut lo, mut mid, mut hi) = (q(0.02), q(0.5), q(0.98));
     if hi - lo < 6 {

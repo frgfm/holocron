@@ -16,7 +16,7 @@ CAPTURES = ("clean", "scan", "copy", "photo")
 _ROLES = {"running_head": "header", "title": "title", "footer": "footer"}
 
 
-def capture(image, mode, seed, *, threads=4, signs=False):
+def capture(image, mode, seed, *, threads=4, signs=False, extend=False):
     if mode not in CAPTURES:
         raise ValueError(f"unknown capture {mode}")
     if mode == "clean":
@@ -49,6 +49,8 @@ def capture(image, mode, seed, *, threads=4, signs=False):
     dest += np.asarray(size) / 2
     matrix = perspective(src, dest)
     paper = int(rng.integers(108, 210)) if photo else 255
+    if extend:
+        paper = None  # Continue an existing tabletop outside the projected photo.
     altered = native.spread(image.tobytes(), image.size, ink, threads)
     warped = native.warp(altered, image.size, size, inverse(matrix).ravel().tolist(), paper, True, threads)
     blur = rng.uniform(0.25, 0.85) if mode == "copy" else rng.uniform(0.12, 0.62)

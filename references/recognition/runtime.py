@@ -9,6 +9,7 @@ import argparse
 import json
 from bisect import bisect_left, bisect_right
 from collections import Counter
+from copy import copy
 from dataclasses import asdict, replace
 from functools import cache
 from itertools import combinations, groupby, islice, pairwise, product
@@ -21,7 +22,16 @@ import numpy as np
 from PIL import Image, ImageChops, ImageFilter, ImageOps
 
 from references.recognition.documents import ROLES, Line, OrientedLine
-from references.recognition.orientation import adjust, axes, order_features, orient, rectified_strip, regions, select
+from references.recognition.orientation import (
+    adjust,
+    axes,
+    order_features,
+    orient,
+    rectified_strip,
+    rectified_strips,
+    regions,
+    select,
+)
 from synthetic.imaging import inverse as invert
 from synthetic.imaging import perspective, project, resize, rotation, warp
 
@@ -497,12 +507,8 @@ def ink(image, *, scan=False):
 
 def sign_ink(a, field=False, minimum=0):
     # Estimate background polarity from the top and bottom edges.
-    lo, mid, hi = np.percentile(a, [2, 50, 98] if field else [7, 50, 93])
-    if hi - lo < minimum:
-        return None
-    light = mid + 3 * a[[0, 1, -2, -1]].mean() < 2 * (lo + hi)
-    ink = a - lo if light else hi - a
-    return np.clip(ink * (255 / max(1, hi - lo)), 0, 255).astype(np.uint8)
+    data = native.sign_ink(a.tobytes(), a.shape[::-1], field, minimum)
+    return None if data is None else np.frombuffer(data, np.uint8).reshape(a.shape)
 
 
 def fit(coverage, scale=1.0, occupancy=0.86, shift=0.0, slope=0.0, margin=4, minimum=4):
@@ -588,6 +594,8 @@ class CompactOCR:
         names = ["detector", "reader", "layout"]
         if self.metadata["format"] >= 3:
             names.append("direction")
+        if self.metadata.get("router"):
+            names.append("router")
         for name in names:
             model = ort.InferenceSession(
                 str(directory / (name + ".onnx")), sess_options=options, providers=["CPUExecutionProvider"]
@@ -600,8 +608,11 @@ class CompactOCR:
                 raise ValueError("reader inputs do not match metadata.json")
             setattr(self, name, model)
 
-    def _run(self, name, **inputs):
-        return getattr(self, name).run(None, inputs)
+    def _run(self, name, *, skip_upright=False, **inputs):
+        model = getattr(self, name)
+        if skip_upright:
+            return None, *model.run([o.name for o in model.get_outputs()[1:]], inputs)
+        return model.run(None, inputs)
 
     def recognize(self, image, boxes, batch_size=16, *, quads=None, min_confidence=0):
         labels = self._recognize(image, boxes, batch_size, quads)
@@ -660,7 +671,7 @@ class CompactOCR:
                     texts[i] = "".join(alphabet[k - 1] for k in seq), float(np.exp(logp[steps, j, seq]).mean())
         return texts
 
-    def _maps(self, gray, edge):
+    def _maps(self, gray, edge, skip_upright=False):
         size = tuple(max(1, round(dim * edge / max(gray.shape))) for dim in gray.shape[::-1])
         a = resize(gray, size, threads=self.threads)
         h, w = a.shape
@@ -668,7 +679,7 @@ class CompactOCR:
         pixels[:h, :w] = a
         pixels /= -255
         pixels += 1
-        return a, self._run("detector", images=pixels[None, None])
+        return a, self._run("detector", images=pixels[None, None], skip_upright=skip_upright)
 
     def _detect(self, gray, inverse, *, narrow=False, clear=False, textured=False):
         minimum = 640 if narrow and clear else 704
@@ -683,19 +694,17 @@ class CompactOCR:
             edge = min(1200, max(960, *size))
         elif not self.receipt and aspect > 1 and self.metadata.get("signs"):
             edge = min(1536, max(768, size[0]))
-        a, (prediction, *other) = self._maps(gray, edge)
+        a, (prediction, *other) = self._maps(gray, edge, textured and not self.field)
         scenes = len(other) > 1 and other[1].shape[1] == 4
         if self.field and aspect < 2 and scenes and (other[1][0, 3] > 0).mean() > 0.125:
             a, (prediction, *other) = self._maps(gray, 400)
         h, w = a.shape
-        # Mask the padded fringe so the three planes stay contiguous.
-        out = prediction[0]
-        out[0, h:] = out[0, :, w:] = -np.inf
-        normal = (
-            []
-            if textured and not self.field
-            else decode_boxes(out[0], out[1:], size, valid=(h, w), receipt=narrow, clear=clear)
-        )
+        normal = []
+        if prediction is not None:
+            # Mask the padded fringe so the three planes stay contiguous.
+            out = prediction[0]
+            out[0, h:] = out[0, :, w:] = -np.inf
+            normal = decode_boxes(out[0], out[1:], size, valid=(h, w), receipt=narrow, clear=clear)
         if not other:
             return normal, None, [], None
         extra = other[0][0]
@@ -773,7 +782,6 @@ class CompactOCR:
             quads = [q[[1, 2, 3, 0]], q[[3, 0, 1, 2]]] if h > w else [q]
         else:
             quads = regions(*extra, strong=3, signs=True)
-        crops = []
         views = (
             [(0, 1, 1), (-0.12, 0.88, 1), (-0.26, 0.74, 1), (-0.32, 0.68, 1)]
             if self.field
@@ -789,20 +797,24 @@ class CompactOCR:
                     yield quad
 
         top = list(islice(words(), 64))
-        if top and not self.field and self.metadata.get("rectify"):
+        if not top:
+            return []
+        if not self.field and self.metadata.get("rectify"):
             top = adjust(gray, top, lambda x: self._run("direction", images=x)[0])
         extra = min(20, 128 - 2 * len(top))
         counts = [len(views) if self.field or i < extra else 2 for i in range(len(top))]
-        for quad, n in zip(top, counts, strict=True):
-            u, v, width, height = axes(quad)
-            for delta, size, stretch in views[:n]:
-                x = u * ((1 + delta * height / width) / 2)
-                side = v if delta <= 0.15 or u[0] <= 0.75 * width else np.array([0, height * width / u[0]])
-                y = side * (size / 2)
-                inset = quad.mean(0) + np.array([-x - y, x - y, x + y, y - x])
-                span = round(40 * stretch * np.linalg.norm(x) / np.linalg.norm(y))
-                a = rectified_strip(gray, inset, (max(76, span), 40))
-                crops.append((sign_ink(a, self.field), inset))
+        q = np.repeat(top, counts, axis=0)
+        delta, size, stretch = np.array([view for n in counts for view in views[:n]]).T
+        u, v, width, height = axes(q)
+        x = u * ((1 + delta * height / width) / 2)[:, None]
+        up = (delta > 0.15) & (u[:, 0] > 0.75 * width)
+        v[up, 0] = 0
+        v[up, 1] = height[up] * width[up] / u[up, 0]
+        y = v * (size / 2)[:, None]
+        insets = q.mean(1, keepdims=True) + np.stack((-x - y, x - y, x + y, y - x), 1)
+        spans = 40 * stretch * np.linalg.norm(x, axis=1) / np.linalg.norm(y, axis=1)
+        strips = rectified_strips(gray, insets, [(max(76, round(w)), 40) for w in spans])
+        crops = [(sign_ink(a, self.field), q) for a, q in zip(strips, insets, strict=True)]
         if not self.field:
             crops = [(a, q) for a, q, _ in orient(crops, lambda x: self._run("direction", images=x)[0], views=counts)]
         inputs = [(fit(b)[0], q) for a, q in crops for b in ((a, 255 - a) if self.field else (a,))]
@@ -859,6 +871,36 @@ class CompactOCR:
             Ordered OCR lines and a list of code regions in original image coordinates.
             Earlier checkpoints return an empty region list.
         """
+        if not self.metadata.get("router") or self.field or image.height < image.width:
+            return self._read_page(image)
+        page = image
+        thumb = image.convert("L").resize((128, 128), Image.Resampling.LANCZOS)
+        # A small receipt can be surrounded by scanner whitespace.
+        left, top, right, bottom = thumb.point(lambda p: p < 238).getbbox() or (0, 0, 128, 128)
+        if 21 <= right - left <= 89 and 21 <= bottom - top <= 109:
+            w, h = image.size
+            x, y = max(0, (left - 3) * w // 128), max(0, (top - 3) * h // 128)
+            crop = image.crop((x, y, min(w, ((right + 3) * w + 127) // 128), min(h, ((bottom + 3) * h + 127) // 128)))
+            if crop.height >= crop.width:
+                page = crop
+                thumb = page.convert("L").resize((128, 128), Image.Resampling.LANCZOS)
+        aspect = np.log(np.array([page.height / page.width], dtype=np.float32))
+        if (
+            not self.receipt
+            and self._run("router", images=np.asarray(thumb, np.float32)[None, None] / 255, aspect=aspect)[0][0] <= 0
+        ):
+            return self._read_page(image)
+        reader = copy(self)  # Share weights but never leak the mode into the next call.
+        reader.receipt = True
+        lines, codes = reader._read_page(page)
+        if page is not image:
+            lines = _mapped(lines, image.size, np.array([[1, 0, x], [0, 1, y]]))
+            for code in codes:
+                quad = np.add(code["quad"], (x, y))
+                code.update(quad=quad.tolist(), box=bounds(quad, image.size))
+        return lines, codes
+
+    def _read_page(self, image):
         textured = False
         if self.metadata["format"] == 6 and not self.receipt:
             sample = np.asarray(image.resize((64, 64), Image.Resampling.NEAREST).convert("L"), np.int16)
@@ -889,7 +931,7 @@ class CompactOCR:
             else (image, None)
         )
         narrow = self.receipt and bool(self.metadata.get("register"))
-        image = _local_paper(source) if narrow else source
+        image = _local_paper(source) if narrow or (self.receipt and self.metadata.get("router")) else source
         gray = np.asarray(image)
         boxes, extra, codes, art = self._detect(gray, inverse, narrow=narrow, clear=image is source, textured=textured)
         if self.field and not codes and (single := self._single(gray, art, textured=textured)):

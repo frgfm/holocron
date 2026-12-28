@@ -9,6 +9,7 @@ import hashlib
 from contextlib import nullcontext
 from functools import partial
 
+from . import receipt_layouts
 from .capture import CAPTURES, _corners, _project, annotations, capture
 from .layout import ALL_LAYOUTS, LAYOUTS, SCENES, compose
 from .raster import BROWSER_RENDERERS, RENDERERS, browser, paint
@@ -28,6 +29,7 @@ def variants(
     detail="word",
     threads=4,
     vocabulary=(),
+    templates=(),
 ):
     """Yield (PIL image, annotations) pairs, independent of iteration order and shard boundaries.
 
@@ -59,7 +61,12 @@ def variants(
             layout = layouts[index % len(layouts)]
             lang = languages[index // len(layouts) % len(languages)]
             planner = receipt if layout in {"receipt", "register"} else render_scene if layout in SCENES else compose
-            plan = planner(records, index, layout, lang)
+            shape = templates[(index // len(layouts)) % len(templates)] if templates and planner is receipt else None
+            plan = (
+                receipt_layouts.replay(records, index, layout, lang, shape)
+                if shape
+                else planner(records, index, layout, lang)
+            )
             fields = (
                 {s.kind: s.text for s in plan.slots if s.kind in {"company", "date", "total"}}
                 if planner is receipt
@@ -78,8 +85,10 @@ def variants(
                     clean = thermal_print(clean, index, faded=layout == "register")
                 for mode in modes:
                     capture_seed = int.from_bytes(hashlib.sha256(f"{source}-{mode}".encode()).digest()[:8], "big")
+                    tabletop = shape is not None and mode == "photo"
+                    paper = receipt_layouts.shade(clean, shape, index) if tabletop else clean
                     image, matrix, settings = capture(
-                        clean, mode, capture_seed, threads=threads, signs=layout == "signs"
+                        paper, mode, capture_seed, threads=threads, signs=layout == "signs", extend=tabletop
                     )
                     lines = annotations(plan, positions, matrix, detail)
                     regions = [

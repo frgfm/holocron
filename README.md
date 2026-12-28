@@ -121,7 +121,8 @@ the optimized model with the [iPhone app](https://github.com/frgfm/Holocron/tree
 The app includes an experimental [mixed-direction reader](https://github.com/frgfm/Holocron/blob/main/references/recognition/COMPACT.md#mixed-directions).
 It recognizes rotated and mirrored English and French print alongside upright text.
 The same detector [locates barcodes and QR codes](https://github.com/frgfm/Holocron/blob/main/references/recognition/COMPACT.md#locate-barcodes-and-qr-codes)
-without reading their values. [Receipt mode](https://github.com/frgfm/Holocron/blob/main/apps/ios/README.md#check-a-receipt) links the merchant, date and total to their source lines.
+without reading their values. Choose a picture in **Photos** or use **Capture** or **Live** on the camera.
+On detected [receipts](https://github.com/frgfm/Holocron/blob/main/apps/ios/README.md#check-a-receipt), check the merchant, date and total against their source lines.
 Xcode fetches the [348,566-parameter reader](https://huggingface.co/frgfm/holocron-ocr/tree/main/print) at build time and bundles 582 KB of Core ML files.
 [Run the same model on CPU](https://github.com/frgfm/Holocron/blob/main/references/recognition/COMPACT.md#read-a-page) to get Markdown and JSON with line positions.
 This needs a clone of the repository, uv and stable Rust, which builds one of its dependencies. `pip install pylocron` does not include it.

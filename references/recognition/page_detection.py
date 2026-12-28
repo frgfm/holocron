@@ -14,6 +14,45 @@ from references.recognition.runtime import UNIT
 from synthetic.imaging import inverse, project, resize, rotation, warp
 
 
+class ReceiptRouter(torch.nn.Module):
+    """Score thermal slips using spatial variation within and between text rows."""
+
+    def __init__(self):
+        super().__init__()
+        self.features = torch.nn.Sequential(
+            torch.nn.Conv2d(1, 4, 3),
+            torch.nn.BatchNorm2d(4, affine=False),
+            torch.nn.ReLU(),
+            torch.nn.AvgPool2d(2),
+            torch.nn.Conv2d(4, 4, 2),
+            torch.nn.BatchNorm2d(4, affine=False),
+            torch.nn.ReLU(),
+        )
+        self.head = torch.nn.Linear(37, 1)
+
+    def forward(self, images, aspect):
+        def rms(x):
+            return x.square().mean(-1).clamp_min(1e-6).sqrt()
+
+        x = self.features(images)
+        cols, rows = x.mean(2), x.mean(3)
+        signals = [
+            x.mean((2, 3)),
+            rms(cols),
+            rms(rows),
+            cols[:, :, 15:46].mean(2),
+            *(rms(s[:, :, d:] - s[:, :, :-d]) for s, d in ((cols, 2), (rows, 1), (rows, 4), (cols, 8), (rows, 8))),
+            aspect[:, None],
+        ]
+        score = self.head(torch.cat(signals, 1))[:, 0]
+        if self.training:
+            return score
+        # Demand stronger evidence for dark scenes and wide white forms.
+        center = images[:, 0, 16:-16, 16:-16].mean((1, 2))
+        margin = torch.maximum(0.55 - center, (center - 0.82) * (aspect < 0.4))
+        return score - 16 * margin.relu()
+
+
 def line_detector():
     # Keep subpixel information but do the convolutions at half resolution.
     return torch.nn.Sequential(
@@ -100,16 +139,24 @@ class MixedDetector(torch.nn.Module):
         self.oriented = UNet([8, 14], in_channels=16 if signs else 12, num_classes=4, norm_layer=torch.nn.BatchNorm2d)
         self.codes = code_head(scenes) if codes or scenes else None
 
-    def orientation(self, images):
+    def encode(self, images):
         pixels = self.base[0](images)
         first = self.base[1].encoder[0](pixels)
         # The frozen print filters suppress light strokes on dark signs.
-        return first, self.oriented(torch.cat((first, pixels), 1) if self.signs else first)
+        return first, torch.cat((first, pixels), 1) if self.signs else first
+
+    def orientation(self, images):
+        first, features = self.encode(images)
+        return first, self.oriented(features)
+
+    def shared(self, images):
+        first, features = self.encode(images)
+        second = self.base[1].encoder[1](first)
+        return first, second, features, self.codes(second) if self.codes is not None else None
 
     def detect(self, images):
-        first, angles = self.orientation(images)
-        second = self.base[1].encoder[1](first)
-        return first, second, angles, self.codes(second) if self.codes is not None else None
+        first, second, features, codes = self.shared(images)
+        return first, second, self.oriented(features), codes
 
     def upright(self, first, second):
         net = self.base[1]

@@ -62,6 +62,17 @@ def test_detection_targets_round_trip_without_merging_columns():
     assert decode_boxes(np.full_like(logits, -3), offsets, page.image.size) == []
 
 
+def test_sign_contrast():
+    ramp = np.arange(120, dtype=np.uint8).reshape(10, 12)
+    ramp[:2] = ramp[-2:] = 0
+    for field in (False, True):
+        hi = np.percentile(ramp, 98 if field else 93)
+        expected = np.minimum(ramp * (255 / hi), 255).astype(np.uint8)
+        for pixels in ramp, 255 - ramp:
+            np.testing.assert_array_equal(ocr.sign_ink(pixels, field), expected)
+            assert ocr.sign_ink(pixels, field, minimum=100) is None
+
+
 def test_sign_offsets():
     # One reversed word and one unrelated proposal.
     quad = [[(31, 18), (71, 18), (69, 10), (29, 10)]]
@@ -105,6 +116,31 @@ def test_split_columns_below_heading():
     del boxes[25]
     assert ocr._columns(boxes[::-1], 380) == [header, *body]
     assert ocr._columns([*boxes, (10, 130, 300, 155)], 380) is None
+
+
+def test_automatic_receipt_restores_coordinates_and_resets():
+    class Reader(CompactOCR):
+        def __init__(self):
+            self.receipt = self.field = False
+            self.metadata = {"router": True}
+
+        def _run(self, name, **inputs):
+            assert self.metadata[name]
+            return [[0.5 - inputs["images"].min()]]
+
+        def _read_page(self, image):
+            assert image.size == ((47, 72) if self.receipt else (128, 128))
+            return [Line(str(self.receipt), (3, 3, 9, 9), "body")], [{"quad": [[3, 3], [9, 3], [9, 9], [3, 9]]}]
+
+    reader = Reader()
+    image = Image.new("L", (128, 128), 255)
+    ImageDraw.Draw(image).rectangle((40, 30, 80, 95), fill=0)
+    (line,), (code,) = reader.read_with_codes(image)
+    assert line.text == "True"
+    assert line.box == code["box"] == (40, 30, 46, 36)
+    assert reader(Image.new("L", image.size, 255))[0].text == "False"
+    reader.field = True
+    assert reader(image)[0].text == "False"
 
 
 def test_faint_receipt_fields():
@@ -173,13 +209,13 @@ def test_field_masks_preserve_words_and_ignore_weak_chart_text():
 def test_thumbnail_recovers_codes_without_replacing_text_maps():
     calls = []
 
-    def maps(gray, edge):
+    def maps(gray, edge, skip_upright=False):
         calls.append(edge)
         regions = np.full((1, 3, 64, 128), -8, np.float32)
         oriented = np.full((1, 4, 32, 64), edge, np.float32)
         codes = np.full((1, 2, 8, 16), -8, np.float32)
         codes[0, 0, 1:7, 2:14] = 12 if edge == 320 else -8
-        return gray[:64, :128], (regions, oriented, codes)
+        return gray[:64, :128], (None if skip_upright else regions, oriented, codes)
 
     engine = SimpleNamespace(_maps=maps, receipt=False, field=False, metadata={})
     image = np.tile(np.uint8(np.arange(1024) // 4 % 2 * 255), (256, 1))

@@ -57,6 +57,18 @@ Use `--layouts receipt` for English and French thermal receipts. Each page recor
 
 Use `--layouts register` for faded print, separate quantities and grouped whole-unit prices.
 
+To match real layouts, run Apple Vision once on a Mac. Use training photos you can process. The JSONL contains only image dimensions and text rectangles. Keep photos of the same slip or store template in one split.
+
+```sh
+xcrun swift synthetic/receipt_layouts.swift receipts/*.jpg > "$run/layouts.jsonl"
+uv run --no-sync python -m synthetic.documents --font-dir "$run/fonts" --manifest synthetic/fonts/ocr-print.json \
+  --receipt-layouts "$run/layouts.jsonl" --layouts receipt register --captures photo --renderers rust \
+  --pages 100 --detail line --output "$run/slips"
+uv run --no-sync python -m synthetic.documents.review "$run/slips/pages.jsonl"
+```
+
+The renderer groups fragments into rows and columns, skips slips with fewer than five usable rows and invents each transaction. It runs offline on Linux too. Use separate geometry files for [training and evaluation](../references/recognition/COMPACT.md#automatic-receipts).
+
 ## Control the data distribution
 
 - **Layout** cycles through invoices, account statements, technical catalogs, directories, newspapers, scientific papers and contracts. Use `--layouts directory catalog` to focus on dense small print. Use `--languages fr` to generate French only.
