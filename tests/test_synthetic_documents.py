@@ -339,7 +339,9 @@ def _check_signs(checkpoint, folder, args):
     assert scene.metadata["scene_order"] == refined.metadata["scene_order"]
     assert refined.metadata["parameters"]["order"] == len(refined.metadata["scene_order"]) == 17
     data = torch.load(folder / "ocr.pth", map_location="cpu", weights_only=True)
-    train_router._attach(data, train_router.ReceiptRouter())
+    images = np.random.default_rng(42).integers(256, size=(2, 256, 256), dtype=np.uint8)
+    router = train_router._fit(images, np.array([[2, 3], [3, 5]]), np.array([False, True]), torch.device("cpu"), 1, 42)
+    train_router._attach(data, router)
     assert sum(data["parameters"].values()) == sum(scene.metadata["parameters"].values()) + 2
     torch.save(data, folder / "routed.pth")
     auto = DocumentOCR(folder / "routed.pth")

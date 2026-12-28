@@ -143,6 +143,19 @@ def test_automatic_receipt_restores_coordinates_and_resets():
     assert reader(image)[0].text == "False"
 
 
+def test_inverted_receipt_keeps_original_coordinates():
+    reader = CompactOCR.__new__(CompactOCR)
+    reader.metadata = {"format": 6}
+    reader.receipt, reader.field, reader.scan = True, False, False
+    boxes = [(10, 10, 90, 20), (10, 60, 90, 70)]
+    reader._detect = lambda *_a, **_kw: (boxes, (), [], None)
+    reader._run = lambda *_a, **_kw: (np.float32([[0, 0, 0, 10, 0]] * 2),)
+    reader._recognize = lambda _gray, regions: [(str(y), 1) for _, y, _, _ in regions]
+    top, bottom = reader(Image.new("L", (100, 100), 255))
+    assert (top.text, top.box, bottom.box) == ("30", boxes[1], boxes[0])
+    assert top.quad[0][0] > top.quad[1][0]
+
+
 def test_faint_receipt_fields():
     logits = np.full((16, 16), -4, np.float32)
     logits[6:9, 6:8] = 2

@@ -953,8 +953,23 @@ class CompactOCR:
         split = [part for box in boxes for part in _fields(gray, box)] if narrow else columns
         if split and len(split) <= 1500:
             boxes = split
+        # A receipt can be upside down even when the detector finds horizontal rows.
+        inverted = False
+        if self.receipt and extra is not None:
+            wide = (b for b in boxes if b[2] - b[0] > 4 * (b[3] - b[1]))
+            samples = [
+                (ink(gray[y:d, x:r], scan=True), corners(Line("", (x, y, r, d), ""))) for x, y, r, d in islice(wide, 8)
+            ]
+            votes = orient(samples, lambda x: self._run("direction", images=x)[0])
+            inverted = sum(s[:4].argmax() == 3 for _, _, s in votes) > max(1, len(votes) // 2)
+            if inverted:
+                w, h = image.size
+                gray = gray[::-1, ::-1]
+                boxes = [(w - r, h - d, w - x, h - y) for x, y, r, d in boxes]
+                turn = np.array([[-1, 0, w], [0, -1, h], [0, 0, 1]])
+                inverse = turn if inverse is None else inverse @ turn
         additions, scene = [], False
-        if extra is not None and not slip:
+        if extra is not None and not (slip or inverted):
             boxes, additions, scene = select(
                 gray,
                 boxes,
@@ -985,7 +1000,7 @@ class CompactOCR:
             ordered = self._scene(ordered, gray, art, 8 * extra[1], confidence)
         if inverse is None and (art is not None or not rotated):
             return ordered, codes
-        if not rotated and art is None:
+        if not rotated and art is None and not inverted:
             return [replace(line, box=original_box(line.box, inverse, image.size)) for line in ordered], codes
         return _mapped(ordered, image.size, inverse), codes
 

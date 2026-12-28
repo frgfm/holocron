@@ -22,7 +22,7 @@ struct ScoreReceipts {
             let image = root.appending(path: sample.image).resolvingSymlinksInPath()
             guard sample.split == "held", image.deletingLastPathComponent() == images,
                   Set(sample.fields.keys) == ["company", "date", "total"] else { throw CocoaError(.fileReadCorruptFile) }
-            let page = try await reader.run(Data(contentsOf: image), receipt: !auto)
+            let page = try await reader.run(Data(contentsOf: image), receipt: auto ? nil : true)
             if auto { counts["routed", default: 0] += page.isReceipt ? 1 : 0 }
             let receipt = Receipt(page.lines)
             let predicted = ["company": receipt.merchant.value, "date": receipt.date.value, "total": receipt.amount.value]

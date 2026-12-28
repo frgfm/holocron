@@ -72,7 +72,7 @@ actor Reader {
     private var loading: Task<OCR, Error>?
     private lazy var context = CIContext(options: [.cacheIntermediates: false])
 
-    func run(_ data: Data?, receipt: Bool = false, field: Bool = false) async throws -> ResultPage {
+    func run(_ data: Data?, receipt: Bool? = nil, field: Bool = false) async throws -> ResultPage {
         guard let data, let source = CGImageSourceCreateWithData(data as CFData, nil),
               let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
                   kCGImageSourceCreateThumbnailFromImageAlways: true,
@@ -102,18 +102,18 @@ actor Reader {
         catch { loading = nil; throw error }
     }
 
-    func read(_ image: CGImage, straighten: Bool = true, receipt: Bool = false, field: Bool = false) async throws -> ResultPage {
+    func read(_ image: CGImage, straighten: Bool = true, receipt: Bool? = nil, field: Bool = false) async throws -> ResultPage {
         try Task.checkCancellation()
         var engine = try await models()
-        engine.receipt = receipt
+        engine.receipt = receipt == true
         engine.field = field
         try Task.checkCancellation()
         let start = CACurrentMediaTime()
         var image = image
-        if !field, let slip = try await engine.slip(image, trim: straighten) {
+        if !field, receipt != false, let slip = try await engine.slip(image, trim: straighten) {
             image = slip
             engine.receipt = true
-            engine.uprightSlip = !receipt
+            engine.uprightSlip = receipt == nil
         }
         if let lines = try await engine.panel(image) {
             return ResultPage(image: image, lines: lines, codes: [], dense: false, isReceipt: false,

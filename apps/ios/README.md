@@ -37,7 +37,7 @@ The reader checks for faint or reversed print. If grayscale loses contrast, it c
 
 Try **Holocron → Try a receipt**. The **Receipt** tab appears when the reader recognizes a slip or finds a date and a labeled amount. Tap a field to edit it or its image to see the source line. Confirm flagged digits and check the final total. **Copy expense** copies the merchant, date and total as a tab-separated row.
 
-With an [automatic receipt model](../../references/recognition/COMPACT.md#automatic-receipts), the reader can select thermal print corrections and group prices with their items. If the tab is missing, choose **Page options → Extract expense** to retry once. Stills can trim white scanner margins. Live keeps the full frame so highlights stay aligned.
+With an [automatic receipt model](../../references/recognition/COMPACT.md#automatic-receipts), the reader can select thermal print corrections and group prices with their items. If the tab is missing, choose **Page options → Extract expense** to retry once. If a regular page is mistaken for a receipt, **Read full page** retries the original image without receipt processing. Stills can trim white scanner margins. Live keeps the full frame so highlights stay aligned.
 
 ### Barcodes and QR codes
 

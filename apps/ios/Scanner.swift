@@ -47,7 +47,7 @@ private struct Review: View {
     @State private var index = 0
     @State private var page: ResultPage?
     @State private var whole: ResultPage?
-    @State private var expenseImage: CGImage?
+    @State private var receiptOverride: Bool?
     @State private var choosing = false
     @State private var crop: CGImage?
     @State private var edited: String?
@@ -115,8 +115,13 @@ private struct Review: View {
                     if tab == .page { Toggle("Show highlights", isOn: $boxes) }
                     if !hasReceipt, tab != .codes, edited == nil { Toggle("Hide headers and footers", isOn: $bodyOnly) }
                     Divider()
-                    if let page, crop == nil, !hasReceipt {
-                        Button("Extract expense", systemImage: "receipt") { restart(); expenseImage = page.image }
+                    if crop == nil, page != nil || error != nil {
+                        if page?.isReceipt == true || error != nil {
+                            Button("Read full page", systemImage: "doc") { restart(receipt: false) }
+                        }
+                        if page?.isReceipt != true {
+                            Button("Extract expense", systemImage: "receipt") { restart(receipt: true) }
+                        }
                     }
                     Button("Run again", systemImage: "arrow.clockwise") { restart(crop) }
                 } label: { Image(systemName: "ellipsis").frame(width: 44, height: 44) }
@@ -215,19 +220,18 @@ private struct Review: View {
                 let result: ResultPage
                 if let crop { result = try await reader.read(crop, field: true) }
                 else if let whole { page = whole; self.whole = nil; return }
-                else if let expenseImage { result = try await reader.read(expenseImage, receipt: true) }
                 else {
                     result = switch source {
-                    case let .frozen(frame): revision == 0 ? frame : try await reader.read(frame.image)
-                    case let .snap(data): try await reader.run(data)
-                    case let .photo(photo): try await reader.run(photo.loadTransferable(type: Data.self))
+                    case let .frozen(frame): revision == 0 ? frame : try await reader.read(frame.image, receipt: receiptOverride)
+                    case let .snap(data): try await reader.run(data, receipt: receiptOverride)
+                    case let .photo(photo): try await reader.run(photo.loadTransferable(type: Data.self), receipt: receiptOverride)
                     case let .scan(scan):
-                        try await reader.run(scan.imageOfPage(at: index).jpegData(compressionQuality: 0.97))
+                        try await reader.run(scan.imageOfPage(at: index).jpegData(compressionQuality: 0.97), receipt: receiptOverride)
                     }
                 }
                 guard !Task.isCancelled else { return }
                 if crop == nil { receipt = Receipt(result.lines) }
-                if expenseImage != nil { tab = .receipt; expenseImage = nil }
+                if receiptOverride == true { tab = .receipt }
                 page = result
             } catch let cause {
                 if !Task.isCancelled { error = cause.localizedDescription }
@@ -266,7 +270,8 @@ private struct Review: View {
                     if let crop = page.image.cropping(to: box.insetBy(dx: -6, dy: -4).integral) {
                         Button { tab = .page; selection = i } label: {
                             HStack {
-                                Image(decorative: crop, scale: 1).resizable().scaledToFit()
+                                Image(decorative: crop, scale: 1, orientation: page.lines[i].transform.a == -1 ? .down : .up)
+                                    .resizable().scaledToFit()
                                     .frame(maxHeight: 40).clipShape(RoundedRectangle(cornerRadius: 3))
                                 Spacer(minLength: 10)
                                 Image(systemName: "scope").foregroundStyle(Color.pruneLight)
@@ -303,9 +308,9 @@ private struct Review: View {
         }.listStyle(.plain)
     }
 
-    private func restart(_ area: CGImage? = nil) {
+    private func restart(_ area: CGImage? = nil, receipt override: Bool? = nil) {
         if area != nil, crop == nil { whole = page }
-        expenseImage = nil
+        receiptOverride = override
         crop = area
         if area != nil { bodyOnly = false }
         edited = nil
