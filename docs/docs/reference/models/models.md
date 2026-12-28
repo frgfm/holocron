@@ -122,8 +122,8 @@ Dynamic shapes and quantization remain future work. For Apple applications, see 
 For a custom architecture, call `export_model(model, images, path)` from
 `scripts.export_to_onnx.py` with an evaluation model on CPU and FP32 inputs. It accepts the same
 tensor or detection-list outputs as the built-in models and raises on incompatible export or
-runtime differences. ONNX and FP32 Core ML automatically fold MobileOne, RepVGG and RepViT
-branches on an evaluation copy. FP16 Core ML preserves the supplied graph. ONNX uses
+runtime differences. ONNX and Core ML fold supported MobileOne, RepVGG and RepViT branches in FP32
+on an evaluation copy before any FP16 conversion. ONNX uses
 YOLO26 detection’s `to_deploy()` copy.
 CI discovers vision factories through `list_models()` and exercises every factory with three
 classes and fixed inputs (64 pixels, or 448 for YOLOv1). Fixtures with nearly constant outputs
@@ -172,9 +172,10 @@ uv run --no-sync python scripts/export_to_coreml.py mobileone_s0 \
 ```
 
 The API accepts the same options: `export_coreml(model, images, path, precision="fp16", compute_units="cpu_and_ne")`.
-FP16 keeps the `images`/`logits` interface in FP32. Tracing still uses the strict FP32 logit check;
-Core ML verification requires finite logits, the same top-1 class, and at most **0.005 absolute softmax
-probability error** on each of the three inputs. These probes do not establish dataset accuracy.
+FP16 keeps the `images`/`logits` interface and tracing checks in FP32. The reference predictions
+come from the supplied model before folding. FP16 verification requires finite logits and the same
+top-1 class on all three inputs. The maximum absolute probability error per class is **0.01** for
+folded models and **0.005** otherwise. These probes do not establish dataset accuracy.
 Validate a trained checkpoint on representative images before deployment.
 
 `--compute-units` accepts `cpu_only` (default), `cpu_and_gpu`, `cpu_and_ne`, and `all`.

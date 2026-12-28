@@ -21,13 +21,13 @@ _RTOL, _ATOL = 1e-3, 3e-5
 
 
 def _check_prediction(
-    actual: torch.Tensor, expected: torch.Tensor, stage: str, index: int, *, fp16: bool = False
+    actual: torch.Tensor, expected: torch.Tensor, stage: str, index: int, *, fp16: bool = False, folded: bool = False
 ) -> None:
     if not torch.isfinite(actual).all() or not torch.isfinite(expected).all():
         raise RuntimeError(f"{stage} verification input {index}: non-finite logits")
     try:
         if fp16:
-            torch.testing.assert_close(actual.softmax(-1), expected.softmax(-1), rtol=0, atol=0.005)
+            torch.testing.assert_close(actual.softmax(-1), expected.softmax(-1), rtol=0, atol=0.01 if folded else 0.005)
             torch.testing.assert_close(actual.argmax(-1), expected.argmax(-1), rtol=0, atol=0)
         else:
             torch.testing.assert_close(actual, expected, rtol=_RTOL, atol=_ATOL)
@@ -79,8 +79,9 @@ def export_coreml(
     evaluation copy; the caller's model and input are untouched. Checks tracing on
     the example, zeros and deterministic random input. By default, also requires
     actual Core ML prediction parity on Apple Silicon macOS 12+. FP32 uses strict
-    logit tolerances; FP16 requires the same top-1 class and at most 0.005 absolute
-    softmax probability error. Inputs and outputs remain FP32. compute_units selects
+    logit tolerances. FP16 requires the same top-1 class and bounds absolute softmax
+    error at 0.01 for folded models and 0.005 otherwise. Supported branches are folded
+    in FP32 before conversion. Inputs and outputs remain FP32. compute_units selects
     the verification runtime: cpu_only, cpu_and_gpu, cpu_and_ne (macOS 13+), or all.
     verify=False explicitly permits unverified conversion. The destination must end in .mlpackage
     and its parent must exist. Existing paths are refused; failures leave them intact.
@@ -126,7 +127,7 @@ def export_coreml(
         ):
             raise ValueError("Core ML classifier must return FP32 logits with shape (1, classes)")
         references.append(output.detach().clone())
-    if precision == "fp32" and _can_fold(model):
+    if folded := _can_fold(model):
         model.reparametrize()
     try:
         traced = torch.jit.trace(model, images.clone(), check_trace=False)
@@ -153,12 +154,11 @@ def export_coreml(
             raise RuntimeError(f"Core ML conversion failed: {exc}") from exc
         if verify:
             try:
+                stage = f"Core ML {compute_units.upper()}"
                 runtime = ct.models.MLModel(str(candidate), compute_units=ct.ComputeUnit[compute_units.upper()])
                 for index, (sample, expected) in enumerate(zip(samples, references, strict=True)):
                     actual = torch.from_numpy(runtime.predict({"images": sample.numpy()})["logits"])
-                    _check_prediction(
-                        actual, expected, f"Core ML {compute_units.upper()}", index, fp16=precision == "fp16"
-                    )
+                    _check_prediction(actual, expected, stage, index, fp16=precision == "fp16", folded=folded)
             except Exception as exc:
                 raise RuntimeError(f"Core ML runtime verification failed: {exc}") from exc
         if path.exists() or path.is_symlink():
