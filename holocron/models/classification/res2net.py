@@ -37,8 +37,8 @@ class ScaleConv2d(nn.Module):
     ) -> None:
         super().__init__()
 
-        if scale < 1 or planes % scale:
-            raise ValueError("planes must be divisible by a positive scale")
+        if planes < 1 or scale < 1 or planes % scale:
+            raise ValueError("planes must be a positive multiple of a positive scale")
         if kernel_size < 1 or kernel_size % 2 == 0:
             raise ValueError("kernel_size must be positive and odd")
         self.scale: int = scale
@@ -61,10 +61,7 @@ class ScaleConv2d(nn.Module):
             for _ in range(max(1, scale - 1))
         ])
 
-        if downsample:
-            self.downsample = nn.AvgPool2d(kernel_size=3, stride=stride, padding=1)
-        else:
-            self.downsample = None  # type: ignore[assignment]
+        self.downsample = nn.AvgPool2d(3, stride, 1) if downsample or stride > 1 else None
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         # Split the channel dimension into groups of self.width channels
@@ -107,9 +104,6 @@ class Bottle2neck(_ResBlock):
         if act_layer is None:
             act_layer = nn.ReLU(inplace=True)
 
-        # Check if ScaleConv2d needs to downsample the identity branch
-        downsample_ = stride > 1 or downsample is not None
-
         width = math.floor(planes * (base_width / 64.0)) * groups
         super().__init__(
             [
@@ -123,7 +117,9 @@ class Bottle2neck(_ResBlock):
                     stride=1,
                     bias=(norm_layer is None),
                 ),
-                ScaleConv2d(scale, width * scale, 3, stride, groups, downsample_, act_layer, norm_layer, drop_layer),
+                ScaleConv2d(
+                    scale, width * scale, 3, stride, groups, downsample is not None, act_layer, norm_layer, drop_layer
+                ),
                 *conv_sequence(
                     width * scale,
                     planes * self.expansion,

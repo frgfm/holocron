@@ -60,16 +60,32 @@ def test_resnet_zero_init_residual(block, extras):
 
 
 def test_scale_kernel():
-    assert ScaleConv2d(2, 4, 5).conv[0][0].kernel_size == (5, 5)
+    layer = ScaleConv2d(2, 4, 5, stride=2)
+    assert layer.conv[0][0].kernel_size == (5, 5)
+    assert layer(torch.ones(1, 4, 7, 7)).shape == (1, 4, 4, 4)
     with pytest.raises(ValueError, match="odd"):
         ScaleConv2d(2, 4, 4)
+    with pytest.raises(ValueError, match="planes"):
+        ScaleConv2d(2, 0, 3)
 
 
 def test_rexnet_block_settings():
     with torch.device("meta"):
         model = classification.ReXNet(act_layer=nn.ReLU(), norm_layer=partial(nn.GroupNorm, 1), drop_layer=nn.Dropout)
     assert not any(isinstance(m, (nn.BatchNorm2d, nn.SiLU, nn.ReLU6)) for m in model.modules())
-    assert any(isinstance(m, nn.Dropout) and not m.inplace for m in model.features.modules())
+    block = next(m for m in model.modules() if isinstance(m, classification.ReXBlock))
+    assert any(isinstance(m, nn.Dropout) for m in block.conv)
+    se = next(m for m in model.modules() if isinstance(m, classification.SEBlock))
+    assert any(isinstance(m, nn.Dropout) and not m.inplace for m in se.conv)
+    assert isinstance(se.conv[-1], nn.Sigmoid)
+
+
+def test_rexnet_settings():
+    with torch.device("meta"):
+        model = classification.ReXNet(norm_layer=nn.BatchNorm2d, bn_momentum=0.01)
+        assert {m.momentum for m in model.modules() if isinstance(m, nn.BatchNorm2d)} == {0.01}
+        with pytest.raises(ValueError, match="depth"):
+            classification.ReXNet(depth_mult=0)
 
 
 def test_resnet152_depth():

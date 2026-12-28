@@ -55,7 +55,8 @@ class SEBlock(nn.Module):
                 kernel_size=1,
                 stride=1,
             ),
-            *conv_sequence(channels // se_ratio, channels, nn.Sigmoid(), None, drop_layer, kernel_size=1, stride=1),
+            nn.Conv2d(channels // se_ratio, channels, 1),
+            nn.Sigmoid(),
         )
 
     def forward(self, x: Tensor) -> Tensor:
@@ -153,9 +154,15 @@ class ReXNet(nn.Sequential):
         norm_layer: Callable[[int], nn.Module] | None = None,
         drop_layer: Callable[..., nn.Module] | None = None,
     ) -> None:
-        """Mostly adapted from https://github.com/clovaai/rexnet/blob/master/rexnetv1.py"""
+        """Adapted from https://github.com/clovaai/rexnet/blob/master/rexnetv1.py
+
+        Raises:
+            ValueError: if a width or depth multiplier is nonpositive
+        """
+        if width_mult <= 0 or depth_mult <= 0:
+            raise ValueError("width_mult and depth_mult must be positive")
         stem_act = nn.SiLU(inplace=True) if act_layer is None else act_layer
-        if norm_layer is None:
+        if norm_layer is None or norm_layer is nn.BatchNorm2d:
             norm_layer = partial(nn.BatchNorm2d, momentum=bn_momentum)
 
         num_blocks = [ceil(n * depth_mult) for n in (1, 2, 2, 3, 3, 5)]
