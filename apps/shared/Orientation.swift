@@ -193,13 +193,21 @@ extension OCR {
         }
     }
 
-    // The receipt classifier recognizes layout even when the slip is upside down.
+    // A half-turn preserves the layout of rows on a page or receipt.
     func upsideDown(_ boxes: [CGRect], _ page: [UInt8], _ width: Int) async throws -> Bool {
         let samples = boxes.lazy.filter { $0.width > 4 * $0.height }.prefix(8).compactMap { b in
             Region(center: Vec(b.midX, b.midY), x: Vec(b.width / 2, 0), y: Vec(0, b.height / 2)).crop(page, width)
         }
         let votes = try await directions(Array(samples))
-        return votes.filter { $0.flip == 3 }.count > max(1, votes.count / 2)
+        let inverted = votes.filter { $0.flip == 3 }
+        guard inverted.count >= 2 else { return false }
+        // Confirm the half-turn on a few lines. Price rows can look symmetric.
+        let pairs = try await read(inverted.prefix(4).flatMap { [$0.prepared(0), $0.prepared(3)] })
+        var gain: Float = 0
+        for i in stride(from: 0, to: pairs.count, by: 2) {
+            gain += (pairs[i + 1]?.confidence ?? 0) - (pairs[i]?.confidence ?? 0)
+        }
+        return gain > (inverted.count > votes.count / 2 ? 0 : 0.25)
     }
 
     private func directions(_ candidates: [Candidate], keep: Bool = false) async throws -> [Candidate] {
@@ -323,17 +331,30 @@ extension OCR {
         }, logits)
     }
 
-    func signs(_ regions: [Region], _ page: [UInt8], _ width: Int) async throws -> [Line] {
-        let words = regions.lazy.filter(\.isWord)
+    func signs(_ regions: [Region], _ page: [UInt8], _ width: Int, large: [Region] = []) async throws -> [Line] {
+        // Interleave scales so the best regions from each get more crop variants.
+        let extra = large.lazy.filter { $0.isWord && $0.height >= 18 }.prefix(18)
+        let multiscale = !field && !extra.isEmpty
+        var words = Array(regions.lazy.filter(\.isWord).prefix(field ? 64 : multiscale ? 30 : 38))
+        for (i, q) in extra.enumerated() {
+            words.insert(q, at: min(2 * i + 1, words.count))
+        }
         // Try both polarities on selected words. In a street scene a sloped
         // baseline can belong to upright letters on a receding storefront.
         let views: [(Double, Double, Double)] = field
             ? [(0, 1, 1), (-0.12, 0.88, 1), (-0.26, 0.74, 1), (-0.32, 0.68, 1)]
-            : [(0.09, 0.90, 1.05), (-0.05, 0.80, 0.95), (0.34, 0.92, 1.00), (0.14, 0.81, 1.29), (0.09, 0.89, 0.76), (0.28, 1.02, 1.44)]
-        let (top, logits) = try await refine(Array(words.prefix(field ? 64 : 38)), page, width)
+            : [(0.09, 0.90, 1.05), (-0.05, 0.80, 0.95), (0.34, 0.92, 1.00),
+               (0.14, 0.81, 1.29), (0.09, 0.89, 0.76), (0.28, 1.02, 1.44)]
+        let variants = multiscale ? [views[0], views[3], views[2], (0.14, 0.70, 0.97), views[4],
+                                     (0.01, 0.93, 1.52), (0.43, 0.81, 1.27), views[5],
+                                     (0.34, 0.86, 0.80), (0.07, 0.92, 1.08)] : views
+        let (top, logits) = try await refine(words, page, width)
         let masks = try await Self.concurrent(Array(top.indices)) { [field] i in
             let r = top[i]
-            return views.prefix(field || i < 8 ? views.count : i < 18 ? 3 : i < 26 ? 2 : 1).flatMap { dx, dy, scale in
+            let count = multiscale ? (i < 8 ? 10 : i < 12 ? 7 : i < 23 ? 4 : i < 34 ? 2 : 1)
+                : (i < 8 ? 6 : i < 18 ? 3 : i < 26 ? 2 : 1)
+            let budget = multiscale && r.width < 1.3 * r.height ? min(4, count) : count
+            return variants.prefix(field ? views.count : budget).flatMap { dx, dy, scale in
                 let x = r.x * (1 + dx * r.height / r.width)
                 let y = dx > 0.15 && r.axis.x > 0.75 ? Vec(0, length(r.y) / r.axis.x) : r.y
                 let a = Region(center: r.center, x: x, y: y * dy)
@@ -377,7 +398,17 @@ extension OCR {
             let pose = turns.isEmpty ? 0 : turns[i].gap > 10 ? turns[i].flip : votes[vertical ? 1 : 0]
             return masks[i].map { $0.prepared(pose, direct: !field) }
         }
-        return try await best(crops, threshold: field ? 0.62 : common.isEmpty ? 0.76 : 0.88 / 1.24, signs: true)
+        let threshold: Float = field ? 0.62 : common.isEmpty ? 0.76 : multiscale ? 0.682 : 0.88 / 1.24
+        let lines = try await best(crops, threshold: threshold, signs: true)
+        guard multiscale else { return lines }
+        var selected = [Line]()
+        for l in lines.sorted(by: { $0.signScore > $1.signScore }) {
+            if !selected.contains(where: {
+                let a = l.box, b = $0.box, overlap = a.intersection(b)
+                return overlap.width * overlap.height > 0.55 * min(a.width * a.height, b.width * b.height)
+            }) { selected.append(l) }
+        }
+        return selected
     }
 
     func select(_ boxes: inout [CGRect], _ regions: [Region], _ page: [UInt8], _ width: Int) async throws -> ([Line], Bool) {

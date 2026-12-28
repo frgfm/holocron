@@ -33,7 +33,16 @@ struct MixedPageTest {
         let flipped = input.oriented(.down)
         let forced = try await reader.read(context.createCGImage(flipped, from: flipped.extent)!, receipt: true)
         precondition(Receipt(forced.lines).row.uppercased() == expense.row.uppercased())
+        let page = try await sample("Sample")
+        precondition(!page.isReceipt && page.codes.isEmpty)
+        let crop = page.image.cropping(to: CGRect(x: 668, y: 124, width: 200, height: 64))!
         if FileManager.default.fileExists(atPath: Bundle.main.bundleURL.appendingPathComponent("router.mlmodelc").path) {
+            let rect = CGRect(x: -360, y: -500, width: 720, height: 1000)
+            let rows = CIImage(cgImage: crop).applyingFilter("CIAffineTile").cropped(to: rect.insetBy(dx: 60, dy: 40))
+                .composited(over: CIImage(color: .white)).transformed(by: CGAffineTransform(rotationAngle: .pi - 0.02))
+            let tilted = try await reader.read(context.createCGImage(rows, from: rect)!)
+            let labels = tilted.lines.filter { $0.text.contains("Bureau") }
+            precondition(tilted.image.colorSpace?.model == .rgb && labels.count > 1 && labels.first!.box.midY > labels.last!.box.midY)
             let inverted = try await reader.live(input.oriented(.down))
             precondition(still.isReceipt && inverted.isReceipt)
             precondition(Receipt(inverted.lines).row.uppercased() == expense.row.uppercased())
@@ -122,9 +131,6 @@ struct MixedPageTest {
         let barcode = await sheet.codes[1].decode(in: sheet.image)
         precondition(qr == "LOT-FG8VCVG4X" && barcode == "9359076466588")
 
-        let page = try await sample("Sample")
-        precondition(!page.isReceipt && page.codes.isEmpty)
-        let crop = page.image.cropping(to: CGRect(x: 668, y: 124, width: 200, height: 64))!
         let label = try await reader.read(crop, field: true)
         precondition(label.lines.map(\.text) == ["Bureau 421"])
         let lines = page.lines

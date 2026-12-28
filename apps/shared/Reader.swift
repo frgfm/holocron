@@ -113,7 +113,7 @@ actor Reader {
         if !field, receipt != false, let slip = try await engine.slip(image, trim: straighten) {
             image = slip
             engine.receipt = true
-            engine.uprightSlip = receipt == nil
+            engine.uprightOnly = receipt == nil
         }
         if let lines = try await engine.panel(image) {
             return ResultPage(image: image, lines: lines, codes: [], dense: false, isReceipt: false,
