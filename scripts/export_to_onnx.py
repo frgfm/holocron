@@ -129,8 +129,6 @@ def main(args):
     kwargs = {} if args.in_channels == 3 else {"in_channels": args.in_channels}
     if "pretrained_backbone" in inspect.signature(factory).parameters:
         kwargs["pretrained_backbone"] = False
-    if args.arch == "resnet152":
-        kwargs["legacy"] = args.legacy_resnet152
     if args.num_classes is not None:
         kwargs["num_classes"] = args.num_classes
     model = models.get_model(args.arch, pretrained=args.pretrained and args.checkpoint is None, **kwargs).eval()
@@ -147,7 +145,6 @@ if __name__ == "__main__":
         description="Holocron model ONNX export", formatter_class=argparse.ArgumentDefaultsHelpFormatter
     )
     parser.add_argument("arch", choices=models.list_models(), help="Architecture to use")
-    parser.add_argument("--legacy-resnet152", action="store_true", help="Restore an 86-block third stage")
     parser.add_argument("--height", type=int, default=224, help="The height of the input image")
     parser.add_argument("--width", type=int, default=224, help="The width of the input image")
     parser.add_argument("--in-channels", type=int, default=3, help="The number of channels of the input image")

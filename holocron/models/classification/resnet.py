@@ -666,8 +666,6 @@ def resnet152(
     pretrained: bool = False,
     checkpoint: Checkpoint | None = None,
     progress: bool = True,
-    *,
-    legacy: bool = False,
     **kwargs: Any,
 ) -> ResNet:
     """ResNet-152 from
@@ -677,14 +675,13 @@ def resnet152(
         pretrained: no default weights are available
         checkpoint: If specified, load that checkpoint on the model
         progress: If True, displays a progress bar of the download to stderr
-        legacy: restore older Holocron checkpoints with 86 blocks in the third stage
         kwargs: keyword args of [`ResNet`][holocron.models.classification.resnet.ResNet]
 
     Returns:
         classification model
     """
     checkpoint = _handle_legacy_pretrained(pretrained, checkpoint)
-    return _resnet(checkpoint, progress, Bottleneck, [3, 8, 86 if legacy else 36, 3], [64, 128, 256, 512], **kwargs)
+    return _resnet(checkpoint, progress, Bottleneck, [3, 8, 36, 3], [64, 128, 256, 512], **kwargs)
 
 
 class ResNeXt50_32x4d_Checkpoint(Enum):

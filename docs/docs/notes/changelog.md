@@ -4,7 +4,7 @@
 
 ### Compatibility
 
-- `resnet152()` now uses 36 blocks in stage three. Use `legacy=True` or `--legacy-resnet152` for older 86-block checkpoints.
+- `resnet152()` now uses 36 blocks in stage three. Older 86-block checkpoints are incompatible.
 - ReXNet now honors custom activations, normalization, dropout and batch norm momentum inside blocks. Use the original release to reproduce older custom configurations.
 - Remove the experimental `Scout` wrapper. Use `Lookahead` for fixed-rate synchronization.
 - Support PyTorch 2.16. Built-in and Hugging Face checkpoints saved in the format used before PyTorch 1.6 still load, and only tensors are accepted. The `coreml` extra requires PyTorch older than 2.16, because coremltools needs the removed `torch.jit.trace`.

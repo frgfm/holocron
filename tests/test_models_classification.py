@@ -74,8 +74,7 @@ def test_rexnet_block_settings():
 
 def test_resnet152_depth():
     with torch.device("meta"):
-        assert len(classification.resnet152().features[-2]) == 36
-        assert len(classification.resnet152(legacy=True).features[-2]) == 86
+        assert [len(stage) for stage in classification.resnet152().features[-4:]] == [3, 8, 36, 3]
 
 
 def _test_classification_model(name, num_classes, pretrained):
