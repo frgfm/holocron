@@ -11,6 +11,7 @@ from holocron.models.classification.darknetv2 import DarknetBodyV2
 from holocron.models.classification.darknetv3 import DarknetBodyV3
 from holocron.models.classification.darknetv4 import DarknetBodyV4
 from holocron.models.classification.repvit import _RepVGGDW  # noqa: PLC2701
+from holocron.models.classification.res2net import ScaleConv2d
 from holocron.models.classification.tridentnet import TridentConv2d
 from holocron.nn import SAM
 from holocron.optim import AdamP
@@ -56,6 +57,40 @@ def test_resnet_zero_init_residual(block, extras):
     norms = [module for module in residual.conv if isinstance(module, (nn.BatchNorm2d, nn.GroupNorm))]
     assert torch.count_nonzero(norms[-1].weight) == 0
     assert torch.all(norms[0].weight == 1)
+
+
+def test_scale_kernel():
+    layer = ScaleConv2d(2, 4, 5, stride=2)
+    assert layer.conv[0][0].kernel_size == (5, 5)
+    assert layer(torch.ones(1, 4, 7, 7)).shape == (1, 4, 4, 4)
+    with pytest.raises(ValueError, match="odd"):
+        ScaleConv2d(2, 4, 4)
+    with pytest.raises(ValueError, match="planes"):
+        ScaleConv2d(2, 0, 3)
+
+
+def test_rexnet_block_settings():
+    with torch.device("meta"):
+        model = classification.ReXNet(act_layer=nn.ReLU(), norm_layer=partial(nn.GroupNorm, 1), drop_layer=nn.Dropout)
+    assert not any(isinstance(m, (nn.BatchNorm2d, nn.SiLU, nn.ReLU6)) for m in model.modules())
+    block = next(m for m in model.modules() if isinstance(m, classification.ReXBlock))
+    assert any(isinstance(m, nn.Dropout) for m in block.conv)
+    se = next(m for m in model.modules() if isinstance(m, classification.SEBlock))
+    assert any(isinstance(m, nn.Dropout) and not m.inplace for m in se.conv)
+    assert isinstance(se.conv[-1], nn.Sigmoid)
+
+
+def test_rexnet_settings():
+    with torch.device("meta"):
+        model = classification.ReXNet(norm_layer=nn.BatchNorm2d, bn_momentum=0.01)
+        assert {m.momentum for m in model.modules() if isinstance(m, nn.BatchNorm2d)} == {0.01}
+        with pytest.raises(ValueError, match="depth"):
+            classification.ReXNet(depth_mult=0)
+
+
+def test_resnet152_depth():
+    with torch.device("meta"):
+        assert [len(stage) for stage in classification.resnet152().features[-4:]] == [3, 8, 36, 3]
 
 
 def _test_classification_model(name, num_classes, pretrained):

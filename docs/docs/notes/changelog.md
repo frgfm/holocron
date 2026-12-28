@@ -4,6 +4,9 @@
 
 ### Compatibility
 
+- `resnet152()` now uses 36 blocks in stage three. Older 86-block checkpoints are incompatible.
+- ReXNet applies custom activations, normalization and dropout inside blocks. `bn_momentum` now takes effect and defaults to the previous effective value of 0.1. Use the original release to reproduce older custom configurations.
+- `ScaleConv2d` now uses the requested odd kernel size. Use `kernel_size=3` for older weights. Invalid channel splits and even kernels raise `ValueError`.
 - Remove the experimental `Scout` wrapper. Use `Lookahead` for fixed-rate synchronization.
 - `PolyLoss(reduction="none")` preserves hard target shape and zeros ignored positions. Soft targets weight the whole Poly1 term. Half-precision logits use FP32 accumulation.
 - `ClassBalancedWrapper` copies the criterion and requires a positive count for each class.
