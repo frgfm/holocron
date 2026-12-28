@@ -571,6 +571,7 @@ def test_classification_trainer_few_classes():
     [
         (1, nn.BCEWithLogitsLoss()),
         (2, nn.CrossEntropyLoss(weight=torch.tensor([1.0, 0.0]), label_smoothing=0.1)),
+        (2, nn.CrossEntropyLoss(weight=torch.zeros(2), reduction="sum")),
         (4, MutualChannelLoss(weight=[1.0, 3.0]).eval()),
         (2, PolyLoss(ignore_index=0)),
     ],
@@ -589,6 +590,23 @@ def test_validation_partial_batch(width, criterion):
     for size in (1, 2, 3):
         learner.val_loader = DataLoader(TensorDataset(x, y), batch_size=size)
         assert learner.evaluate()["val_loss"] == pytest.approx(expected)
+
+
+def test_composite_criterion():
+    class Composite(nn.Module):
+        def forward(self, x, y):
+            return self.criterion(x, y) + 1
+
+    loss = Composite()
+    loss.criterion = nn.CrossEntropyLoss().eval()
+    x, y = torch.ones(3, 1), torch.zeros(3, dtype=torch.long)
+    model = nn.Linear(1, 2)
+    learner = trainer.ClassificationTrainer(model, None, [(x, y)], loss, torch.optim.SGD(model.parameters()))
+    assert learner.evaluate()["val_loss"] == pytest.approx(loss(model(x), y).item())
+    assert loss.training
+    assert not loss.criterion.training
+    with pytest.raises(ValueError, match="reduction"):
+        learner.plot_top_losses((0,), (1,), ["A", "B"])
 
 
 def test_classification_validation_rejects_partial_nonfinite_loss():

@@ -71,6 +71,12 @@ def test_focal_loss():
     assert repr(nn.FocalLoss()) == "FocalLoss(gamma=2.0, reduction='mean')"
 
 
+@pytest.mark.parametrize("loss", [F.focal_loss, F.poly_loss])
+def test_invalid_class_weights(loss):
+    with pytest.raises(ValueError):
+        loss(torch.ones(3, 2), torch.zeros(3, dtype=torch.long), weight=torch.ones(2, 1))
+
+
 @pytest.mark.parametrize("criterion", [nn.FocalLoss(gamma=0), nn.PolyLoss(eps=0)])
 @pytest.mark.parametrize("ignore_index", [255, -100, 0])
 @pytest.mark.parametrize("reduction", ["none", "sum", "mean"])
@@ -178,6 +184,12 @@ def test_cb_loss():
     assert torch.equal(base.weight, torch.ones(2))
     logits, labels = torch.randn(2, 2), torch.arange(2)
     torch.testing.assert_close(criterion(logits, labels), cross_entropy(logits, labels, torch.tensor([1, 1 / 1.99])))
+    double = nn.ClassBalancedWrapper(base.double(), counts)
+    torch.testing.assert_close(
+        double.criterion.weight, torch.tensor([1, 1 / 1.99], dtype=torch.double), atol=1e-14, rtol=0
+    )
+    with pytest.raises(ValueError):
+        nn.ClassBalancedWrapper(base, counts[:1])
     half = nn.ClassBalancedWrapper(base.half(), counts, beta=1 - 2e-7)
     torch.testing.assert_close(half.criterion.weight, torch.tensor([1, 0.5], dtype=torch.float16))
     for weight in (None, torch.ones(2, dtype=torch.long)):

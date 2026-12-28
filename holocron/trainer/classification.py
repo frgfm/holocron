@@ -13,7 +13,7 @@ from torch import Tensor, nn
 from torchvision.transforms.functional import to_pil_image
 from tqdm.auto import tqdm
 
-from ..nn import MutualChannelLoss
+from ..nn import ClassBalancedWrapper, MutualChannelLoss
 from .core import Trainer
 
 __all__ = ["BinaryClassificationTrainer", "ClassificationTrainer"]
@@ -43,23 +43,26 @@ class ClassificationTrainer(Trainer):
     @contextmanager
     def _evaluation(self, reduction: str | None = None) -> Generator[tuple[nn.Module, str]]:
         self.model.eval()
-        criterion = getattr(self.criterion, "criterion", self.criterion)
+        loss = self.criterion
+        criterion = loss.criterion if isinstance(loss, ClassBalancedWrapper) else loss
         mode = getattr(criterion, "reduction", "mean")
-        if isinstance(self.criterion, nn.Module):
-            training = self.criterion.training
-            self.criterion.eval()
+        if reduction is not None and not hasattr(criterion, "reduction"):
+            raise ValueError("plot_top_losses requires a criterion with a reduction attribute")
+        if reduction is None and isinstance(criterion, (nn.CrossEntropyLoss, nn.NLLLoss)):
+            # Sum directly even when a batch has zero total class weight.
+            reduction = "sum"
+        active = [m for m in loss.modules() if m.training] if isinstance(loss, nn.Module) else []
         try:
+            for module in active:
+                module.training = False
             if reduction is not None:
                 criterion.reduction = reduction
-            elif isinstance(criterion, (nn.CrossEntropyLoss, nn.NLLLoss)):
-                # Sum directly even when a batch has zero total class weight.
-                criterion.reduction = "sum"
             yield criterion, mode
         finally:
-            if hasattr(criterion, "reduction"):
+            for module in active:
+                module.training = True
+            if reduction is not None:
                 criterion.reduction = mode
-            if isinstance(self.criterion, nn.Module):
-                self.criterion.train(training)
 
     @torch.inference_mode()
     def evaluate(self) -> dict[str, float]:
@@ -69,7 +72,7 @@ class ClassificationTrainer(Trainer):
             evaluation metrics (validation loss, top1 accuracy, top5 accuracy)
 
         Raises:
-            ValueError: if the loss is non-finite or validation has no labelled samples with positive weight.
+            ValueError: if the loss is non-finite, all labels are ignored or the mean has zero total weight.
         """
         stats = torch.zeros(5, device=self.device)
         total, normalizer, count, top1, top5 = stats.unbind()
@@ -77,7 +80,7 @@ class ClassificationTrainer(Trainer):
             # For class logits, mutual-channel diversity is one per valid example.
             weight = (
                 criterion.weight
-                if isinstance(criterion, (nn.CrossEntropyLoss, nn.NLLLoss, MutualChannelLoss))
+                if reduction != "sum" and isinstance(criterion, (nn.CrossEntropyLoss, nn.NLLLoss, MutualChannelLoss))
                 else None
             )
             mean = getattr(criterion, "reduction", "mean") == "mean"
@@ -114,7 +117,7 @@ class ClassificationTrainer(Trainer):
         if not math.isfinite(loss_sum):
             raise ValueError("non-finite validation loss")
         if not samples or not denominator:
-            raise ValueError("validation requires at least one sample with positive weight")
+            raise ValueError("validation requires valid labels and a nonzero denominator for the mean")
         val_loss = loss_sum if reduction == "sum" else loss_sum / denominator
         if self.is_binary:
             return {"val_loss": val_loss, "acc": first / samples}
@@ -136,7 +139,7 @@ class ClassificationTrainer(Trainer):
         num_samples: int = 12,
         **kwargs: Any,
     ) -> None:
-        """Plot the top losses
+        """Plot the top losses for a criterion that supports `reduction="none"`.
 
         Args:
             mean: mean of the dataset
@@ -159,13 +162,14 @@ class ClassificationTrainer(Trainer):
             for x, target in tqdm(self.train_loader):
                 x, target = self.to_cuda(x, target)
                 loss, logits = self._get_loss(x, target, return_logits=True)  # ty: ignore[invalid-argument-type]
+                loss = loss.reshape(len(x))
                 if isinstance(criterion, MutualChannelLoss):
                     logits = logits.unflatten(1, (-1, criterion.xi)).amax(2)
                 if not self.is_binary and target.ndim == logits.ndim:
                     target = target.argmax(1)
                 elif not self.is_binary:
                     loss = loss.masked_fill(target == getattr(criterion, "ignore_index", -100), -torch.inf)
-                batch = loss.flatten().float().cpu(), x, logits, target.flatten()
+                batch = loss.float().cpu(), x, logits, target.flatten()
                 scores = torch.cat((best[0], batch[0]))
                 ids = scores.topk(min(num_samples, len(scores))).indices
                 ids = ids[scores[ids] != -torch.inf]

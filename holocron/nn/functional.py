@@ -62,6 +62,11 @@ def _accumulate(x: Tensor) -> Tensor:
     return x.float() if x.dtype in {torch.float16, torch.bfloat16} else x
 
 
+def _check_weight(x: Tensor, weight: Tensor | None) -> None:
+    if weight is not None and weight.shape != (x.size(1),):
+        raise ValueError("expected one weight per class")
+
+
 def _target_logp(x: Tensor, target: Tensor, ignore_index: int) -> tuple[Tensor, Tensor, Tensor]:
     if target.dtype != torch.long:
         raise TypeError("target dtype is expected to be torch.int64")
@@ -102,6 +107,7 @@ def focal_loss(
     Returns:
         loss reduced with `reduction` method
     """
+    _check_weight(x, weight)
     logp, indices, valid = _target_logp(x, target, ignore_index)
     delta = 1 - logp.exp()
     if 0 < gamma < 1:
@@ -562,6 +568,7 @@ def poly_loss(
     Raises:
         ValueError: if the target shape is invalid
     """
+    _check_weight(x, weight)
     if target.ndim == x.ndim - 1:
         logp, indices, valid = _target_logp(x, target, ignore_index)
         loss = -logp + eps * (1 - logp.exp())

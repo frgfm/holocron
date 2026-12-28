@@ -146,7 +146,7 @@ class ClassBalancedWrapper(nn.Module):
 
     Args:
         criterion: loss module
-        num_samples: number of samples for each class
+        num_samples: positive sample count for each class
         beta: rebalancing exponent
     """
 
@@ -156,11 +156,14 @@ class ClassBalancedWrapper(nn.Module):
             raise ValueError("expected positive class counts and 0 <= beta < 1")
         self.criterion = deepcopy(criterion)
         self.beta = beta
-        counts = num_samples.float()
+        base = self.criterion.weight
+        if base is not None and base.shape != num_samples.shape:
+            raise ValueError("expected one count per class weight")
+        double = num_samples.dtype == torch.double or (base is not None and base.dtype == torch.double)
+        counts = num_samples.double() if double else num_samples.float()
         denom = -torch.expm1(counts * log(beta)) if beta else torch.ones_like(counts)
         weights = (1 - beta) / denom
-        if self.criterion.weight is not None:
-            base = self.criterion.weight
+        if base is not None:
             weights = weights.to(base if base.is_floating_point() else base.device) * base
         self.criterion.weight = weights
 
