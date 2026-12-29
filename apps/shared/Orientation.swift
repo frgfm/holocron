@@ -402,19 +402,18 @@ extension OCR {
             let pose = turns.isEmpty ? 0 : turns[i].gap > 10 ? turns[i].flip : votes[vertical ? 1 : 0]
             return masks[i].map { $0.prepared(pose, direct: !field) }
         }
-        if multiscale { return try await signWords(crops.flatMap { $0 }) }
+        if multiscale { return Self.signWords(try await read(crops.flatMap { $0 }, signs: true).compactMap { $0 }) }
         let threshold: Float = field ? 0.62 : common.isEmpty ? 0.76 : 0.88 / 1.24
         return try await best(crops, threshold: threshold, signs: true)
     }
 
-    // Different crops can recover different words on the same sign. Only count
-    // agreement at the same location, so repeated signs remain separate.
-    private func signWords(_ crops: [Strip]) async throws -> [Line] {
+    static func overlap(_ a: CGRect, _ b: CGRect) -> CGFloat {
         func area(_ b: CGRect) -> CGFloat { b.width * b.height }
-        func overlap(_ a: CGRect, _ b: CGRect) -> CGFloat {
-            area(a.intersection(b)) / max(0.01, min(area(a), area(b)))
-        }
-        let lines = try await read(crops, signs: true).compactMap { $0 }
+        return area(a.intersection(b)) / max(0.01, min(area(a), area(b)))
+    }
+
+    // Count agreement only at the same location, so repeated signs stay separate.
+    static func signWords(_ lines: [Line]) -> [Line] {
         var votes = [String: [CGRect]]()
         var choices = [(source: Int, index: Int, box: CGRect, key: String, score: Float)]()
         for (i, line) in lines.enumerated() where line.confidence > 0.45 {
@@ -434,19 +433,21 @@ extension OCR {
             let support = votes[item.key]?.count { overlap($0, item.box) > 0.55 } ?? 0
             choices[i].score += 0.11 * log1p(Float(support))
         }
-        var selected = [CGRect](), keep = [Int: [Int]]()
+        var selected = [CGRect](), keep = [IndexSet](repeating: [], count: lines.count)
         for x in choices.filter({ $0.score >= 1.016 }).sorted(by: { $0.score > $1.score }) {
             if !selected.contains(where: { overlap(x.box, $0) > 0.81 }) {
                 selected.append(x.box)
-                keep[x.source, default: []].append(x.index)
+                keep[x.source].insert(x.index)
             }
         }
-        return lines.enumerated().compactMap { i, line in
-            guard let ids = keep[i] else { return nil }
-            let words = ids.sorted().map { line.words[$0] }
-            let box = words.reduce(CGRect.null) { $0.union($1.box) }
-            return Line(local: box, transform: line.transform, confidence: line.confidence,
-                        text: words.map(\.text).joined(separator: " "), words: words)
+        // Leave gaps for words won by another crop before spatial ordering.
+        return zip(lines, keep).flatMap { line, ids in
+            ids.rangeView.map { range in
+                let words = Array(line.words[range])
+                let box = words.reduce(CGRect.null) { $0.union($1.box) }
+                return Line(local: box, transform: line.transform, confidence: line.confidence,
+                            text: words.map(\.text).joined(separator: " "), words: words)
+            }
         }
     }
 

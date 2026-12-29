@@ -529,6 +529,7 @@ def _refine(base, images, targets, replay, device, steps, seed):
     rates = ((net.bank, 0.0003), (net.fit, 0.009), (net.head, 0.0006))
     groups = [{"params": m.parameters(), "lr": lr} for m, lr in rates]
     base["history"] += optimize(net, step, 0.0003, steps, "rectify", warmup=True, update_stats=False, groups=groups)
+    base.pop("scored", None)  # Refitting direction changes the calibrated logit mean.
     base.update(rectify=True, direction=net.cpu().state_dict())
 
 

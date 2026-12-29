@@ -514,7 +514,17 @@ struct OCR {
             }
         }
         guard close * 4 <= chars.count, Set(chars.map(\.text)).count * 2 >= chars.count, chars.count >= 6 else { return nil }
-        return Self.clusters(lines, size * 0.6, \.box.midY).flatMap { $0.sorted { $0.box.midX < $1.box.midX } }
+        var rows = Self.clusters(lines, size * 0.6, \.box.midY).map { $0.sorted { $0.box.midX < $1.box.midX } }
+        // A heading above a keypad has tighter spacing. Read it as one line.
+        for (i, row) in rows.enumerated() where row.count >= 4 {
+            guard zip(row, row.dropFirst()).count(where: { $1.box.midX - $0.box.midX < 1.5 * size }) >= 3 else { continue }
+            let frame = CGRect(x: 0, y: 0, width: image.width, height: image.height)
+            let box = row.reduce(CGRect.null) { $0.union($1.box) }.insetBy(dx: -frame.width, dy: -0.2 * size)
+            guard let (ink, b) = crop(box.integral.intersection(frame), page, image.width) else { continue }
+            if let line = try await read([ink.fit(local: b, frame: b, transform: .identity)])[0],
+               line.confidence > 0.85, line.text.count >= row.count { rows[i] = [line] }
+        }
+        return rows.flatMap { $0 }
     }
 
     // Keep short blocks at native resolution. A long blank gutter or a thin
@@ -950,10 +960,10 @@ struct OCR {
                 if wideScene, !symbols.isEmpty || !plates.isEmpty {
                     let print = lines.filter { word($0) && $0.text.allSatisfy(\.isLetter) }
                     symbols.removeAll { code in print.contains(where: code.covers) }
-                    plates.removeAll { plate in print.contains { plate.box.intersects($0.box) } }
+                    plates.removeAll { plate in print.contains { Self.overlap(plate.box, $0.box) > 0.5 } }
                 }
                 lines.removeAll { line in
-                    symbols.contains { $0.covers(line) } || plates.contains { $0.box.intersects(line.box) }
+                    symbols.contains { $0.covers(line) } || plates.contains { Self.overlap($0.box, line.box) > 0.5 }
                 }
                 return (scene(lines + plates, CGSize(width: image.width, height: image.height)), symbols)
             }
