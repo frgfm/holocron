@@ -114,7 +114,7 @@ fn sample(src: &[u8], (w, h): Size, x: i32, y: i32, border: Option<u8>, smooth: 
 // Matrices map destination pixels to source pixels. Affine maps round the
 // two contributions separately at 10 bits before choosing a 5-bit phase.
 #[pyfunction]
-#[pyo3(signature=(src, size, output, matrix, border, smooth, threads))]
+#[pyo3(signature=(src, size, output, matrix, border, smooth, threads, sensor=None))]
 #[allow(clippy::too_many_arguments)]
 pub fn warp(
     py: Python<'_>,
@@ -125,6 +125,7 @@ pub fn warp(
     border: Option<u8>,
     smooth: bool,
     threads: usize,
+    sensor: Option<(f32, f32, f32, f32)>,
 ) -> PyResult<Py<PyBytes>> {
     check(size, src.len())?;
     let (w, h) = output;
@@ -161,12 +162,42 @@ pub fn warp(
                     }
                 } else {
                     let c = m[7] * y + m[8];
+                    let scan = sensor.map(|(pitch, strength, center, slope)| {
+                        // Refresh bands follow camera rows. The emitter lattice below
+                        // follows the display plane, so perspective changes its phase.
+                        let band = if pitch > 0. {
+                            (y as f32 * (0.04 + slope.abs())).sin() * 0.08
+                        } else {
+                            0.
+                        };
+                        (
+                            pitch,
+                            strength,
+                            center + slope * (y as f32 / h as f32 - 0.5),
+                            band,
+                        )
+                    });
                     for (i, to) in row.iter_mut().enumerate() {
                         let x = i as f64;
                         let scale = 32. / (m[6] * x + c);
                         let a = ((m[0] * x + u) * scale).round_ties_even() as i32;
                         let b = ((m[3] * x + v) * scale).round_ties_even() as i32;
                         *to = sample(src, size, a, b, border, smooth);
+                        if let Some((pitch, strength, center, band)) = scan {
+                            let d = (i as f32 / w as f32 - center) * 7.;
+                            let glare = 0.42 / (1. + d * d);
+                            let mut value = *to as f32;
+                            if pitch > 0. {
+                                // Approximate RGB stripe luminance and gaps between rows.
+                                let u = (a as f32 * pitch).fract().abs();
+                                let v = (b as f32 * pitch).fract().abs();
+                                let stripe = [0.86, 1., 0.74][((u * 3.) as usize).min(2)];
+                                value *= 1.
+                                    + strength
+                                        * (stripe - 0.85 + band - 0.28 * f32::from(v < 0.15));
+                            }
+                            *to = (value + (255. - value) * glare * strength) as u8;
+                        }
                     }
                 }
             }

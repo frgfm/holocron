@@ -20,7 +20,7 @@ from PIL import __version__ as pillow_version
 from references.classification._fonts import _sha256, inspect_fonts, resolve_font_records, split_fonts
 from references.recognition.documents import DOCUMENT_ALPHABET
 
-from .capture import CAPTURES
+from .capture import MODES
 from .engine import variants
 from .layout import ALL_LAYOUTS, LAYOUTS
 from .raster import BROWSER_RENDERERS, RENDERERS
@@ -39,7 +39,7 @@ def get_parser():
     parser.add_argument("--languages", nargs="+", choices=("en", "fr"), default=("en", "fr"))
     parser.add_argument("--renderers", nargs="+", choices=RENDERERS, default=("pillow",))
     parser.add_argument(
-        "--captures", nargs="+", choices=CAPTURES, help="paired captures per source (default cycles one per source)"
+        "--captures", nargs="+", choices=MODES, help="paired captures per source (default cycles one per source)"
     )
     parser.add_argument("--detail", choices=("line", "word", "character"), default="word")
     parser.add_argument("--threads", type=int, default=4, choices=range(1, 9), help="native image workers")

@@ -226,18 +226,30 @@ signs=(python -m references.recognition.train_mixed --device mps \
 
 The second run freezes the reader and refits reading order on `labels` and `dispatch`. Set `--detector-steps 0` for crop correction alone. Omit both `--field-steps` and `--refine-steps` to tune only the oriented detector on shifted and rescaled signs.
 
-[Export all four graphs and metadata together](../../apps/ios/README.md#export-another-checkpoint). Check full photos, crops (`--field`), receipts and mixed pages.
+[Export the checkpoint](../../apps/ios/README.md#export-another-checkpoint). For iOS 18 or macOS 15 and later, add `--ios18` to share reader weights and specialize camera detection. Check photos, crops (`--field`), receipts and mixed pages.
 
 If you rendered signs with `--sign-words`, pass `--sign-recipe "$mix/signs/recipe.json"` to `export_coreml` to bundle the same vocabulary. Swift uses it to rank likely readings of street signs. Omit it for greedy decoding. Report which decoder you used.
 
+### Isolated characters
+
+Train the Swift reader's key profile after joint training. Use blank labels for icons and replay plates to preserve their accuracy.
+
+```sh
+"${render[@]}" --layouts keyboard controls --captures clean camera --pages 2600 --seed 7541513 --output "$mix/keys"
+"${render[@]}" --layouts plates vehicle --captures clean photo --pages 240 --seed 681920 --output "$mix/replay"
+python -m references.recognition.train_mixed "$mix/refined/ocr.pth" --device cuda --seed 504539 \
+  --documents "$mix/replay/pages.jsonl" --scenes "$mix/keys/pages.jsonl" \
+  --detector-steps 0 --key-steps 7200 --output-dir "$mix/buttons"
+```
+
 ### Automatic receipts
 
-After format 6 training, teach the reader to recognize a receipt before detecting lines. Use [training layouts](../../synthetic/README.md#receipts) and include ordinary documents and scenes as counterexamples.
+Train the receipt router on [receipts](../../synthetic/README.md#receipts), documents and scenes. If you skipped key training, use `$mix/refined/ocr.pth` instead.
 
 ```sh
 "${render[@]}" --receipt-layouts "$run/engine/layouts.jsonl" --layouts receipt register \
   --captures photo scan --seed 9200000 --pages 2048 --output "$mix/tickets"
-python -m references.recognition.train_router "$mix/refined/ocr.pth" "$mix/photo.pth" \
+python -m references.recognition.train_router "$mix/buttons/ocr.pth" "$mix/photo.pth" \
   --pages "$mix/tickets/pages.jsonl" "$mix/blocks/pages.jsonl" "$mix/signs/pages.jsonl"
 ```
 

@@ -125,6 +125,30 @@ def _text(rng, n, prose, fine=False):
     return "".join(rng.choices(chars, k=n)).strip() or "E"
 
 
+def key_crops(corpus, rng):
+    """Keep perspective and blur on individual labels.
+
+    Yields:
+        Ink mask and text, or an empty CTC target for an icon.
+    """
+    for page in map(corpus._read, corpus.offsets):
+        if page.layout not in {"keyboard", "controls"}:
+            continue
+        gray = np.asarray(page.image)
+        keys = ((line.text, q) for line, q in zip(page.lines, page.quads, strict=True) if len(line.text) <= 2)
+        marks = (("", r["quad"]) for r in page.regions or () if r["kind"] in {"icon", "logo"})
+        for text, quad in (*keys, *marks):
+            points = np.asarray(quad)
+            pad = np.ptp(points, axis=0).max() * rng.uniform(0.1, 0.28)
+            left, top = np.maximum(0, np.rint(points.min(0) - pad).astype(int))
+            r, b = np.rint(points.max(0) + pad).astype(int)
+            tile = gray[top:b, left:r]
+            if min(tile.shape) >= 5 and np.ptp(tile) >= 24:
+                mask = ink(tile)
+                if min(mask.shape) >= 3 and mask.shape[1] <= 3 * len(mask):
+                    yield mask, text
+
+
 def _crops(pages):
     groups = defaultdict(list)
     prose = []

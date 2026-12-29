@@ -37,7 +37,7 @@ The reader checks for faint or reversed print. If grayscale loses contrast, it c
 
 Try **Holocron → Try a receipt**. The **Receipt** tab appears when the reader recognizes a slip or finds a date and a labeled amount. Tap a field to edit it or its image to see the source line. Confirm flagged digits and check the final total. **Copy expense** copies the merchant, date and total as a tab-separated row.
 
-With an [automatic receipt model](../../references/recognition/COMPACT.md#automatic-receipts), the reader can select thermal print corrections and group prices with their items. If the tab is missing, choose **Page options → Extract expense** to retry once. If a regular page is mistaken for a receipt, **Read full page** retries the original image without receipt processing. Stills can trim white scanner margins. Live keeps the full frame so highlights stay aligned.
+With an [automatic receipt model](../../references/recognition/COMPACT.md#automatic-receipts), the reader corrects thermal print and groups prices with items. If the tab is missing, choose **Page options → Extract expense**. If the reader misses other text around a receipt or keypad, **Read full page** skips both shortcuts. Stills can trim white margins. Live keeps the frame aligned with the preview.
 
 ### Barcodes and QR codes
 
@@ -53,7 +53,7 @@ Word positions are estimates. The reader locates spaces as it decodes each line,
 
 Live accepts at most five frames per second, skipping frames while the model is busy. It uses up to 1,920 pixels on the long side and skips tilt correction to keep highlights aligned with the preview. Hold the phone steady and level. The timer includes page correction, OCR and code localization. It excludes capture, image decoding, model loading, display and optional code reading. Check names, amounts, accents and punctuation against the original.
 
-The app uses CPU. In an earlier mixed-direction build, 22 stored images on an iPhone 13 mini took a median 116 ms on CPU, 113 ms with the Neural Engine allowed and 139 ms with the GPU allowed. Transcripts matched across settings.
+The default model uses the CPU. With a sign checkpoint, `export_coreml --ios18` also builds a camera graph for common frame sizes and lets Core ML use the Neural Engine for detection. This option requires iOS 18 or later. First use can take several seconds while Core ML prepares the model.
 
 In the simulator, a sample receipt stands in for the camera. Tap the viewfinder to change the simulated frame. Live reads that frame once. Photos works as on the phone. Continuous capture, focus, the flashlight and the document scanner require a physical device.
 
@@ -71,9 +71,11 @@ The default model supports crops and [thermal receipts](../../references/recogni
 
 ## Model interface
 
-One checkpoint supplies the Core ML programs. The app loads them on the first scan and reuses them across Photos, Capture and Live. The reader accepts a profile input to apply learned corrections for different kinds of print. The optional router classifies thumbnails. Layout and the router use FP32. The larger convolutional networks use FP16 with 8-bit compressed weights on eligible layers. Inputs and outputs use Float32 except for the reader lengths.
+The scanner starts loading one checkpoint when it opens. Photos, Capture and Live share the same Core ML programs. A profile selects print corrections. Layout and the optional receipt router use FP32. Larger networks use FP16 with 8-bit weights on eligible layers. Inputs and outputs use Float32 except for reader lengths.
 
-The reader's batch normalization is folded into the exported convolutions. Padding to multiples of eight lets the detector combine matching feature maps directly. Each of the four overlapping bands has a separate Core ML instance, all loaded from the same package. The app joins the bands before finding connected lines and codes, processes independent crops and batches concurrently, and restores the original indices before predicting reading order.
+Export folds batch normalization into convolutions. Padding to multiples of eight aligns detector maps. The app joins overlapping bands before grouping lines and codes. It reads crops in parallel and restores their indices before predicting reading order.
+
+Only checkpoints with separately calibrated direction scores (`scored`) filter sign crops by legibility. The reference training recipe leaves this filter off.
 
 | Package | Inputs | Outputs |
 |---|---|---|
@@ -85,7 +87,7 @@ The reader's batch normalization is folded into the exported convolutions. Paddi
 
 Format 6 appends graphics and plates to `codes`. Its three `profile` flags select receipt, field or plate corrections. Zeros read ordinary print.
 
-[Sign models](../../references/recognition/COMPACT.md#screens-and-signs) use `[0,4,0]` for street words. Detector input `skip` (Float32 [1]) selects all maps at 0 and omits upright text at 1. New exports also accept −1 for upright text and codes, and 2 for codes alone. Swift retries sparse pages with all maps unless several lines confirm a rotated layout.
+[Sign models](../../references/recognition/COMPACT.md#screens-and-signs) use `[0,3.55,0]` for multiscale photos and `[0,4,0]` for other sign crops. With `keys` enabled, a negative third value selects isolated characters. Detector input `skip` (Float32 [1]) selects all maps at 0, rotated text and codes at 1, upright text and codes at −1, and codes alone at 2.
 
 The app decodes still images at up to 2,560 pixels on the long side. It returns plain text and does not reconstruct table cells or math markup. For pages with more than 1,500 initial detections, scan a smaller section.
 

@@ -32,15 +32,18 @@ class _Correction(torch.nn.Module):
             self.field = torch.nn.Parameter(torch.zeros_like(self.gain))
 
     def forward(self, x, y, profile):
-        if isinstance(profile, tuple):
-            return self.plate(x, y, 1.0) if profile[2] else y + profile[1] * self.field
         p = getattr(self, "plate", None)
         if self.down is None:
             widths = [self.up.out_channels, self.up.in_channels]
             if p is not None:
                 widths.append(p.up.in_channels)
             y, low, *extra = y.split(widths, 1)
-        else:
+        if isinstance(profile, tuple) and not profile[0]:
+            if not profile[2]:
+                return y + profile[1] * self.field
+            if self.down is not None and not profile[1]:
+                return self.plate(x, y, profile[2])
+        if self.down is not None:
             low = self.down(x)
         if p is None:
             return y + profile * (self.up(low) + self.gain * y)

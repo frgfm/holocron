@@ -196,6 +196,14 @@ def paint(plan, renderer="pillow", session=None, *, advances=True):
         height = min(round(slot.face.size * 1.14), mask.height)
         if mask.size != (width, height):
             mask = mask.resize((width, height), Image.Resampling.LANCZOS)
+        if plan.layout == "package":
+            # Project the label around a cylinder. Move advance boundaries with the ink.
+            arc = width / plan.width * 1.45
+            u = (np.arange(width) + 0.5) * 2 / width - 1
+            cols = ((np.arcsin(u * np.sin(arc)) / arc + 1) * width / 2).astype(int)
+            mask = Image.fromarray(np.asarray(mask)[:, cols])
+            if stops is not None:
+                stops = (np.sin((2 * stops - 1) * arc) / np.sin(arc) + 1) / 2
         offset = {"left": 0, "center": (slot.width - width) // 2, "right": slot.width - width}[slot.align]
         x = slot.x + offset
         y = slot.y + round((slot.face.size - height) / 2)
@@ -231,4 +239,8 @@ def paint(plan, renderer="pillow", session=None, *, advances=True):
                 local[:, 0] *= -1
             quad = local @ [[c, s], [-s, c]] + [x + mask.width / 2, y + mask.height / 2]
         positions.append((quad, stops))
+    if plan.layout == "package":
+        x = np.linspace(-1, 1, image.width, dtype=np.float32)
+        gain = 1 - 0.54 * x**2 + 0.26 * np.exp(-100 * (x - 0.37) ** 2)
+        image = Image.fromarray((np.asarray(image) * gain).clip(0, 255).astype(np.uint8))
     return image, positions

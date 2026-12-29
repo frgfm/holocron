@@ -39,8 +39,10 @@ def test_packed_reader_preserves_profiles(scenes):
     assert any(layer.down is None for layer in packed.adjust)
     assert all(layer.down is not None for layer in reader.adjust)
     x, lengths = torch.rand(3, 1, 32, 172), torch.tensor([43, 28, 12])
-    for profile in [torch.zeros(3), *torch.eye(3)] if scenes else (0.0, 1.0):
+    for profile in [torch.zeros(3), *torch.eye(3), torch.tensor([0, 0, -0.62])] if scenes else (0.0, 1.0):
         torch.testing.assert_close(packed(x, lengths, profile), reader(x, lengths, profile))
+        if scenes:
+            torch.testing.assert_close(packed(x, lengths, tuple(profile.tolist())), reader(x, lengths, profile))
 
 
 @pytest.mark.skipif(platform.system() != "Darwin" or platform.machine() != "arm64", reason="Apple Silicon runtime")
@@ -71,7 +73,7 @@ def test_coreml_document_export(tmp_path, version):
         meta["register"] = {"steps": 1}
     if version == 6:
         models["direction"].fit.reset_parameters()
-        meta["signs"] = meta["rectify"] = True
+        meta["signs"] = meta["rectify"] = meta["keys"] = meta["scored"] = True
     state = {**meta, **{k: v.state_dict() for k, v in models.items()}}
     if version == 6:
         models["router"] = train_router.ReceiptRouter()
@@ -79,12 +81,14 @@ def test_coreml_document_export(tmp_path, version):
     torch.save(state, checkpoint)
     recipe = tmp_path / "recipe.json"
     recipe.write_text(json.dumps({"vocabulary": [["Exit", "B12", "at"], ["exit", "arrêt", "hall"]]}))
-    export(checkpoint, bundle, sign_recipe=recipe if version == 6 else None)
+    fast = version == 6 and int(platform.mac_ver()[0].split(".")[0]) >= 15
+    export(checkpoint, bundle, sign_recipe=recipe if version == 6 else None, ios18=fast)
     if version == 6:
         assert zlib.decompress((bundle / "street.words").read_bytes(), -15) == b"exit\nhall"
-    assert {p.stem for p in bundle.glob("*.mlpackage")} == set(models)
+    assert {p.stem for p in bundle.glob("*.mlpackage")} == set(models) | ({"camera"} if fast else set())
     for name in models.keys() - {"layout"}:
         spec = ct.utils.load_spec(str(bundle / f"{name}.mlpackage"))
+        assert set(spec.mlProgram.functions) == ({"main", "short"} if fast and name == "reader" else {"main"})
         if name == "detector":
             assert [v.name for v in spec.description.output] == ["regions", "oriented", "codes"][: version - 1]
         for block in spec.mlProgram.functions["main"].block_specializations.values():
@@ -96,9 +100,9 @@ def test_coreml_document_export(tmp_path, version):
                     assert "slice_by_index" not in ops
     metadata = json.loads((bundle / "ocr.json").read_text())
     assert metadata["alphabet"] == ALPHABET
+    assert metadata.get("accelerated", False) == fast
     assert metadata.get("scene_order") == meta.get("scene_order")
-    assert metadata.get("rectify", False) == (version == 6)
+    assert all(metadata.get(flag, False) == (version == 6) for flag in ("rectify", "keys", "scored", "router"))
     assert metadata.get("register", False) == (version == 5)
-    assert metadata.get("router", False) == (version == 6)
     with pytest.raises(FileExistsError):
         export(checkpoint, bundle)

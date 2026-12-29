@@ -23,7 +23,7 @@ from synthetic.documents.audit import audit, check_geometry, check_text
 from synthetic.documents.capture import annotations, capture
 from synthetic.documents.corpus import Corpus, document
 from synthetic.documents.engine import CAPTURES, variants
-from synthetic.documents.layout import PRINT_LAYOUTS, Face, Plan, Slot
+from synthetic.documents.layout import CAMERA_LAYOUTS, PRINT_LAYOUTS, Face, Plan, Slot
 from synthetic.documents.raster import paint
 from synthetic.documents.receipts import receipt_text
 from synthetic.documents.review import build_review
@@ -259,7 +259,7 @@ def _check_mixed(base, train, fonts, held, engine):
     root = base.parents[1]
     scenes, target, bundle, words = root / "scenes", root / "mixed", root / "cpu", root / "words"
     render = [f"--font-dir={fonts}", f"--held-out={held}", "--renderers=rust"]
-    layouts = ["labels", "margin", "plates", "screen", "graphics", "vehicle", "equipment", "signs", "panel"]
+    layouts = ["labels", "margin", "plates", "screen", "graphics", "vehicle", "equipment", "signs", "panel", "controls"]
     args = [*render, f"--pages={len(layouts)}", f"--output={scenes}", "--layouts", *layouts]
     words.write_text("café", encoding="utf-8")
     exporter.main(exporter.get_parser().parse_args([*args, "--sign-words", str(words), str(words)]))
@@ -326,6 +326,10 @@ def _check_signs(checkpoint, folder, args):
     assert cpu.metadata["signs"]
     assert scene.metadata["history"][-1]["stage"] == "joint"
     x = {"images": np.ones((1, 1, 32, 96), np.float32), "lengths": np.array([24]), "profile": np.float32([0, 4, 0])}
+    keys = train(folder / "ocr.pth", folder / "keys", "--detector-steps=0", "--key-steps=2")
+    assert keys.metadata["keys"]
+    assert keys.metadata["parameters"] == scene.metadata["parameters"]
+    np.testing.assert_array_equal(keys._run("reader", **x), scene._run("reader", **x))
     np.testing.assert_allclose(scene._run("reader", **x), cpu._run("reader", **x), atol=1e-4)
     refined = train(folder / "ocr.pth", folder / "geometry")
     assert sum(refined.metadata["parameters"].values()) < 350000
@@ -469,9 +473,16 @@ def test_invoice_amounts_and_coordinates(records, language):
 def test_capture_balancing_and_paired_seeds(records):
     samples = variants(records, 0, 4, languages=("fr",), layouts=("invoice",), detail="line")
     assert [row["capture"] for _, row in samples] == list(CAPTURES)
-    paired = list(variants(records, 0, 1, captures=("scan", "photo")))
-    assert paired[0][1]["lines"][0]["source_box"] == paired[1][1]["lines"][0]["source_box"]
-    assert paired[0][1]["lines"][0]["quad"] != paired[1][1]["lines"][0]["quad"]
+    for layout in ("invoice", *CAMERA_LAYOUTS):
+        pair = ("scan", "photo") if layout == "invoice" else ("clean", "camera")
+        (_, a), (_, b) = variants(
+            records, 27, 1, layouts=[layout], renderers=["rust"], captures=pair, detail="character"
+        )
+        assert a["text"] == b["text"]
+        assert a["lines"][0]["source_box"] == b["lines"][0]["source_box"]
+        assert a["lines"][0]["quad"] != b["lines"][0]["quad"]
+        check_geometry(b)
+        check_text(b, "character")
 
 
 def test_native_sampling_edges():

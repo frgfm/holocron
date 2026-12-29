@@ -111,6 +111,14 @@ struct MixedPageTest {
         boxes[4] = boxes[4].union(boxes.remove(at: 24))
         precondition(OCR.columns(boxes.reversed(), height: 380) == body)
 
+        // The middle word wins from a different crop. Leave room to order it.
+        let row = (0 ... 2).map { CGRect(x: 60 * $0, y: 0, width: 52, height: 15) }
+        let sign = OCR.Line(local: row[0].union(row[2]), transform: .identity, confidence: 0.9,
+                            text: "NEW YARK CITY", words: Array(zip(["NEW", "YARK", "CITY"], row)))
+        let middle = OCR.Line(local: row[1], transform: .identity, confidence: 0.99, text: "YORK", words: [("YORK", row[1])])
+        let words = OCR.signWords([sign, middle]).sorted { $0.box.minX < $1.box.minX }
+        precondition(words.map(\.text) == ["NEW", "YORK", "CITY"])
+
         let sheet = try await sample("Codes")
         precondition(sheet.lines.contains { $0.text == "9359076466588" })
         precondition(!sheet.lines.contains { $0.text == "LOT-FG8VCVG4X" })
