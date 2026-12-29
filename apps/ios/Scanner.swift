@@ -117,7 +117,7 @@ private struct Review: View {
                     if !hasReceipt, tab != .codes, edited == nil { Toggle("Hide headers and footers", isOn: $bodyOnly) }
                     Divider()
                     if crop == nil, page != nil || error != nil {
-                        if page?.isReceipt == true || error != nil {
+                        if receiptOverride != false || error != nil {
                             Button("Read full page", systemImage: "doc") { restart(receipt: false) }
                         }
                         if page?.isReceipt != true {

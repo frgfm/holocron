@@ -117,7 +117,7 @@ actor Reader {
             engine.receipt = true
             engine.uprightOnly = receipt == nil
         }
-        if let lines = try await engine.panel(image) {
+        if receipt != false, let lines = try await engine.panel(image) {
             return ResultPage(image: image, lines: lines, codes: [], dense: false, isReceipt: false,
                               ms: Int((CACurrentMediaTime() - start) * 1000))
         }

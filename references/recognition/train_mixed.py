@@ -619,6 +619,8 @@ def _train_signs(args, base, pages, scenes, fonts):
 
     steps = max(args.detector_steps, args.field_steps)
     base["history"] += _train(pair, batches, step, steps, "joint", device, groups)
+    base.pop("keys", None)  # Joint training replaces the plate correction used for keys.
+    base.pop("scored", None)
     base.update(detector=detector.cpu().state_dict(), reader=reader.cpu().state_dict(), signs=True)
 
 

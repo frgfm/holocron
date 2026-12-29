@@ -37,7 +37,7 @@ The reader checks for faint or reversed print. If grayscale loses contrast, it c
 
 Try **Holocron → Try a receipt**. The **Receipt** tab appears when the reader recognizes a slip or finds a date and a labeled amount. Tap a field to edit it or its image to see the source line. Confirm flagged digits and check the final total. **Copy expense** copies the merchant, date and total as a tab-separated row.
 
-With an [automatic receipt model](../../references/recognition/COMPACT.md#automatic-receipts), the reader can select thermal print corrections and group prices with their items. If the tab is missing, choose **Page options → Extract expense** to retry once. If a regular page is mistaken for a receipt, **Read full page** retries the original image without receipt processing. Stills can trim white scanner margins. Live keeps the full frame so highlights stay aligned.
+With an [automatic receipt model](../../references/recognition/COMPACT.md#automatic-receipts), the reader corrects thermal print and groups prices with items. If the tab is missing, choose **Page options → Extract expense**. If the reader misses other text around a receipt or keypad, **Read full page** skips both shortcuts. Stills can trim white margins. Live keeps the frame aligned with the preview.
 
 ### Barcodes and QR codes
 
@@ -71,9 +71,11 @@ The default model supports crops and [thermal receipts](../../references/recogni
 
 ## Model interface
 
-One checkpoint supplies the Core ML programs. The app loads them on the first scan and reuses them across Photos, Capture and Live. The reader accepts a profile input to apply learned corrections for different kinds of print. The optional router classifies thumbnails. Layout and the router use FP32. The larger convolutional networks use FP16 with 8-bit compressed weights on eligible layers. Inputs and outputs use Float32 except for the reader lengths.
+The scanner starts loading one checkpoint when it opens. Photos, Capture and Live share the same Core ML programs. A profile selects print corrections. Layout and the optional receipt router use FP32. Larger networks use FP16 with 8-bit weights on eligible layers. Inputs and outputs use Float32 except for reader lengths.
 
-The reader's batch normalization is folded into the exported convolutions. Padding to multiples of eight lets the detector combine matching feature maps directly. Each of the four overlapping bands has a separate Core ML instance, all loaded from the same package. The app joins the bands before finding connected lines and codes, processes independent crops and batches concurrently, and restores the original indices before predicting reading order.
+Export folds batch normalization into convolutions. Padding to multiples of eight aligns detector maps. The app joins overlapping bands before grouping lines and codes. It reads crops in parallel and restores their indices before predicting reading order.
+
+Only checkpoints with separately calibrated direction scores (`scored`) filter sign crops by legibility. The reference training recipe leaves this filter off.
 
 | Package | Inputs | Outputs |
 |---|---|---|
