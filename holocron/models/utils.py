@@ -189,12 +189,14 @@ def _check_eval(model: nn.Module) -> None:
         raise ValueError("call eval() before reparametrizing")
 
 
-def _check_probabilities(actual: torch.Tensor, expected: torch.Tensor, atol: float) -> None:
+def _check_probabilities(actual: torch.Tensor, expected: torch.Tensor, atol: float, *, per_class: bool = False) -> None:
     if expected.shape[-1] == 1:
         actual, expected = actual.sigmoid(), expected.sigmoid()
     else:
         actual, expected = actual.softmax(-1), expected.softmax(-1)
     torch.testing.assert_close(actual, expected, rtol=0, atol=atol)
+    if not per_class and ((actual - expected).abs().sum(-1) > 2 * atol).any():
+        raise AssertionError(f"Total variation exceeds {atol}")
 
 
 def _can_fold(model: nn.Module) -> bool:

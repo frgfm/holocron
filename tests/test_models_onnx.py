@@ -1,6 +1,7 @@
 import argparse
 import inspect
 
+import numpy as np
 import onnx
 import onnxruntime
 import pytest
@@ -221,8 +222,11 @@ def test_onnx_checkpoint_cli(trainer_checkpoint, tmp_path):
 
 @pytest.mark.parametrize("target", ["arm64", "x86_64"])
 def test_static_int8_export(target, tmp_path):
-    model = nn.Sequential(nn.Conv2d(3, 4, 3), nn.AdaptiveAvgPool2d(1), nn.Flatten()).eval()
-    images, path = torch.rand(1, 3, 8, 8), tmp_path / "model.onnx"
+    # Random noise clips outside this model's input range. Check the calibrated inputs.
+    model = nn.Sequential(nn.Conv2d(1, 2, 1, bias=False), nn.Flatten()).eval()
+    with torch.no_grad():
+        model[0].weight[:, 0, 0, 0] = torch.tensor([10, -10])
+    images, path = torch.full((1, 1, 1, 1), 0.01), tmp_path / "model.onnx"
     export_model(model, images, path, precision="int8", target=target, calibration=iter([images, -images]))
     graph = onnx.load(path).graph
     params = {w.name: w for w in graph.initializer}
@@ -249,5 +253,12 @@ def test_calibration_balances_folders(tmp_path):
         folder.mkdir()
         for i in range(2):
             Image.new("L", (1, 1), value).save(folder / f"{i}.png")
-    batches = _calibration(tmp_path, lambda x: torch.tensor(x.getpixel((0, 0))))
-    assert sorted(next(batches)[0, 0].item() for _ in range(2)) == [0, 255]
+    batches = _calibration(tmp_path, (4, 6))
+    first, second = next(batches), next(batches)
+    assert first.shape == (1, 3, 4, 6)
+    assert (first * second < 0).all()
+    with pytest.raises(FileNotFoundError):
+        next(_calibration(tmp_path / "missing", (4, 6)))
+    path = tmp_path / "custom.npy"
+    np.save(path, first.numpy())
+    torch.testing.assert_close(next(_calibration(path, (4, 6))), first)

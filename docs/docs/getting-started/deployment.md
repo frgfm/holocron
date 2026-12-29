@@ -13,9 +13,10 @@ labels, validation manifest and PyTorch reference logits from the trial, checks 
 hashes and preprocessing, then uses the same bundle preparation below. No hand-authored
 deployment metadata is needed.
 
-Export [ONNX INT8](../reference/models/models.md#static-int8-for-cpu-classifiers)
-or [compressed Core ML](../reference/models/models.md#compressed-core-ml-weights)
-classifiers, or use upstream NCNN tools. This workflow freezes the resulting files.
+Use `scripts/export_to_onnx.py` or `scripts/export_to_coreml.py` for FP32 by default.
+Both also support smaller classifiers through [ONNX INT8](../reference/models/models.md#static-int8-for-cpu-classifiers)
+or [compressed Core ML](../reference/models/models.md#compressed-core-ml-weights).
+This workflow freezes their outputs and files from upstream NCNN tools.
 
 Create a configuration. Paths resolve from this file:
 

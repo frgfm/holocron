@@ -257,7 +257,15 @@ def test_coreml_weight_storage(precision, coreml, tmp_path):
         assert ops[1].inputs["offset"].arguments[0].value.immediateValue.tensor.bytes.values == bytes(17)
 
 
-def test_compressed_binary_prediction():
+def test_binary_prediction():
     logit = torch.tensor([[6.0]])
     with pytest.raises(RuntimeError, match="verification"):
         _check_prediction(-logit, logit, "Core ML", 0, compressed=True)
+    with pytest.raises(RuntimeError, match="class changed"):
+        _check_prediction(torch.tensor([[-0.005]]), torch.zeros(1, 1), "Core ML", 0, fp16=True)
+
+
+def test_compressed_distribution():
+    logits = torch.tensor([[2.0, -2.0]]).repeat(1, 500)
+    with pytest.raises(RuntimeError, match="Total variation"):
+        _check_prediction(torch.zeros_like(logits), logits, "Core ML", 0, compressed=True)

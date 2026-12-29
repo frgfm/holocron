@@ -149,13 +149,17 @@ per-channel signed weights and keep FP32 inputs and logits.
 
 Supply representative images **separate from validation**. The CLI interleaves folders
 and reads up to 100 images, one at a time. It uses the built-in checkpoint transform
-when available. For local weights it uses the Imagenette recipe (RGB, resize 232,
-center crop 224, ImageNet normalization). For other recipes, pass an iterable of
-preprocessed FP32 CPU batches matching `images` to
+when available. Local weights have no preprocessing metadata. For image directories,
+the CLI assumes RGB, resizes the short edge to the larger crop dimension plus 8,
+center crops to the requested shape and applies ImageNet normalization.
+For other recipes, use `--calibration inputs.npy` with preprocessed FP32 images
+in NCHW order. The CLI reads all rows individually. The API accepts FP32 CPU batches
+matching `images` through
 `export_model(model, images, path, precision="int8", target="arm64", calibration=batches)`.
 
-The exporter verifies the FP32 graph first, then checks the quantized graph for
-INT8 weights and finite predictions with at most 0.15 absolute probability drift per class.
+The exporter verifies the FP32 graph first. It checks INT8 predictions on the first
+three calibration batches (or fewer if supplied). Total variation, half the sum of
+absolute class probability differences, must stay within 0.15 for each input.
 Class rankings can change. [Measure accuracy and latency](../../getting-started/deployment.md)
 on the target. For lower RSS, try `options.enable_cpu_mem_arena = False` on an
 ONNX Runtime `SessionOptions` instance and reuse the session.
@@ -232,8 +236,7 @@ and 8 bits for the rest. It requires both widths in the result. Writing explicit
 zero offsets for 4-bit weights preserves their values and avoids slower CPU convolution
 on the tested M3 Pro. Measure your own target with the app’s compute-unit setting.
 
-Runtime verification allows up to 0.05 absolute probability drift per class on
-the three inputs. Always check held-out accuracy before deployment.
+Runtime verification allows up to 0.05 total variation on each of the three inputs. Always check held-out accuracy before deployment.
 
 Add `classifier.mlpackage` to an Xcode app target. Xcode compiles it to `classifier.mlmodelc`.
 The input `images` is a Float32 `MLMultiArray` in **NCHW** order `(1, 3, height, width)`;

@@ -35,12 +35,14 @@ def _check_prediction(
 ) -> None:
     if not torch.isfinite(actual).all() or not torch.isfinite(expected).all():
         raise RuntimeError(f"{stage} verification input {index}: non-finite logits")
-    if fp16 and not torch.equal(actual.argmax(-1), expected.argmax(-1)):
-        raise RuntimeError(f"{stage} verification input {index}: top-1 class changed")
+    if fp16:
+        labels = [x >= 0 if x.shape[-1] == 1 else x.argmax(-1) for x in (actual, expected)]
+        if not torch.equal(*labels):
+            raise RuntimeError(f"{stage} verification input {index}: top-1 class changed")
     try:
         if fp16 or compressed:
             tolerance = 0.05 if compressed else 0.01 if folded else 0.005
-            _check_probabilities(actual, expected, tolerance)
+            _check_probabilities(actual, expected, tolerance, per_class=fp16)
         else:
             torch.testing.assert_close(actual, expected, rtol=_RTOL, atol=_ATOL)
     except AssertionError as exc:
@@ -137,7 +139,7 @@ def export_coreml(
     in FP32 before conversion. Inputs and outputs remain FP32. compute_units selects
     the verification runtime: cpu_only, cpu_and_gpu, cpu_and_ne (macOS 13+), or all.
     On macOS 15+ or iOS 18+, int8 and mixed store eligible weights at 8 or 4/8 bits
-    with FP16 computation. They check absolute probability error up to 0.05.
+    with FP16 computation. They bound total variation at 0.05 per input.
     verify=False explicitly permits unverified conversion. The destination must end in .mlpackage
     and its parent must exist. Existing paths are refused; failures leave them intact.
 

@@ -16,6 +16,7 @@ from pathlib import Path
 from random import Random
 from tempfile import TemporaryDirectory
 
+import numpy as np
 import onnx
 import onnxruntime
 import torch
@@ -81,17 +82,34 @@ def _match_detections(outputs, reference):
             reference[field] = reference[field][indices]
 
 
-def _calibration(root, transform):
+def _calibration(root, size, config=None):
+    if Path(root).suffix.lower() == ".npy":
+        yield from (torch.from_numpy(image[None]) for image in np.load(root, mmap_mode="c"))
+        return
+    if isinstance(config, Checkpoint):
+        transform = config.transforms()
+    else:
+        print("Assuming Imagenette normalization. For custom preprocessing, pass an FP32 NCHW .npy file.")
+        transform = evaluation_transform(max(size) + 8, size)
     # Interleave directories so one class cannot fill the whole calibration set.
     rng = Random(663)  # noqa: S311 -- reproducible calibration subset
 
+    def fail(error):
+        raise error
+
     def groups():
-        for parent, dirs, names in os.walk(root):
+        seen = set()
+        for parent, dirs, names in os.walk(root, onerror=fail, followlinks=True):
+            folder = Path(parent).resolve(strict=True)
+            if folder in seen:
+                dirs.clear()
+                continue
+            seen.add(folder)
             dirs.sort()
             files = sorted(name for name in names if name.lower().endswith(IMG_EXTENSIONS))
             if files:
                 rng.shuffle(files)
-                yield [Path(parent, name) for name in files[:100]]
+                yield [folder / name for name in files[:100]]
 
     folders = list(groups())
     rng.shuffle(folders)
@@ -101,26 +119,27 @@ def _calibration(root, transform):
             yield transform(image.convert("RGB")).unsqueeze(0)
 
 
-def _quantize(source, calibration, shape, target):
+def _batches(calibration, shape):
+    for batch in calibration:
+        if (
+            not isinstance(batch, torch.Tensor)
+            or batch.shape != shape
+            or batch.device.type != "cpu"
+            or batch.dtype != torch.float32
+            or not torch.isfinite(batch).all()
+        ):
+            raise ValueError(f"Expected finite FP32 CPU calibration batches of shape {tuple(shape)}")
+        yield batch
+
+
+def _quantize(source, calibration, target):
     from onnxruntime.quantization import CalibrationDataReader, QuantFormat, QuantType, quantize_static  # noqa: PLC0415
 
     class Reader(CalibrationDataReader):
-        batches = iter(calibration)
+        feeds = ({"images": batch.numpy()} for batch in calibration)
 
         def get_next(self):
-            try:
-                batch = next(self.batches)
-            except StopIteration:
-                return None
-            if (
-                not isinstance(batch, torch.Tensor)
-                or batch.shape != shape
-                or batch.device.type != "cpu"
-                or batch.dtype != torch.float32
-                or not torch.isfinite(batch).all()
-            ):
-                raise ValueError(f"Expected finite FP32 CPU calibration batches of shape {tuple(shape)}")
-            return {"images": batch.numpy()}
+            return next(self.feeds, None)
 
     result = source.with_name("int8.onnx")
     x86 = target == "x86_64"
@@ -134,7 +153,6 @@ def _quantize(source, calibration, shape, target):
         reduce_range=x86,
         activation_type=QuantType.QUInt8 if x86 else QuantType.QInt8,
         op_types_to_quantize=["Conv", "Gemm", "MatMul", "Add", "Relu", "GlobalAveragePool", "MaxPool"],
-        extra_options={"WeightSymmetric": True},
     )
     graph = onnx.load(result).graph
     if not any(w.data_type == onnx.TensorProto.INT8 and len(w.dims) > 1 for w in graph.initializer) or not any(
@@ -178,27 +196,29 @@ def export_model(model, images, path, *, precision="fp32", target=None, calibrat
 
     INT8 requires a classifier, a target CPU and an iterable of preprocessed FP32
     CPU batches matching images. Inputs and outputs remain FP32. Checks the
-    FP32 graph first, then bounds absolute INT8 probability drift at 0.15.
+    FP32 graph first, then limits total variation to 0.15 on up to three calibration batches.
 
     Raises:
         ValueError: if options are incompatible or either runtime produces non-finite outputs
     """
+    probes = ()
     if precision == "int8":
         if target not in {"arm64", "x86_64"} or calibration is None:
             raise ValueError("INT8 requires calibration data and an arm64 or x86_64 target")
         if images.dtype != torch.float32 or images.device.type != "cpu" or not torch.isfinite(images).all():
             raise ValueError("INT8 export expects finite FP32 CPU inputs")
+        batches = _batches(calibration, images.shape)
+        # Snapshot before advancing a reader that may reuse its storage.
+        probes = tuple(batch.clone() for batch in islice(batches, 3))
+        if not probes:
+            raise ValueError("Expected at least one calibration batch")
     elif precision != "fp32" or target is not None or calibration is not None:
-        raise ValueError("Only INT8 export accepts calibration data and a target")
+        raise ValueError("Use fp32 without calibration or int8 with calibration and a target")
     if fold := _can_fold(model):
         model = deepcopy(model)
     model.eval()
-    probe = (
-        torch.rand(images.shape, device="cpu", dtype=torch.float32, generator=torch.Generator().manual_seed(0))
-        if precision == "int8"
-        else torch.rand_like(images)
-    )
-    samples = (images, torch.zeros_like(images), probe)
+    noise = torch.rand(images.shape, dtype=images.dtype, device="cpu", generator=torch.Generator().manual_seed(0))
+    samples = (images, torch.zeros_like(images), noise, *probes)
     references = [_outputs(model(sample)) for sample in samples]
     if precision == "int8":
         logits = references[0].get("logits")
@@ -222,9 +242,9 @@ def export_model(model, images, path, *, precision="fp32", target=None, calibrat
             output_names=list(references[0]),
         )
         _verify(candidate, samples, references)
-        if precision == "int8":
-            candidate = _quantize(candidate, calibration, images.shape, target)
-            _verify(candidate, samples, references, int8=True)
+        if probes:
+            candidate = _quantize(candidate, chain(probes, batches), target)
+            _verify(candidate, probes, references[-len(probes) :], int8=True)
         candidate.replace(path)
 
 
@@ -256,22 +276,14 @@ def main(args):
         model.load_state_dict(state_dict.get("model", state_dict), strict=True)
     shape = (args.batch_size, args.in_channels, args.height, args.width)
     if precision == "int8" and calibration is not None:
-        config = getattr(model, "default_cfg", None)
-        transform = config.transforms() if isinstance(config, Checkpoint) else evaluation_transform(232, 224)
-        calibration = _calibration(calibration, transform)
-        images = next(calibration, None)
-        if images is None or images.shape != shape:
-            raise ValueError(
-                f"Expected calibration images matching {shape} after preprocessing. For custom batches use export_model()."
-            )
-        calibration = chain((images,), calibration)
-    else:
-        images = torch.rand(shape)
+        config = getattr(model, "default_cfg", None) if pretrained else None
+        calibration = _calibration(calibration, shape[-2:], config)
+    images = torch.rand(shape)
     export_model(
         model, images, args.path, precision=precision, target=getattr(args, "target", None), calibration=calibration
     )
-    check = "probability checks passed" if precision == "int8" else "outputs match PyTorch"
-    print(f"Exported {args.path} ({precision}). ONNX Runtime CPU {check} on three inputs.")
+    check = "calibration checks passed" if precision == "int8" else "outputs match PyTorch on three inputs"
+    print(f"Exported {args.path} ({precision}). ONNX Runtime CPU {check}.")
 
 
 if __name__ == "__main__":
@@ -282,7 +294,9 @@ if __name__ == "__main__":
     parser.add_argument("--precision", choices=("fp32", "int8"), default="fp32")
     parser.add_argument("--target", choices=("arm64", "x86_64"), help="INT8 CPU target")
     parser.add_argument(
-        "--calibration", type=Path, help="Representative RGB image directory for INT8 (up to 100 images)"
+        "--calibration",
+        type=Path,
+        help="INT8 calibration from an RGB directory (up to 100 images) or preprocessed FP32 NCHW .npy file",
     )
     parser.add_argument("--height", type=int, default=224, help="The height of the input image")
     parser.add_argument("--width", type=int, default=224, help="The width of the input image")
