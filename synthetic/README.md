@@ -1,6 +1,6 @@
 # Synthetic print data for OCR
 
-Generate English and French page images and ground truth for detection, recognition, reading order and table structure. The same source can be printed four ways and captured four ways. A source has one text, layout and reading order across all its variants.
+Generate English and French page images and ground truth for detection, recognition, reading order and table structure. All renderers and captures share the source text, layout and reading order.
 
 Run the generator from the repository root with `python -m synthetic.documents`. Generation needs Python 3.11 or later, NumPy, Pillow and the local Rust extension. The [training recipes](../references/recognition/COMPACT.md) also need PyTorch. The [iPhone app](../apps/ios/) runs independently with its bundled weights.
 
@@ -46,6 +46,8 @@ Add `--layouts labels margin dispatch plates` to the [generation command](#fast-
 [Field training](../references/recognition/COMPACT.md#fields-and-plates) uses `screen`, text-free `graphics`, `equipment` labels and `vehicle` plates.
 
 Use `panel` for one or two columns or `--layouts signs --captures photo` for [signs](../references/recognition/COMPACT.md#screens-and-signs). Each row restarts `column` at zero. `--sign-words en.txt fr.txt` stores both UTF-8 lists in the recipe, common words first.
+
+Use `--layouts keyboard controls monitor package signs --captures clean camera` for paired views with glare, blur, perspective and display interference. Icons and logos have boxes but no transcript.
 
 Only `dispatch` needs the optional ZXing-C++ encoder (`uv sync --locked --only-group ocr-symbols`). Choose **Graphics and codes** in the viewer to inspect charts, icons, plates and codes. Printed captions stay in the transcript. Encoded values stay in the annotations, even after simulated damage.
 

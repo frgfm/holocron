@@ -102,6 +102,8 @@ actor Reader {
         catch { loading = nil; throw error }
     }
 
+    func warmUp() async { _ = try? await models() }
+
     func read(_ image: CGImage, straighten: Bool = true, receipt: Bool? = nil, field: Bool = false) async throws -> ResultPage {
         try Task.checkCancellation()
         var engine = try await models()

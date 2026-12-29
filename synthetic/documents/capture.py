@@ -9,15 +9,17 @@ import re
 
 import holocron_print as native
 import numpy as np
+from PIL import Image, ImageOps
 
 from synthetic.imaging import inverse, jpeg, perspective, project, resize, rotation
 
 CAPTURES = ("clean", "scan", "copy", "photo")
+MODES = (*CAPTURES, "camera")
 _ROLES = {"running_head": "header", "title": "title", "footer": "footer"}
 
 
-def capture(image, mode, seed, *, threads=4, signs=False, extend=False):
-    if mode not in CAPTURES:
+def capture(image, mode, seed, *, threads=4, layout="", extend=False):
+    if mode not in MODES:
         raise ValueError(f"unknown capture {mode}")
     if mode == "clean":
         return image, np.eye(3), {}
@@ -27,15 +29,24 @@ def capture(image, mode, seed, *, threads=4, signs=False, extend=False):
     # completely eroding the thinnest strokes in small print.
     ink = rng.uniform(-0.24, 0.55)
 
-    photo = mode == "photo"
-    angle = rng.uniform(-3.5, 3.5) if photo else rng.uniform(-1.7, 1.7)
+    camera = mode == "camera"
+    photo = mode == "photo" or camera
+    strength = rng.uniform(0.18, 1) if camera else 0
+    signs = photo and layout == "signs"
+    keys = camera and layout in {"keyboard", "controls"}
+    angle = rng.uniform(-3.5, 3.5) * (1 + strength) if photo else rng.uniform(-1.7, 1.7)
+    if keys:
+        angle *= rng.choice((1, 1, 2, 4, 6))
     scale = rng.uniform(0.66, 1.03) if mode == "copy" else rng.uniform(0.78, 1.16)
     size = round(width * scale), round(height * scale)
     src = np.array([[0, 0], [width, 0], [width, height], [0, height]], np.float32)
     # Inscribe the rotated sheet and all four perturbed corners in the frame.
     dest = project(src, rotation(image.size, angle))
     if photo:
-        dest += rng.uniform(-0.043, 0.043, (4, 2)) * [width, height]
+        dest += rng.uniform(-0.043, 0.043, (4, 2)) * [width, height] * (1 + 1.7 * strength)
+        if keys:
+            dest[:, 1] *= rng.uniform(0.54, 1.0)
+            dest[:, 0] += dest[:, 1] * rng.uniform(-0.27, 0.27)
         if signs:
             # Foreshortening and converging baselines on a shop front.
             dest[:, 0] += (src[:, 1] - height / 2) * rng.uniform(-0.12, 0.12)
@@ -52,10 +63,16 @@ def capture(image, mode, seed, *, threads=4, signs=False, extend=False):
     if extend:
         paper = None  # Continue an existing tabletop outside the projected photo.
     altered = native.spread(image.tobytes(), image.size, ink, threads)
-    warped = native.warp(altered, image.size, size, inverse(matrix).ravel().tolist(), paper, True, threads)
+    sensor = None
+    if camera:
+        # Source coordinates in the sampler have five fractional bits.
+        pitch = rng.uniform(0.39, 1.6) / 32 if layout in {"monitor", "screen", "panel"} else 0
+        sensor = (pitch, strength, rng.uniform(-0.1, 1.1), rng.uniform(-0.65, 0.65))
+    warped = native.warp(altered, image.size, size, inverse(matrix).ravel().tolist(), paper, True, threads, sensor)
     blur = rng.uniform(0.25, 0.85) if mode == "copy" else rng.uniform(0.12, 0.62)
-    if signs and photo:
+    if signs:
         blur = rng.uniform(0.24, 1.15)
+    blur += 0.6 * strength
     pixels = native.blur(warped, size, blur, 2, threads)
     del altered, warped
     if mode == "copy":
@@ -70,10 +87,10 @@ def capture(image, mode, seed, *, threads=4, signs=False, extend=False):
         light[:, rng.choice([0, 2])] *= rng.uniform(0.43, 0.75)
     contrast = rng.uniform(0.6, 0.98)
     noise = rng.uniform(1, 7)
-    if signs and photo:
+    if signs or camera:
         # Light spills beyond backlit letters. Moving reflections can also
         # cross a sign without sharing its perspective or illumination.
-        contrast = rng.uniform(0.7, 1.65)
+        contrast = rng.uniform(0.72, 1.09) if camera else rng.uniform(0.7, 1.65)
         light *= rng.uniform(1, 1.35)
         noise = rng.uniform(0.8, 6)
         radius = rng.uniform(2, 6)
@@ -91,6 +108,8 @@ def capture(image, mode, seed, *, threads=4, signs=False, extend=False):
             # Flares and shadows on glass signs need smooth transitions.
             grid = rng.integers(256, size=(rng.integers(2, 14), rng.integers(3, 25)), dtype=np.uint8)
             response = ((np.arange(256, dtype=np.float32) - 128) * rng.uniform(0.1, 2.1)).clip(-70, 75)
+            if camera:
+                response *= 0.4 * strength
             exposed += response[resize(grid, size, area=False, threads=threads).ravel()]
         pixels = exposed.clip(0, 255, out=exposed).astype(np.uint8).tobytes()
         del a, b, exposed
@@ -116,6 +135,14 @@ def capture(image, mode, seed, *, threads=4, signs=False, extend=False):
         "jpeg_quality": quality,
         "border": paper,
     }
+    if camera:
+        settings["sensor"] = sensor
+        if rng.random() < 0.42:
+            colors = rng.choice([("black", "skyblue"), ("navy", "wheat"), ("steelblue", "white"), ("indigo", "gold")])
+            # Keep one byte per pixel even on tinted displays.
+            ramp = Image.frombytes("L", (256, 1), bytes(range(256)))
+            result.putpalette(ImageOps.colorize(ramp, *colors).tobytes())
+            settings["colors"] = colors.tolist()
     if mode == "copy":
         settings["threshold"] = threshold
     return result, matrix, settings

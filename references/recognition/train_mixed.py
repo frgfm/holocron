@@ -27,6 +27,7 @@ from holocron.models.recognition import ConvCTCRecognizer
 from holocron.trainer import resolve_device
 from holocron.utils import CTCCodec
 from references.classification._fonts import _sha256
+from references.recognition.data import collate_lines
 from references.recognition.ocr import ReceiptReader
 from references.recognition.orientation import adjust, order_features, regions, sensors, strip, thumbnail
 from references.recognition.page_detection import CropDirection, MixedDetector, code_head, direction_classifier
@@ -333,6 +334,7 @@ def get_parser():
     parser.add_argument("--direction-steps", type=int, default=22000)
     parser.add_argument("--code-steps", type=int, default=0, help="also fit a barcode and QR localization head")
     parser.add_argument("--field-steps", type=int, default=0, help="train fields and plates or scene words")
+    parser.add_argument("--key-steps", type=int, default=0, help="adapt isolated keys and reject symbols on format 6")
     parser.add_argument("--device", default="cpu", help="device for code and field training")
     parser.add_argument("--threads", type=int, default=2)
     parser.add_argument("--seed", type=int, default=783)
@@ -619,8 +621,43 @@ def _train_signs(args, base, pages, scenes, fonts):
     base.update(detector=detector.cpu().state_dict(), reader=reader.cpu().state_dict(), signs=True)
 
 
+def _train_keys(args, base, pages, scenes):
+    device = resolve_device(args.device)
+    rng = random.Random(args.seed)  # noqa: S311
+    reader = ReceiptReader(ConvCTCRecognizer(len(base["alphabet"])), scenes=True)
+    reader.load_state_dict(base["reader"])
+    reader.eval().requires_grad_(False).to(device)
+    prior = deepcopy(reader)
+    # A negative gain selects short labels. Rehearse +1 to preserve the plate reader.
+    for layer in reader.adjust:
+        layer.plate.requires_grad_(True)
+    groups = ([], [])
+    for mask, text in islice(lines.key_crops(scenes, rng), 100000):
+        groups[bool(text)].append((mask, text))
+    rehearsal, _ = lines._crops(map(pages._read, pages.offsets[:256]))
+    if not all(groups) or not rehearsal:
+        raise ValueError("key training needs text, icons and rehearsal lines")
+    codec = CTCCodec(base["alphabet"])
+
+    def batch(samples):
+        x, lengths, labels = collate_lines([
+            (lines.strip_tensor(a, rng if rng.randrange(3) == 0 else None, text=t)[0], t) for a, t in samples
+        ])
+        return x.to(device), lengths, labels
+
+    def step(net):
+        x, n, texts = batch(rng.choices(groups[0], k=24) + rng.choices(groups[1], k=56))
+        loss = ctc_loss(net(x, n, (0, 0, -0.62)), n, texts, codec).to(device)
+        x, n, _ = batch(rng.choices(rng.choice(rehearsal), k=16))
+        mode = (0, 0, 1)
+        return loss + 2 * F.kl_div(net(x, n, mode), prior(x, n, mode), log_target=True, reduction="sum") / len(x)
+
+    base["history"] += optimize(reader, step, 0.0007, args.key_steps, "keys", warmup=True, update_stats=False)
+    base.update(reader=reader.cpu().state_dict(), keys=True)
+
+
 def main(args):
-    if min(args.direction_steps, args.threads) < 1 or not (args.detector_steps or args.refine_steps):
+    if min(args.direction_steps, args.threads) < 1 or not (args.detector_steps or args.refine_steps or args.key_steps):
         raise ValueError("steps and threads must be positive")
     if args.reserve and not args.synth_ocr:
         raise ValueError("--reserve requires --synth-ocr")
@@ -628,8 +665,10 @@ def main(args):
     version = base.get("format")
     if args.refine_steps and (version != 6 or args.field_steps):
         raise ValueError("--refine-steps requires format 6 without --field-steps")
-    if min(args.detector_steps, args.field_steps, args.code_steps, args.refine_steps) < 0:
+    if min(args.detector_steps, args.field_steps, args.code_steps, args.refine_steps, args.key_steps) < 0:
         raise ValueError("training steps must be nonnegative")
+    if args.key_steps and (version != 6 or args.field_steps or args.refine_steps):
+        raise ValueError("key training requires a sign checkpoint without field or refinement steps")
     if args.code_steps and find_spec("zxingcpp") is None:
         raise ImportError("training codes requires uv sync --group ocr --group ocr-symbols")
     if args.field_steps and not args.font_dir:
@@ -647,7 +686,7 @@ def main(args):
         raise ValueError("expected a format 2 checkpoint or format 3 with --code-steps")
     pages, scenes = Corpus(args.documents), Corpus(args.scenes)
     layouts = set(scenes.recipe["configuration"]["layouts"])
-    if version == 6 and "signs" not in layouts:
+    if version == 6 and (args.detector_steps or args.refine_steps) and "signs" not in layouts:
         raise ValueError("scene training needs --layouts signs")
     if not layouts.intersection(SCENES):
         raise ValueError("generate a mixed orientation corpus for --scenes")
@@ -663,7 +702,10 @@ def main(args):
     if version == 6 or args.code_steps:
         torch.set_num_threads(args.threads)
         train = _train_signs if version == 6 else _train_codes
-        train(args, base, pages, scenes, fonts)
+        if args.detector_steps or args.refine_steps or args.code_steps:
+            train(args, base, pages, scenes, fonts)
+        if args.key_steps:
+            _train_keys(args, base, pages, scenes)
     base.update(
         external_groups=sorted(set(base["external_groups"]) | pages.sources | scenes.sources),
         held_out=sorted(held),

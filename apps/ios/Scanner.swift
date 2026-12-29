@@ -34,6 +34,7 @@ private struct Scanner: View {
         }
         .background(Color(white: 0.045).ignoresSafeArea())
         .preferredColorScheme(.dark)
+        .task { await reader.warmUp() }
     }
 }
 

@@ -10,7 +10,7 @@ from contextlib import nullcontext
 from functools import partial
 
 from . import receipt_layouts
-from .capture import CAPTURES, _corners, _project, annotations, capture
+from .capture import CAPTURES, MODES, _corners, _project, annotations, capture
 from .layout import ALL_LAYOUTS, LAYOUTS, SCENES, compose
 from .raster import BROWSER_RENDERERS, RENDERERS, browser, paint
 from .receipts import receipt, thermal_print
@@ -49,7 +49,7 @@ def variants(
         raise ValueError("use a nonnegative seed, a positive page count and at least one font")
     for chosen, available in [
         (renderers, RENDERERS),
-        (captures if captures is not None else CAPTURES, CAPTURES),
+        (captures if captures is not None else CAPTURES, MODES),
         (layouts, ALL_LAYOUTS),
         (languages, ("en", "fr")),
     ]:
@@ -84,16 +84,17 @@ def variants(
             modes = captures or (CAPTURES[(index % len(layouts) + cycle) % len(CAPTURES)],)
             for renderer in renderers:
                 clean, positions = paint(plan, renderer, session, advances=detail != "line")
-                if layout in {"screen", "graphics", "equipment"} and index // len(layouts) % 4 in {1, 2}:
+                reverse = layout in {"screen", "graphics", "equipment", "keyboard", "controls", "monitor"}
+                if reverse and index // len(layouts) % 4 in {1, 2}:
                     clean = clean.point(lambda p: 255 - p)
                 if fields:
                     clean = thermal_print(clean, index, faded=layout == "register")
                 for mode in modes:
                     capture_seed = int.from_bytes(hashlib.sha256(f"{source}-{mode}".encode()).digest()[:8], "big")
-                    tabletop = shape is not None and mode == "photo"
+                    tabletop = shape is not None and mode in {"photo", "camera"}
                     paper = receipt_layouts.shade(clean, shape, index) if tabletop else clean
                     image, matrix, settings = capture(
-                        paper, mode, capture_seed, threads=threads, signs=layout == "signs", extend=tabletop
+                        paper, mode, capture_seed, threads=threads, extend=tabletop, layout=layout
                     )
                     lines = annotations(plan, positions, matrix, detail)
                     regions = [

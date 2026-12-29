@@ -49,6 +49,17 @@ class SceneDetector(torch.nn.Module):
         return normal, angles, codes
 
 
+class Street(torch.nn.Module):
+    """Trace the camera branches without the page, plate and receipt paths."""
+
+    def __init__(self, net):
+        super().__init__()
+        self.net = net
+
+    def forward(self, images, lengths=None):
+        return self.net.detect(images)[2:] if lengths is None else self.net(images, lengths, (0, 3.55, 0))
+
+
 def align_decoder(detector):
     """Skip dynamic cropping for inputs padded to multiples of eight."""
     # Pixel unshuffle and two pools divide the dimensions by eight, so each
@@ -97,7 +108,7 @@ def pack_reader(reader, threshold):
 
 
 @torch.inference_mode()
-def export(checkpoint: Path, output: Path, *, sign_recipe: Path | None = None) -> None:
+def export(checkpoint: Path, output: Path, *, sign_recipe: Path | None = None, ios18: bool = False) -> None:
     import coremltools as ct  # ty: ignore[import-not-found]  # noqa: PLC0415
     import coremltools.optimize.coreml as opt  # ty: ignore[import-not-found]  # noqa: PLC0415
 
@@ -105,6 +116,8 @@ def export(checkpoint: Path, output: Path, *, sign_recipe: Path | None = None) -
         raise FileExistsError(output)
     net = DocumentOCR(checkpoint)
     version = net.metadata["format"]
+    if ios18 and not net.metadata.get("signs"):
+        raise ValueError("--ios18 needs a sign checkpoint")
     align_decoder(net.detector)
 
     batch = ct.RangeDim(1, 16, default=1)
@@ -125,8 +138,11 @@ def export(checkpoint: Path, output: Path, *, sign_recipe: Path | None = None) -
             (folder / "street.words").write_bytes(compressor.compress("\n".join(words).encode()) + compressor.flush())
 
         def convert(name, inputs, outputs, examples):
-            model = getattr(net, name)
-            deployed = pack_reader(model, 512) if name == "reader" and version >= 5 else model
+            source = {"camera": "detector", "short": "reader"}.get(name, name)
+            model = getattr(net, source)
+            deployed = pack_reader(model, 512) if source == "reader" and version >= 5 else model
+            if source != name:
+                model, deployed = Street(model), Street(deployed)
             if name == "router":
                 # Fold the non-affine norms explicitly. Tracing them directly
                 # can change the decision even on uniformly white inputs.
@@ -154,10 +170,11 @@ def export(checkpoint: Path, output: Path, *, sign_recipe: Path | None = None) -
             )
             if not full:
                 # Keep small sign projections in FP16 without changing fusion.
-                threshold = 8192 if name == "reader" and net.metadata.get("signs") else 512
+                threshold = 8192 if source == "reader" and net.metadata.get("signs") else 512
                 quantizer = opt.OpLinearQuantizerConfig(mode="linear_symmetric", weight_threshold=threshold)
                 program = opt.linear_quantize_weights(program, config=opt.OptimizationConfig(global_config=quantizer))
-            path = folder / f"{name}.mlpackage"
+            destination = Path(tmp) if ios18 and source == "reader" else folder
+            path = destination / f"{name}.mlpackage"
             program.save(str(path))
             saved = ct.models.MLModel(str(path), compute_units=ct.ComputeUnit.CPU_ONLY)
             for args in examples:
@@ -199,25 +216,27 @@ def export(checkpoint: Path, output: Path, *, sign_recipe: Path | None = None) -
         if version == 6:
             lengths += [[40], [46, 31]]
             if net.metadata.get("signs"):
-                lengths.append([36, 27])
-                modes.append(torch.tensor([0.0, 4.0, 0.0]))
-        convert(
-            "reader",
-            [
-                ct.TensorType("images", shape=(batch, 1, 32, ct.RangeDim(4, 4104, default=512))),
+                lengths.extend(([36, 27], [28, 20]))
+                modes.extend(torch.tensor([0.0, strength, 0.0]) for strength in (4.0, 3.55))
+            if net.metadata.get("keys"):
+                lengths.extend(([12, 8], [12]))
+                modes.extend(torch.tensor([0.0, 0.0, gain]) for gain in (-0.62, -0.7))
+
+        def reader(name, width, rows, profiles=0):
+            inputs = [
+                ct.TensorType("images", shape=(batch, 1, 32, ct.RangeDim(4, 4104, default=width))),
                 ct.TensorType("lengths", shape=(batch,), dtype=np.int32),
-                *([ct.TensorType("profile", shape=(profiles,), dtype=np.float32)] if profiles else []),
-            ],
-            ["logp"],
-            [
-                (
-                    torch.rand(len(row), 1, 32, row[0] * 4, generator=rng) * 2 - 1,
-                    torch.tensor(row, dtype=torch.int32),
-                    *((modes[i],) if profiles else ()),
-                )
-                for i, row in enumerate(lengths)
-            ],
-        )
+            ]
+            samples = [
+                (torch.rand(len(row), 1, 32, row[0] * 4, generator=rng) * 2 - 1, torch.tensor(row, dtype=torch.int32))
+                for row in rows
+            ]
+            if profiles:
+                inputs.append(ct.TensorType("profile", shape=(profiles,), dtype=np.float32))
+                samples = [(*args, mode) for args, mode in zip(samples, modes, strict=True)]
+            convert(name, inputs, ["logp"], samples)
+
+        reader("reader", 512, lengths, profiles)
         convert(
             "layout",
             [ct.TensorType("lines", shape=(ct.RangeDim(1, 512, default=5), 10))],
@@ -237,7 +256,34 @@ def export(checkpoint: Path, output: Path, *, sign_recipe: Path | None = None) -
         info = {key: net.metadata[key] for key in ("alphabet", "roles", "parameters")}
         if version >= 3:
             info.update(format=version, scene_order=net.metadata["scene_order"])
-        info.update({key: True for key in ("register", "signs", "rectify", "router") if net.metadata.get(key)})
+        info.update({
+            key: True for key in ("register", "signs", "rectify", "router", "keys", "scored") if net.metadata.get(key)
+        })
+        if ios18:
+            # Compile common photo and video aspect ratios. The original detector
+            # remains available for arbitrary sizes, mixed pages and receipts.
+            sizes = {(1280, n) for n in (136, 240, 304, 384, 432, 480)}
+            for side in (1280, 992, 688, 448):
+                for ratio in (1, 3 / 4, 9 / 16, 2 / 3, 1 / 2):
+                    other = (round(side * ratio) + 7) // 8 * 8
+                    sizes.update(((side, other), (other, side)))
+            shapes = [(1, 1, h, w) for w, h in sorted(sizes)]
+            samples = [(torch.rand(1, 1, h, w, generator=rng),) for h, w in ((432, 1280), (256, 448))]
+            convert(
+                "camera",
+                [ct.TensorType("images", shape=ct.EnumeratedShapes(shapes, default=samples[0][0].shape))],
+                ["oriented", "codes"],
+                samples,
+            )
+            # Share the reader's convolution weights. The short function needs
+            # neither receipt nor plate projections on street words.
+            reader("short", 96, [[24] * 16, [24]])
+            desc = ct.utils.MultiFunctionDescriptor()
+            for name in ("reader", "short"):
+                desc.add_function(str(Path(tmp) / f"{name}.mlpackage"), "main", "main" if name == "reader" else name)
+            desc.default_function_name = "main"
+            ct.utils.save_multifunction(desc, str(folder / "reader.mlpackage"))
+            info["accelerated"] = True
         info["checkpoint_sha256"] = _sha256(checkpoint)
         (folder / "ocr.json").write_text(json.dumps(info, ensure_ascii=False) + "\n", encoding="utf-8")
         folder.rename(output)
@@ -248,6 +294,9 @@ if __name__ == "__main__":
     parser.add_argument("checkpoint", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--sign-recipe", type=Path, help="Reuse a synthetic sign vocabulary in the Swift decoder")
+    parser.add_argument(
+        "--ios18", action="store_true", help="specialize the sign paths for iOS 18 or macOS 15 and later"
+    )
     args = parser.parse_args()
     torch.set_num_threads(2)
-    export(args.checkpoint, args.output, sign_recipe=args.sign_recipe)
+    export(args.checkpoint, args.output, sign_recipe=args.sign_recipe, ios18=args.ios18)

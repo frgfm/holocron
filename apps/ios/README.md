@@ -53,7 +53,7 @@ Word positions are estimates. The reader locates spaces as it decodes each line,
 
 Live accepts at most five frames per second, skipping frames while the model is busy. It uses up to 1,920 pixels on the long side and skips tilt correction to keep highlights aligned with the preview. Hold the phone steady and level. The timer includes page correction, OCR and code localization. It excludes capture, image decoding, model loading, display and optional code reading. Check names, amounts, accents and punctuation against the original.
 
-The app uses CPU. In an earlier mixed-direction build, 22 stored images on an iPhone 13 mini took a median 116 ms on CPU, 113 ms with the Neural Engine allowed and 139 ms with the GPU allowed. Transcripts matched across settings.
+The default model uses the CPU. With a sign checkpoint, `export_coreml --ios18` also builds a camera graph for common frame sizes and lets Core ML use the Neural Engine for detection. This option requires iOS 18 or later. First use can take several seconds while Core ML prepares the model.
 
 In the simulator, a sample receipt stands in for the camera. Tap the viewfinder to change the simulated frame. Live reads that frame once. Photos works as on the phone. Continuous capture, focus, the flashlight and the document scanner require a physical device.
 
@@ -85,7 +85,7 @@ The reader's batch normalization is folded into the exported convolutions. Paddi
 
 Format 6 appends graphics and plates to `codes`. Its three `profile` flags select receipt, field or plate corrections. Zeros read ordinary print.
 
-[Sign models](../../references/recognition/COMPACT.md#screens-and-signs) use `[0,4,0]` for street words. Detector input `skip` (Float32 [1]) selects all maps at 0 and omits upright text at 1. New exports also accept −1 for upright text and codes, and 2 for codes alone. Swift retries sparse pages with all maps unless several lines confirm a rotated layout.
+[Sign models](../../references/recognition/COMPACT.md#screens-and-signs) use `[0,3.55,0]` for multiscale photos and `[0,4,0]` for other sign crops. With `keys` enabled, a negative third value selects isolated characters. Detector input `skip` (Float32 [1]) selects all maps at 0, rotated text and codes at 1, upright text and codes at −1, and codes alone at 2.
 
 The app decodes still images at up to 2,560 pixels on the long side. It returns plain text and does not reconstruct table cells or math markup. For pages with more than 1,500 initial detections, scan a smaller section.
 
