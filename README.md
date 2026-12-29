@@ -246,6 +246,9 @@ uv sync --locked --extra scripts
 uv run --no-sync python scripts/eval_latency.py rexnet1_0x --device cpu
 ```
 
+For smaller classifiers, export [static INT8 for ARM and x86 CPUs](https://docs.fgfm.dev/holocron/reference/models/models/#static-int8-for-cpu-classifiers)
+or [8-bit and mixed 4/8-bit Core ML weights](https://docs.fgfm.dev/holocron/reference/models/models/#compressed-core-ml-weights).
+
 ### Docker container
 
 If you wish to deploy containerized environments, you can use the provided Dockerfile to build a docker image:

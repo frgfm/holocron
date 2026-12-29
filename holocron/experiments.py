@@ -72,7 +72,7 @@ def imagefolder_manifest(splits: dict[str, ImageFolder]) -> dict[str, Any]:
     return {"schema_version": 1, "class_to_idx": mapping, "splits": manifests}
 
 
-def evaluation_transform(resize: int, crop: int) -> T.Compose:
+def evaluation_transform(resize: int, crop: int | tuple[int, int]) -> T.Compose:
     """Build the reference classification evaluation transform.
 
     Returns:

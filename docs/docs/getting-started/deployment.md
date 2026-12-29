@@ -13,9 +13,10 @@ labels, validation manifest and PyTorch reference logits from the trial, checks 
 hashes and preprocessing, then uses the same bundle preparation below. No hand-authored
 deployment metadata is needed.
 
-Export using the existing `scripts/export_to_onnx.py`,
-`scripts/export_to_coreml.py` and upstream NCNN/quantization tools. This workflow
-freezes their outputs; it does not choose or rebuild conversion recipes.
+Use `scripts/export_to_onnx.py` or `scripts/export_to_coreml.py` for FP32 by default.
+Both also support smaller classifiers through [ONNX INT8](../reference/models/models.md#static-int8-for-cpu-classifiers)
+or [compressed Core ML](../reference/models/models.md#compressed-core-ml-weights).
+This workflow freezes their outputs and files from upstream NCNN tools.
 
 Create a configuration. Paths resolve from this file:
 

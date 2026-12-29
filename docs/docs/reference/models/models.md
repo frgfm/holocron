@@ -94,7 +94,7 @@ The checkpoint can be a raw state dictionary or a trainer checkpoint containing 
 Use the same architecture, class count and input channels as training. Export loads the
 training weights without downloading backbone weights.
 
-The contract is CPU FP32, ONNX opset 20, and a fixed `(batch, channels, height, width)` input
+The default is CPU FP32, ONNX opset 20, and a fixed `(batch, channels, height, width)` input
 named `images`. Re-export for a different shape. Classification and segmentation return `logits`;
 detection returns `boxes_0`, `scores_0`, `labels_0`, then the same fields for each subsequent
 batch item. Boxes are normalized xyxy coordinates; detection counts can vary with the input.
@@ -117,7 +117,7 @@ labels must match exactly. Detection records are compared independent of their o
 Near-tied class scores or equal-score top-k/NMS can change labels or selected boxes across
 runtimes; such differences fail verification. These checks establish numerical parity for the
 tested inputs, not dataset accuracy. The output file is replaced only after verification passes.
-Dynamic shapes and quantization remain future work. For Apple applications, see [Core ML export](#core-ml-export).
+Dynamic shapes are unsupported. For Apple applications, see [Core ML export](#core-ml-export).
 
 For a custom architecture, call `export_model(model, images, path)` from
 `scripts.export_to_onnx.py` with an evaluation model on CPU and FP32 inputs. It accepts the same
@@ -131,16 +131,45 @@ get up to two blank/random BatchNorm calibration batches. Each fixture must resp
 beyond the comparison tolerance; regressions also exercise deliberately broken exports that ignore
 the image.
 
+### Static INT8 for CPU classifiers
+
+```bash
+uv run --no-sync python scripts/export_to_onnx.py resnet18 \
+    --checkpoint checkpoints/model.pth --num-classes 10 --precision int8 \
+    --target arm64 --calibration imagenette2-160/train --path pi.onnx
+```
+
+Choose the target CPU even when exporting on another machine. Both profiles use
+per-channel signed weights and keep FP32 inputs and logits.
+
+| Target | Activation and weight storage |
+|---|---|
+| `arm64` (Raspberry Pi 5) | Signed INT8 activations and weights |
+| `x86_64` (AMD EPYC Rome) | Unsigned activations and [reduced-range INT8 weights](https://onnxruntime.ai/docs/performance/quantization#when-to-use-reduce-range-and-per-channel-quantization) for AVX2 |
+
+Supply representative images **separate from validation**. The CLI interleaves folders
+and reads up to 100 images, one at a time. It uses the built-in checkpoint transform
+when available. Local weights have no preprocessing metadata. For image directories,
+the CLI assumes RGB, resizes the short edge to the larger crop dimension plus 8,
+center crops to the requested shape and applies ImageNet normalization.
+For other recipes, use `--calibration inputs.npy` with preprocessed FP32 images
+in NCHW order. The CLI reads all rows individually. The API accepts FP32 CPU batches
+matching `images` through
+`export_model(model, images, path, precision="int8", target="arm64", calibration=batches)`.
+
+The exporter verifies the FP32 graph first. It checks INT8 predictions on the first
+three calibration batches (or fewer if supplied). Total variation, half the sum of
+absolute class probability differences, must stay within 0.15 for each input.
+Class rankings can change. [Measure accuracy and latency](../../getting-started/deployment.md)
+on the target. For lower RSS, try `options.enable_cpu_mem_arena = False` on an
+ONNX Runtime `SessionOptions` instance and reuse the session.
 
 ## Core ML export
 
-Train with the [classification reference script](https://github.com/frgfm/holocron/blob/main/references/classification/train.py),
-or use a checkpoint you already trained. From a repository checkout on Apple Silicon:
+From a repository checkout on Apple Silicon, export a classification checkpoint:
 
 ```bash
-uv sync --locked --python 3.11 --extra training --extra coreml
-uv run --no-sync python references/classification/train.py ./imagenette2-320/ \
-    --arch resnet18 --output-file checkpoints/model.pth
+uv sync --locked --python 3.13 --extra coreml
 uv run --no-sync python scripts/export_to_coreml.py resnet18 \
     --checkpoint checkpoints/model.pth --num-classes 10 --height 224 --width 224 --path classifier.mlpackage
 ```
@@ -156,7 +185,7 @@ from holocron.models.coreml import export_coreml
 export_coreml(model, preprocessed_images, "classifier.mlpackage")
 ```
 
-The ML Program targets **macOS 12+ / iOS 15+**, with fixed dimensions and batch one. FP32 computation is the default.
+The default ML Program targets **macOS 12+ / iOS 15+**, with fixed dimensions and batch one. FP32 computation is the default.
 By default, Apple Silicon macOS compares actual Core ML CPU predictions with PyTorch on the
 supplied tensor, zeros and deterministic random input (`rtol=1e-3, atol=3e-5`). It checks shapes,
 dtype and finite logits, preserves the caller's model, and refuses existing destinations.
@@ -188,8 +217,26 @@ Use Python 3.11–3.13 and optional coremltools 9.0. The compatibility probe and
 Python 3.11 and PyTorch 2.14.1; coremltools warns that upstream testing ends at PyTorch 2.7.0.
 The `coreml` extra requires PyTorch older than 2.16, which removes the `torch.jit.trace` function used for conversion.
 Tests validate the two architectures with three classes and 64×64 inputs, including fused/repeated
-MobileOne, FP16 `.all`, and FP16 CPU+Neural Engine. Dynamic shapes, integer quantization and broader model coverage are deferred.
+MobileOne, FP16 `.all`, and FP16 CPU+Neural Engine. Dynamic shapes and broader model coverage are deferred.
 ONNX remains the separate cloud CPU deployment path.
+
+### Compressed Core ML weights
+
+```bash
+uv run --no-sync python scripts/export_to_coreml.py resnet18 \
+    --checkpoint checkpoints/model.pth --precision mixed --compute-units all --path small.mlpackage
+```
+
+Start with `int8` for MobileOne-S0 and `mixed` for ResNet-18. The Python API
+accepts the same precision names. Both use
+FP16 compute, FP32 inputs and outputs, and require **macOS 15+ / iOS 18+**.
+No calibration images are needed. INT8 compresses eligible weights above 512 elements.
+Mixed uses 4 bits for tensors of at least 500,000 elements (or the largest if smaller),
+and 8 bits for the rest. It requires both widths in the result. Writing explicit
+zero offsets for 4-bit weights preserves their values and avoids slower CPU convolution
+on the tested M3 Pro. Measure your own target with the app’s compute-unit setting.
+
+Runtime verification allows up to 0.05 total variation on each of the three inputs. Always check held-out accuracy before deployment.
 
 Add `classifier.mlpackage` to an Xcode app target. Xcode compiles it to `classifier.mlmodelc`.
 The input `images` is a Float32 `MLMultiArray` in **NCHW** order `(1, 3, height, width)`;
