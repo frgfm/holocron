@@ -16,7 +16,7 @@ from torchvision.transforms import v2 as T
 from holocron.experiments import Trial, evaluation_preprocessing, evaluation_transform, imagefolder_manifest, sha256
 from holocron.trainer import ClassificationTrainer
 from references.classification import experiment, train
-from scripts.export_trial import export_trial
+from scripts.export_trial import export_trial, snapshot
 
 
 def _tiny_classifier():
@@ -217,6 +217,25 @@ def test_completed_trial_exports_selected_checkpoint(completed_trial, tmp_path):
     assert sha256(root / bundle["provenance"]["checkpoint"]["path"]) == record["checkpoint_sha256"]
     np.testing.assert_array_equal(np.load(root / bundle["reference"], allow_pickle=False), np.ones((4, 2)))
     assert {path: sha256(path) for path in test_hashes} == test_hashes
+
+
+def test_trial_calibration_uses_recorded_membership(configuration, tmp_path):
+    root = configuration[0].parent
+    data = imagefolder_manifest({"train": ImageFolder(root / "train"), "validation": ImageFolder(root / "val")})
+    hashes = {k: v["sha256"] for k, v in data["splits"].items()}
+    records = {"data": data, "provenance": {"data": hashes}, "result": {"dataset": hashes}}
+    image = root / "train/a/0.png"
+    (image.parent / "late.png").write_bytes(b"ignore")
+    samples = [s for s, _ in snapshot(tmp_path, records, "train")]
+    assert sorted(s["label"] for s in samples[:2]) == [0, 1]
+    assert {s["sha256"] for s in samples} == {s["sha256"] for s in data["splits"]["train"]["samples"]}
+    image.write_bytes(b"changed")
+    with pytest.raises(ValueError, match="Calibration image hash"):
+        list(snapshot(tmp_path / "train", records, "train"))
+    data["splits"]["test"] = data["splits"]["train"]
+    hashes["test"] = hashes["train"]
+    with pytest.raises(ValueError, match="overlap"):
+        list(snapshot(tmp_path, records, "train"))
 
 
 def test_trial_cli_exports_and_replays(configuration):

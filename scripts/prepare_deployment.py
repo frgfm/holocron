@@ -61,7 +61,16 @@ def stage_bundle(destination):
 
 
 def freeze_bundle(
-    root, manifest, cases, reference, provenance_files, *, config_sha256=None, accuracy_indices=None, calibration=()
+    root,
+    manifest,
+    cases,
+    reference,
+    provenance_files,
+    *,
+    config_sha256=None,
+    accuracy_indices=None,
+    calibration=(),
+    baseline=None,
 ):
     samples = manifest["samples"]
     if accuracy_indices is None:
@@ -101,6 +110,8 @@ def freeze_bundle(
         "protocol": {"warmup": 10, "iterations": 100, "repeats": 2, "chunk_size": 100},
         "files": files,
     }
+    if baseline is not None:
+        bundle["baseline"] = baseline
     validate_manifest(bundle)
     save_report(root / "bundle.json", bundle)
 
@@ -119,6 +130,7 @@ def prepare(config_path, destination):  # noqa: PLR0912, PLR0915 -- resolve and 
         "calibration",
         "checkpoint",
         "provenance",
+        "baseline",
     }
     if unknown:
         raise ValueError(f"Unknown configuration fields: {sorted(unknown)}")
@@ -196,6 +208,7 @@ def prepare(config_path, destination):  # noqa: PLR0912, PLR0915 -- resolve and 
             config_sha256=hashlib.sha256(config_bytes).hexdigest(),
             accuracy_indices=accuracy_indices,
             calibration=calibration,
+            baseline=config.get("baseline"),
         )
     return destination
 

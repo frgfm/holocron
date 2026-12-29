@@ -76,6 +76,8 @@ def validate_manifest(bundle):  # noqa: PLR0912 -- keep bundle validation in one
         raise ValueError("Expected unique ordered category names")
     if any(not 0 <= sample["label"] < len(bundle["categories"]) for sample in bundle["samples"]):
         raise ValueError("Invalid class label")
+    if "baseline" in bundle and bundle["baseline"] not in bundle["cases"]:
+        raise ValueError("Unknown baseline case")
     for name, case in bundle["cases"].items():
         if not re.fullmatch(r"[a-zA-Z0-9_-]+", name) or case["backend"] not in PACKAGES:
             raise ValueError(f"Invalid case: {name}")
@@ -111,6 +113,16 @@ def validate_manifest(bundle):  # noqa: PLR0912 -- keep bundle validation in one
             raise ValueError("Protocol counts must be positive integers")
 
 
+def artifacts(root, case):
+    for field in ("artifact", "param"):
+        if field in case:
+            path = safe_path(root, case[field])
+            if path.is_dir():
+                yield from (p for p in path.rglob("*") if p.is_file())
+            else:
+                yield path
+
+
 def load_bundle(root):
     bundle = json.loads((root / "bundle.json").read_text())
     validate_manifest(bundle)
@@ -119,14 +131,9 @@ def load_bundle(root):
         if path.is_symlink() or digest(path) != expected:
             raise ValueError(f"Bundle hash mismatch: {name}")
     required = [bundle["reference"], *(sample["path"] for sample in bundle["samples"])]
+    required.extend(sample["path"] for sample in bundle.get("calibration", ()))
     for case in bundle["cases"].values():
-        for field in ("artifact", "param"):
-            if field in case:
-                path = safe_path(root, case[field])
-                if path.is_dir():
-                    required.extend(p.relative_to(root).as_posix() for p in path.rglob("*") if p.is_file())
-                else:
-                    required.append(case[field])
+        required.extend(p.relative_to(root).as_posix() for p in artifacts(root, case))
     required.extend(f"scripts/{name}" for name in ("eval_deployment.py", "eval_latency.py"))
     if any(name not in bundle["files"] for name in required):
         raise ValueError("An input is missing from the bundle hash catalog")
@@ -200,7 +207,7 @@ def runtime(root, case, mode, output, record):
             "observed_precision": "See probe operator input types",
         }
 
-        def predict(image):
+        def predict(image, model=model):
             return model.run(None, {model.get_inputs()[0].name: image})[0]
 
     elif backend == "ncnn":
@@ -220,7 +227,7 @@ def runtime(root, case, mode, output, record):
             "observed_precision": "See probe weighted-layer output storage; arithmetic unverified",
         }
 
-        def predict(image):
+        def predict(image, model=model):
             with model.create_extractor() as extractor:
                 if extractor.input(model.input_names()[0], ncnn.Mat(image[0])):
                     raise RuntimeError("NCNN input failed")
@@ -407,7 +414,46 @@ def worker(args, bundle, output, identity):
     return record
 
 
-def run(args):  # noqa: PLR0915 -- the coordinator owns process execution and reporting
+def regressions(rows, baseline, *, max_drop_pp=0.5, max_slowdown=10, max_rss_growth=10, max_size_growth=0):
+    limits = {
+        "top1_drop_pp": max_drop_pp,
+        "median_pct": max_slowdown,
+        "p95_pct": max_slowdown,
+        "rss_pct": max_rss_growth,
+        "size_pct": max_size_growth,
+    }
+    before = next(row for row in rows if row["case"] == baseline)
+    checks = {}
+    for row in rows:
+        if row is before:
+            continue
+        name = row["case"]
+        changes, failed = {}, ["incomplete"]
+        if row["status"] == before["status"] == "completed" and row["samples"] == before["samples"]:
+            changes = {
+                "top1_drop_pp": 100 * (before["correct"] - row["correct"]) / before["samples"],
+                "median_pct": growth(row, before, "inference_median_ms"),
+                "p95_pct": growth(row, before, "inference_p95_ms"),
+                "rss_pct": growth(row, before, "peak_rss_mib"),
+                "size_pct": growth(row, before, "model_bytes"),
+            }
+            failed = [k for k, delta in changes.items() if delta > limits[k] and not math.isclose(delta, limits[k])]
+        checks[name] = {"changes": changes, "failed": failed}
+        status = f"FAIL {', '.join(failed)}" if failed else "PASS"
+        print(f"{name} vs {baseline}: {status}", *(f"{k}={v:+.2f}" for k, v in changes.items()))
+    return {
+        "baseline": baseline,
+        "limits": limits,
+        "cases": checks,
+        "passed": not any(c["failed"] for c in checks.values()),
+    }
+
+
+def growth(row, before, key):
+    return 100 * (row[key] - before[key]) / before[key]
+
+
+def run(args):  # noqa: PLR0912, PLR0915 -- the coordinator owns process execution and reporting
     bundle = load_bundle(args.bundle)
     env = environment()
     env["packages"] = dict(
@@ -441,6 +487,13 @@ def run(args):  # noqa: PLR0915 -- the coordinator owns process execution and re
     selected = [name for name in selected if bundle["cases"][name]["backend"] in args.backends]
     if not selected:
         raise ValueError("No cases selected")
+    baseline = args.baseline if args.baseline is not None else bundle.get("baseline")
+    limits = {k: v for k, v in vars(args).items() if k.startswith("max_") and v is not None}
+    if baseline is not None or limits:
+        if baseline not in selected or len(set(selected)) < 2:
+            raise ValueError("Select the baseline and at least one candidate")
+        if len({(bundle["cases"][n]["backend"], bundle["cases"][n].get("compute_units")) for n in selected}) != 1:
+            raise ValueError("Compare cases with the same backend and compute units")
     root = args.output / identity[:16]
     scope = hashlib.sha256(json.dumps(sorted(selected)).encode()).hexdigest()[:16]
     report_root = root if set(selected) == set(bundle["cases"]) else root / "selections" / scope
@@ -469,10 +522,10 @@ def run(args):  # noqa: PLR0915 -- the coordinator owns process execution and re
             cached = json.loads(path.read_text()) if mode == "accuracy" and args.resume and path.exists() else None
             if (
                 cached
-                and cached["identity"] == identity
-                and cached["case"] == name
-                and cached["mode"] == mode
+                and (cached["identity"], cached["case"], cached["mode"]) == (identity, name, mode)
                 and cached["status"] == "completed"
+                and cached.get("samples") == len(bundle["accuracy_indices"])
+                and 0 <= cached.get("correct", -1) <= cached["samples"]
             ):
                 result = {**cached, "reused": True}
             else:
@@ -522,7 +575,9 @@ def run(args):  # noqa: PLR0915 -- the coordinator owns process execution and re
                 samples=accuracy["samples"],
                 image_median_ms=statistics.median(value["image_to_logits"]["median_ms"] for value in timing),
                 inference_median_ms=statistics.median(value["inference"]["median_ms"] for value in timing),
+                inference_p95_ms=statistics.median(value["inference"]["p95_ms"] for value in timing),
                 peak_rss_mib=max(value["peak_rss_mib"] for value in timing),
+                model_bytes=sum(path.stat().st_size for path in artifacts(args.bundle, bundle["cases"][name])),
                 timing_repeats=len(timing),
             )
         rows.append(row)
@@ -538,14 +593,26 @@ def run(args):  # noqa: PLR0915 -- the coordinator owns process execution and re
                 "inference_median_ms",
                 "peak_rss_mib",
                 "timing_repeats",
+                "inference_p95_ms",
+                "model_bytes",
             ],
         )
         writer.writeheader()
         writer.writerows(rows)
+    if baseline:
+        report["checks"] = regressions(rows, baseline, **limits)
+        failed |= not report["checks"]["passed"]
     report["complete"] = True
     save_report(report_root / "report.json", report)
     print(report_root / "report.json", flush=True)
     return failed
+
+
+def limit(value):
+    number = float(value)
+    if not math.isfinite(number) or number < 0:
+        raise argparse.ArgumentTypeError("Expected a finite nonnegative limit")
+    return number
 
 
 if __name__ == "__main__":
@@ -554,6 +621,11 @@ if __name__ == "__main__":
     parser.add_argument("output", type=Path)
     parser.add_argument("--cases", nargs="+", help="Case names; default all")
     parser.add_argument("--backends", nargs="+", choices=tuple(PACKAGES), default=list(PACKAGES))
+    parser.add_argument("--baseline", help="Fail on regressions against this case (defaults to the bundle baseline)")
+    parser.add_argument("--max-drop-pp", type=limit, help="Top-1 loss in percentage points (default 0.5)")
+    parser.add_argument("--max-slowdown", type=limit, help="Median and P95 inference latency increase (default 10%%)")
+    parser.add_argument("--max-rss-growth", type=limit, help="Peak process RSS increase (default 10%%)")
+    parser.add_argument("--max-size-growth", type=limit, help="Artifact size increase (default 0%%)")
     parser.add_argument(
         "--resume", action="store_true", help="Reuse matching accuracy chunks/results; always measure fresh timings"
     )
