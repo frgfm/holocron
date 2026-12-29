@@ -67,9 +67,11 @@ Create a configuration. Paths resolve from this file:
 ```
 
 Only `schema_version`, `manifest`, `reference` and `cases` are required.
-Set `"baseline": "onnx-fp32"` here or pass `--baseline onnx-fp32` to the runner
-to enable the same checks for your own exports. Select the baseline and at least
-one other case with the same backend and compute units.
+Set `"baseline": "onnx-fp32"` here to check candidates with the same backend and
+compute units. A full run needs at least one matching candidate. The runner
+still measures other cases. You can remeasure one case
+with `--cases NAME` without running comparisons. An explicit `--baseline` or limit
+requires the baseline and at least one candidate, all on the same runtime.
 `accuracy_manifest` selects an ordered subset for accuracy; timings always use the
 full manifest. Reference logits must follow the accuracy manifest order, with
 shape `(samples, classes)`, finite values and no pickle. The checkpoint and
@@ -105,6 +107,10 @@ Define named cases, including the requested precision:
   "onnx-fp32": {
     "backend": "onnx", "artifact": "model.onnx",
     "requested_precision": "fp32", "threads": 1
+  },
+  "onnx-int8": {
+    "backend": "onnx", "artifact": "int8.onnx",
+    "requested_precision": "int8", "threads": 1
   },
   "ncnn-fp16-arithmetic": {
     "backend": "ncnn", "artifact": "model-fp16.bin", "param": "model.param",

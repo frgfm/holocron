@@ -414,6 +414,32 @@ def worker(args, bundle, output, identity):
     return record
 
 
+def select_cases(args, cases, baseline, *, explicit):
+    def runtime_key(name):
+        case = cases[name]
+        return case["backend"], case.get("compute_units")
+
+    requested = dict.fromkeys(args.cases) if args.cases else cases
+    if requested.keys() - cases.keys():
+        raise ValueError("Unknown case name")
+    selected = [name for name in requested if cases[name]["backend"] in args.backends]
+    if not selected:
+        raise ValueError("No cases selected")
+    if baseline is None and not explicit:
+        return selected, set()
+    key = runtime_key(baseline) if baseline in selected else None
+    matched = {name for name in selected if runtime_key(name) == key}
+    if len(matched) < 2:
+        if explicit or len(selected) == len(cases):
+            raise ValueError("Select the baseline and at least one comparable candidate")
+        matched.clear()
+    if skipped := set(selected) - matched:
+        if explicit:
+            raise ValueError("Compare cases with the same backend and compute units")
+        print("Measuring without regression checks:", *sorted(skipped))
+    return selected, matched
+
+
 def regressions(rows, baseline, *, max_drop_pp=0.5, max_slowdown=10, max_rss_growth=10, max_size_growth=0):
     limits = {
         "top1_drop_pp": max_drop_pp,
@@ -453,7 +479,7 @@ def growth(row, before, key):
     return 100 * (row[key] - before[key]) / before[key]
 
 
-def run(args):  # noqa: PLR0912, PLR0915 -- the coordinator owns process execution and reporting
+def run(args):  # noqa: PLR0915 -- the coordinator owns process execution and reporting
     bundle = load_bundle(args.bundle)
     env = environment()
     env["packages"] = dict(
@@ -481,19 +507,11 @@ def run(args):  # noqa: PLR0912, PLR0915 -- the coordinator owns process executi
     ).hexdigest()
     if args.worker:
         return worker(args, bundle, args.output, identity)["status"] == "failed"
-    selected = args.cases or list(bundle["cases"])
-    if set(selected) - bundle["cases"].keys():
-        raise ValueError("Unknown case name")
-    selected = [name for name in selected if bundle["cases"][name]["backend"] in args.backends]
-    if not selected:
-        raise ValueError("No cases selected")
     baseline = args.baseline if args.baseline is not None else bundle.get("baseline")
     limits = {k: v for k, v in vars(args).items() if k.startswith("max_") and v is not None}
-    if baseline is not None or limits:
-        if baseline not in selected or len(set(selected)) < 2:
-            raise ValueError("Select the baseline and at least one candidate")
-        if len({(bundle["cases"][n]["backend"], bundle["cases"][n].get("compute_units")) for n in selected}) != 1:
-            raise ValueError("Compare cases with the same backend and compute units")
+    selected, compared = select_cases(
+        args, bundle["cases"], baseline, explicit=args.baseline is not None or bool(limits)
+    )
     root = args.output / identity[:16]
     scope = hashlib.sha256(json.dumps(sorted(selected)).encode()).hexdigest()[:16]
     report_root = root if set(selected) == set(bundle["cases"]) else root / "selections" / scope
@@ -599,8 +617,8 @@ def run(args):  # noqa: PLR0912, PLR0915 -- the coordinator owns process executi
         )
         writer.writeheader()
         writer.writerows(rows)
-    if baseline:
-        report["checks"] = regressions(rows, baseline, **limits)
+    if compared:
+        report["checks"] = regressions([row for row in rows if row["case"] in compared], baseline, **limits)
         failed |= not report["checks"]["passed"]
     report["complete"] = True
     save_report(report_root / "report.json", report)

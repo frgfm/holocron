@@ -230,8 +230,9 @@ def test_subset_preserves_full_comparison(experiment, tmp_path):
     cases = json.loads(path.read_text())
     cases["wrong"] = {**cases["onnx-fp32"], "artifact": "wrong.onnx"}
     path.write_text(json.dumps(cases))
+    experiment.write_text(json.dumps({**json.loads(experiment.read_text()), "baseline": "onnx-fp32"}))
     bundle, output = make_bundle(experiment, tmp_path / "bundle"), tmp_path / "results"
-    assert invoke(bundle, output, "--baseline", "onnx-fp32").returncode == 1
+    assert invoke(bundle, output).returncode == 1
     report = next(output.glob("*/report.json"))
     checks = json.loads(report.read_text())["checks"]
     assert not checks["passed"]
@@ -245,6 +246,7 @@ def test_subset_preserves_full_comparison(experiment, tmp_path):
     assert (report.read_bytes(), report.with_name("summary.csv").read_bytes()) == before
     selection = next(report.parent.glob("selections/*/report.json"))
     data = json.loads(selection.read_text())
+    assert "checks" not in data
     assert data["expected_cases"] == ["onnx-fp32"]
     assert data["cases"]["onnx-fp32"]["accuracy"]["reused"]
     assert str(selection) in result.stdout

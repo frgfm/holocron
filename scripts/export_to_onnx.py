@@ -99,8 +99,14 @@ def _calibration(root, size, config=None):
     if root.suffix.lower() == ".npy":
         yield from (torch.from_numpy(image[None]) for image in np.load(root, mmap_mode="c"))
         return
-    # A standalone ImageFolder may itself have a class called "train".
-    split = any((root / name).is_dir() for name in ("val", "validation", "test"))
+    # Flat class directories can themselves be named train, val or test.
+    train = root / "train"
+    split = train.is_dir() and any((root / name).is_dir() for name in ("val", "validation", "test"))
+    if split and not any(path.is_dir() for path in train.iterdir()):
+        if not any(path.name.lower().endswith(IMG_EXTENSIONS) for path in train.iterdir()):
+            raise ValueError("Empty calibration training split")
+        print("Treating flat folders as classes. For separate splits, pass the training directory itself.")
+        split = False
     if split:
         root = root.resolve() / "train"
     if isinstance(config, Checkpoint):

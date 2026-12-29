@@ -147,10 +147,11 @@ per-channel signed weights and keep FP32 inputs and logits.
 | `arm64` (Raspberry Pi 5) | Signed INT8 activations and weights |
 | `x86_64` (AMD EPYC Rome) | Unsigned activations and [reduced-range INT8 weights](https://onnxruntime.ai/docs/performance/quantization#when-to-use-reduce-range-and-per-channel-quantization) for AVX2 |
 
-Supply representative images **separate from validation**. At a dataset root with
-`val/`, `validation/` or `test/`, the CLI reads only `train/`. You can also pass a
-standalone image directory. It interleaves folders and reads up to 100 images,
-one at a time. It uses the built-in checkpoint transform
+Supply representative images **separate from validation**. For a dataset with
+`train/<class>/` and a sibling `val/`, `validation/` or `test/`, the CLI selects
+only `train/`. For flat splits, pass the training directory itself. Other directories
+are read as standalone image collections. The CLI interleaves folders and reads up to
+100 images, one at a time. It uses the built-in checkpoint transform
 when available. Local weights have no preprocessing metadata. For image directories,
 the CLI assumes RGB, resizes the short edge to the larger crop dimension plus 8,
 center crops to the requested shape and applies ImageNet normalization.
