@@ -5,6 +5,39 @@ and batch size one. Prepare once, copy the bundle, then measure each device. The
 target needs only Python and its inference runtimes; Holocron and PyTorch are not
 required. ONNX Runtime and NCNN use one CPU thread; Core ML manages its own threads.
 
+## Check quantized classifiers
+
+Export a [completed trial](experiments.md#export-the-selected-checkpoint) once.
+Run its bundled script on the target with the [matching runtime](#run-locally-or-over-ssh).
+
+```sh
+python scripts/export_trial.py runs/trial bundle --target arm64
+python bundle/scripts/eval_deployment.py bundle results
+```
+
+| Export option | Baseline | Candidates |
+|---|---|---|
+| `--target arm64` or `--target x86_64` | ONNX FP32 | Static INT8 for that CPU |
+| `--coreml all` or `--coreml cpu_only` | Core ML FP16 | INT8 and mixed 4/8-bit weights |
+
+ONNX uses the `scripts` extra. It samples up to 100 training images across classes,
+checks their hashes and applies the trial's evaluation preprocessing. It rejects
+overlap with validation or test images. Core ML needs Apple Silicon, macOS 15+
+and the `coreml` extra. Weight compression needs no calibration.
+
+The runner uses the same device and validation images for each case. It exits
+nonzero on an incomplete comparison or if any increase exceeds its limit.
+
+| Metric | Default limit | Override |
+|---|---:|---|
+| Top-1 accuracy loss | 0.5 percentage points | `--max-drop-pp` |
+| Median and 95th-percentile inference latency | 10% each | `--max-slowdown` |
+| Peak process memory (RSS) | 10% | `--max-rss-growth` |
+| Model size | 0% | `--max-size-growth` |
+
+See `checks` in `report.json` for changes and failures, and `summary.csv` for
+absolute measurements. Repeat noisy timings on an idle target.
+
 ## Prepare a frozen bundle
 
 For a completed [classification trial](experiments.md#export-the-selected-checkpoint),
@@ -34,6 +67,11 @@ Create a configuration. Paths resolve from this file:
 ```
 
 Only `schema_version`, `manifest`, `reference` and `cases` are required.
+Set `"baseline": "onnx-fp32"` here to check candidates with the same backend and
+compute units. A full run needs at least one matching candidate. The runner
+still measures other cases. You can remeasure one case
+with `--cases NAME` without running comparisons. An explicit `--baseline` or limit
+requires the baseline and at least one candidate, all on the same runtime.
 `accuracy_manifest` selects an ordered subset for accuracy; timings always use the
 full manifest. Reference logits must follow the accuracy manifest order, with
 shape `(samples, classes)`, finite values and no pickle. The checkpoint and
@@ -69,6 +107,10 @@ Define named cases, including the requested precision:
   "onnx-fp32": {
     "backend": "onnx", "artifact": "model.onnx",
     "requested_precision": "fp32", "threads": 1
+  },
+  "onnx-int8": {
+    "backend": "onnx", "artifact": "int8.onnx",
+    "requested_precision": "int8", "threads": 1
   },
   "ncnn-fp16-arithmetic": {
     "backend": "ncnn", "artifact": "model-fp16.bin", "param": "model.param",

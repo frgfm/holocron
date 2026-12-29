@@ -1,5 +1,6 @@
 import json
 import os
+import platform
 import shutil
 import subprocess  # noqa: S404
 import sys
@@ -13,9 +14,11 @@ from torch import nn
 from torchvision.datasets import ImageFolder
 from torchvision.transforms import v2 as T
 
+from holocron import experiments
 from holocron.experiments import Trial, evaluation_preprocessing, evaluation_transform, imagefolder_manifest, sha256
 from holocron.trainer import ClassificationTrainer
 from references.classification import experiment, train
+from scripts.eval_deployment import load_bundle
 from scripts.export_trial import export_trial
 
 
@@ -217,6 +220,51 @@ def test_completed_trial_exports_selected_checkpoint(completed_trial, tmp_path):
     assert sha256(root / bundle["provenance"]["checkpoint"]["path"]) == record["checkpoint_sha256"]
     np.testing.assert_array_equal(np.load(root / bundle["reference"], allow_pickle=False), np.ones((4, 2)))
     assert {path: sha256(path) for path in test_hashes} == test_hashes
+
+
+@pytest.mark.parametrize("backend", ["onnx", "coreml"])
+def test_trial_quantization(configuration, tmp_path, backend):
+    apple = backend == "coreml"
+    if apple:
+        if platform.machine() != "arm64" or sys.platform != "darwin" or int(platform.mac_ver()[0].split(".")[0]) < 15:
+            pytest.skip("Compressed Core ML requires Apple Silicon with macOS 15+")
+        pytest.importorskip("coremltools")
+    _, config = configuration
+    config["recipe"]["arch"] = "tiny"
+    data = imagefolder_manifest({"train": ImageFolder(tmp_path / "train"), "validation": ImageFolder(tmp_path / "val")})
+    hashes = {k: v["sha256"] for k, v in data["splits"].items()}
+    prep = evaluation_preprocessing(evaluation_transform(20, 16))
+    torch.manual_seed(42)
+    model = nn.Sequential(
+        nn.Conv2d(3, 24, 3), nn.Conv2d(24, 32, 1), nn.AdaptiveAvgPool2d(1), nn.Flatten(), nn.Linear(32, 2)
+    )
+    with Trial(tmp_path / "trial", config) as trial:
+        path = trial.directory / "model.pth"
+        torch.save({"epoch": 1, "model": model.state_dict()}, path)
+        _, selected = experiments.checkpoint_record(path, [{}])
+        selected.update(architecture="tiny", input_shape=prep["input_shape"])
+        trial.result.update(models=[selected], dataset={"class_to_index": data["class_to_idx"], **hashes})
+        trial.provenance.update(data=hashes, evaluation_preprocessing=prep)
+        experiments.write_json(trial.directory / "data.json", data)
+        experiments.write_json(trial.directory / "provenance.json", trial.provenance)
+
+    image = tmp_path / "train/a/0.png"
+    (image.parent / "late.png").write_bytes(b"ignore")
+    options = {"coreml": "cpu_only"} if apple else {"target": "arm64"}
+    bundle = load_bundle(export_trial(trial.directory, tmp_path / "bundle", model=model, **options))
+    samples = bundle["calibration"]
+    if apple:
+        assert not samples
+        assert bundle["baseline"] == "coreml-fp16"
+        assert set(bundle["cases"]) == {"coreml-fp16", "coreml-int8", "coreml-mixed"}
+        return
+    assert bundle["baseline"] == "onnx-fp32"
+    assert set(bundle["cases"]) == {"onnx-fp32", "onnx-int8"}
+    assert sorted(s["label"] for s in samples[:2]) == [0, 1]
+    assert {s["sha256"] for s in samples} == {s["sha256"] for s in data["splits"]["train"]["samples"]}
+    image.write_bytes(b"changed")
+    with pytest.raises(ValueError, match="Calibration image hash"):
+        export_trial(trial.directory, tmp_path / "rejected", model=model, **options)
 
 
 def test_trial_cli_exports_and_replays(configuration):

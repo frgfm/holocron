@@ -136,7 +136,7 @@ the image.
 ```bash
 uv run --no-sync python scripts/export_to_onnx.py resnet18 \
     --checkpoint checkpoints/model.pth --num-classes 10 --precision int8 \
-    --target arm64 --calibration imagenette2-160/train --path pi.onnx
+    --target arm64 --calibration imagenette2-160 --path pi.onnx
 ```
 
 Choose the target CPU even when exporting on another machine. Both profiles use
@@ -147,8 +147,11 @@ per-channel signed weights and keep FP32 inputs and logits.
 | `arm64` (Raspberry Pi 5) | Signed INT8 activations and weights |
 | `x86_64` (AMD EPYC Rome) | Unsigned activations and [reduced-range INT8 weights](https://onnxruntime.ai/docs/performance/quantization#when-to-use-reduce-range-and-per-channel-quantization) for AVX2 |
 
-Supply representative images **separate from validation**. The CLI interleaves folders
-and reads up to 100 images, one at a time. It uses the built-in checkpoint transform
+Supply representative images **separate from validation**. For a dataset with
+`train/<class>/` and a sibling `val/`, `validation/` or `test/`, the CLI selects
+only `train/`. For flat splits, pass the training directory itself. Other directories
+are read as standalone image collections. The CLI interleaves folders and reads up to
+100 images, one at a time. It uses the built-in checkpoint transform
 when available. Local weights have no preprocessing metadata. For image directories,
 the CLI assumes RGB, resizes the short edge to the larger crop dimension plus 8,
 center crops to the requested shape and applies ImageNet normalization.
@@ -160,7 +163,7 @@ matching `images` through
 The exporter verifies the FP32 graph first. It checks INT8 predictions on the first
 three calibration batches (or fewer if supplied). Total variation, half the sum of
 absolute class probability differences, must stay within 0.15 for each input.
-Class rankings can change. [Measure accuracy and latency](../../getting-started/deployment.md)
+Class rankings can change. [Check accuracy and latency](../../getting-started/deployment.md#check-quantized-classifiers)
 on the target. For lower RSS, try `options.enable_cpu_mem_arena = False` on an
 ONNX Runtime `SessionOptions` instance and reuse the session.
 

@@ -78,8 +78,8 @@ uv run --no-sync python /tmp/tiny-bundle/scripts/eval_deployment.py /tmp/tiny-bu
 
 The exporter verifies and loads the **selected** checkpoint with `weights_only=True`,
 even when the final epoch differs. It copies the recorded validation images in their
-original order and checks their hashes. Class indices determine label order. Training
-and held-out test images are neither read nor copied. New files in the source dataset
+original order and checks their hashes. Class indices determine label order. Only
+INT8 ONNX calibration reads training images. Test images stay untouched. New files in the source dataset
 are not added to the recorded membership. Validation paths must resolve within the
 recorded validation directory.
 
@@ -89,10 +89,11 @@ validation transforms. Missing metadata, ambiguous or unsupported transforms, ch
 checkpoint/image bytes and inconsistent records fail before a bundle is published.
 Older trials without this metadata must be rerun; transform descriptions alone do not
 prove their behavior. Export also checks that replay preprocessing matches the reference
-on every validation image, generates PyTorch logits, and verifies ONNX Runtime CPU parity
-on three inputs using the existing exporter.
+on every validation image, generates PyTorch logits and verifies the exported models.
 
-The bundle includes the checkpoint, trial records and a single `onnx-fp32` case. It uses
+The bundle includes the checkpoint, trial records and a single `onnx-fp32` case by default.
+Use [`--target arm64`, `--target x86_64` or `--coreml all`](deployment.md#check-quantized-classifiers)
+to compare quantized exports with their floating-point baseline. The bundle uses
 all validation samples for replay; this is not a held-out test score. Existing output
 paths are refused, and failures leave no partial bundle. Keep bundles outside Git.
 For an architecture supplied by Python code, call

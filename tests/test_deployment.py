@@ -222,22 +222,56 @@ def test_timing_visits_distinct_samples(monkeypatch, tmp_path, count):
 
 
 def test_subset_preserves_full_comparison(experiment, tmp_path):
+    model = onnx.load(tmp_path / "original.onnx")
+    model.graph.node[0].output[0] = "rgb"
+    model.graph.node.add(op_type="Neg", input=["rgb"], output=["logits"])
+    onnx.save(model, tmp_path / "wrong.onnx")
     path = tmp_path / "cases.json"
     cases = json.loads(path.read_text())
-    cases["onnx-other"] = cases["onnx-fp32"].copy()
+    cases["wrong"] = {**cases["onnx-fp32"], "artifact": "wrong.onnx"}
     path.write_text(json.dumps(cases))
+    experiment.write_text(json.dumps({**json.loads(experiment.read_text()), "baseline": "onnx-fp32"}))
     bundle, output = make_bundle(experiment, tmp_path / "bundle"), tmp_path / "results"
-    assert invoke(bundle, output).returncode == 0
+    assert invoke(bundle, output).returncode == 1
     report = next(output.glob("*/report.json"))
+    checks = json.loads(report.read_text())["checks"]
+    assert not checks["passed"]
+    assert checks["cases"]["wrong"]["changes"]["top1_drop_pp"] == 100
+    assert {"top1_drop_pp", "size_pct"} <= set(checks["cases"]["wrong"]["failed"])
+    assert invoke(bundle, output, "--baseline", "onnx-fp32", "--cases", "wrong").returncode == 1
+    assert invoke(bundle, output, "--max-drop-pp", "nan").returncode == 2
     before = report.read_bytes(), report.with_name("summary.csv").read_bytes()
     result = invoke(bundle, output, "--cases", "onnx-fp32", "--resume")
     assert result.returncode == 0, result.stderr
     assert (report.read_bytes(), report.with_name("summary.csv").read_bytes()) == before
     selection = next(report.parent.glob("selections/*/report.json"))
     data = json.loads(selection.read_text())
+    assert "checks" not in data
     assert data["expected_cases"] == ["onnx-fp32"]
     assert data["cases"]["onnx-fp32"]["accuracy"]["reused"]
     assert str(selection) in result.stdout
+
+
+def test_regression_limits():
+    base = {
+        "case": "fp",
+        "status": "completed",
+        "correct": 190,
+        "samples": 200,
+        "inference_median_ms": 1,
+        "inference_p95_ms": 2,
+        "peak_rss_mib": 100,
+        "model_bytes": 200,
+    }
+    candidate = dict(base, case="int8", correct=189, inference_median_ms=1.1, inference_p95_ms=2.2, peak_rss_mib=110)
+    assert deployment.regressions([base, candidate], "fp")["passed"]
+    worse = dict(
+        candidate, correct=188, inference_median_ms=1.11, inference_p95_ms=2.21, peak_rss_mib=111, model_bytes=201
+    )
+    check = deployment.regressions([worse, base], "fp")
+    assert not check["passed"]
+    assert set(check["cases"]["int8"]["failed"]) == set(check["limits"])
+    assert not deployment.regressions([base, dict(candidate, status="unsupported")], "fp")["passed"]
 
 
 def test_resume_ignores_unrelated_environment_changes(experiment, tmp_path, monkeypatch):

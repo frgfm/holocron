@@ -248,15 +248,22 @@ def test_int8_invalid_calibration_preserves_destination(tmp_path):
 
 
 def test_calibration_balances_folders(tmp_path):
-    for value in (0, 255):
-        folder = tmp_path / str(value)
-        folder.mkdir()
+    for label, value in (("train", 0), ("test", 255)):
+        folder = tmp_path / "train" / label
+        folder.mkdir(parents=True)
         for i in range(2):
             Image.new("L", (1, 1), value).save(folder / f"{i}.png")
+    (tmp_path / "val").mkdir()
+    (tmp_path / "val/unused.png").write_bytes(b"not an image")
     batches = _calibration(tmp_path, (4, 6))
     first, second = next(batches), next(batches)
     assert first.shape == (1, 3, 4, 6)
     assert (first * second < 0).all()
+    assert len(list(batches)) == 2
+    torch.testing.assert_close(list(_calibration(tmp_path / "train", (4, 6)))[:2], [first, second])
+    (tmp_path / "train/link").symlink_to(tmp_path / "val", target_is_directory=True)
+    with pytest.raises(ValueError, match="escapes training split"):
+        next(_calibration(tmp_path, (4, 6)))
     with pytest.raises(FileNotFoundError):
         next(_calibration(tmp_path / "missing", (4, 6)))
     path = tmp_path / "custom.npy"

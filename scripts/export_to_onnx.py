@@ -11,14 +11,12 @@ import argparse
 import inspect
 import os
 from copy import deepcopy
-from itertools import chain, islice, zip_longest
+from itertools import chain, islice, starmap, zip_longest
 from pathlib import Path
 from random import Random
 from tempfile import TemporaryDirectory
 
 import numpy as np
-import onnx
-import onnxruntime
 import torch
 from PIL import Image
 from torchvision.datasets.folder import IMG_EXTENSIONS
@@ -82,17 +80,40 @@ def _match_detections(outputs, reference):
             reference[field] = reference[field][indices]
 
 
+def calibration_subset(groups):
+    # Interleave directories so one class cannot fill the whole calibration set.
+    rng = Random(663)  # noqa: S311 -- reproducible calibration subset
+
+    def sample(key, items):
+        group = list(items)
+        rng.shuffle(group)
+        return [(key, item) for item in group[:100]]
+
+    groups = list(starmap(sample, groups))
+    rng.shuffle(groups)
+    return islice((item for row in zip_longest(*groups) for item in row if item is not None), 100)
+
+
 def _calibration(root, size, config=None):
-    if Path(root).suffix.lower() == ".npy":
+    root = Path(root)
+    if root.suffix.lower() == ".npy":
         yield from (torch.from_numpy(image[None]) for image in np.load(root, mmap_mode="c"))
         return
+    # Flat class directories can themselves be named train, val or test.
+    train = root / "train"
+    split = train.is_dir() and any((root / name).is_dir() for name in ("val", "validation", "test"))
+    if split and not any(path.is_dir() for path in train.iterdir()):
+        if not any(path.name.lower().endswith(IMG_EXTENSIONS) for path in train.iterdir()):
+            raise ValueError("Empty calibration training split")
+        print("Treating flat folders as classes. For separate splits, pass the training directory itself.")
+        split = False
+    if split:
+        root = root.resolve() / "train"
     if isinstance(config, Checkpoint):
         transform = config.transforms()
     else:
         print("Assuming Imagenette normalization. For custom preprocessing, pass an FP32 NCHW .npy file.")
         transform = evaluation_transform(max(size) + 8, size)
-    # Interleave directories so one class cannot fill the whole calibration set.
-    rng = Random(663)  # noqa: S311 -- reproducible calibration subset
 
     def fail(error):
         raise error
@@ -101,6 +122,8 @@ def _calibration(root, size, config=None):
         seen = set()
         for parent, dirs, names in os.walk(root, onerror=fail, followlinks=True):
             folder = Path(parent).resolve(strict=True)
+            if split and not folder.is_relative_to(root):
+                raise ValueError(f"Directory escapes training split: {parent}")
             if folder in seen:
                 dirs.clear()
                 continue
@@ -108,13 +131,12 @@ def _calibration(root, size, config=None):
             dirs.sort()
             files = sorted(name for name in names if name.lower().endswith(IMG_EXTENSIONS))
             if files:
-                rng.shuffle(files)
-                yield [folder / name for name in files[:100]]
+                yield folder, files
 
-    folders = list(groups())
-    rng.shuffle(folders)
-    paths = (p for row in zip_longest(*folders) for p in row if p)
-    for path in islice(paths, 100):
+    for folder, name in calibration_subset(groups()):
+        path = folder / name
+        if split and not path.resolve(strict=True).is_relative_to(root):
+            raise ValueError(f"Image escapes training split: {path}")
         with Image.open(path) as image:
             yield transform(image.convert("RGB")).unsqueeze(0)
 
@@ -133,6 +155,7 @@ def _batches(calibration, shape):
 
 
 def _quantize(source, calibration, target):
+    import onnx  # noqa: PLC0415
     from onnxruntime.quantization import CalibrationDataReader, QuantFormat, QuantType, quantize_static  # noqa: PLC0415
 
     class Reader(CalibrationDataReader):
@@ -163,6 +186,9 @@ def _quantize(source, calibration, target):
 
 
 def _verify(candidate, samples, references, *, int8=False):
+    import onnx  # noqa: PLC0415
+    import onnxruntime  # noqa: PLC0415
+
     onnx.checker.check_model(str(candidate))
     options = onnxruntime.SessionOptions()
     options.intra_op_num_threads = torch.get_num_threads()
@@ -190,17 +216,21 @@ def _verify(candidate, samples, references, *, int8=False):
             )
 
 
-@torch.inference_mode()
 def export_model(model, images, path, *, precision="fp32", target=None, calibration=None):
     """Export a fixed-shape CPU model and check ONNX Runtime predictions.
 
     INT8 requires a classifier, a target CPU and an iterable of preprocessed FP32
     CPU batches matching images. Inputs and outputs remain FP32. Checks the
     FP32 graph first, then limits total variation to 0.15 on up to three calibration batches.
-
-    Raises:
-        ValueError: if options are incompatible or either runtime produces non-finite outputs
+    Incompatible options and non-finite outputs raise ValueError.
     """
+    with TemporaryDirectory(dir=Path(path).parent) as directory:
+        export_graphs(model, images, Path(directory), precision, target, calibration).replace(path)
+
+
+@torch.inference_mode()
+def export_graphs(model, images, directory, precision, target, calibration):
+    # Keep the verified FP32 baseline when building a deployment bundle.
     probes = ()
     if precision == "int8":
         if target not in {"arm64", "x86_64"} or calibration is None:
@@ -228,24 +258,22 @@ def export_model(model, images, path, *, precision="fp32", target=None, calibrat
         model = model.to_deploy()
     elif fold:
         model.reparametrize()
-    path = Path(path)
-    with TemporaryDirectory(dir=path.parent) as directory:
-        candidate = Path(directory) / "fp32.onnx"
-        torch.onnx.export(
-            model,
-            images,
-            candidate,
-            export_params=True,
-            opset_version=20,
-            dynamo=False,
-            input_names=["images"],
-            output_names=list(references[0]),
-        )
-        _verify(candidate, samples, references)
-        if probes:
-            candidate = _quantize(candidate, chain(probes, batches), target)
-            _verify(candidate, probes, references[-len(probes) :], int8=True)
-        candidate.replace(path)
+    candidate = directory / "model.onnx"
+    torch.onnx.export(
+        model,
+        images,
+        candidate,
+        export_params=True,
+        opset_version=20,
+        dynamo=False,
+        input_names=["images"],
+        output_names=list(references[0]),
+    )
+    _verify(candidate, samples, references)
+    if probes:
+        candidate = _quantize(candidate, chain(probes, batches), target)
+        _verify(candidate, probes, references[-len(probes) :], int8=True)
+    return candidate
 
 
 def main(args):
@@ -296,7 +324,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--calibration",
         type=Path,
-        help="INT8 calibration from an RGB directory (up to 100 images) or preprocessed FP32 NCHW .npy file",
+        help="INT8 calibration from a train/val dataset, RGB directory (up to 100 images) or FP32 NCHW .npy file",
     )
     parser.add_argument("--height", type=int, default=224, help="The height of the input image")
     parser.add_argument("--width", type=int, default=224, help="The width of the input image")

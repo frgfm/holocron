@@ -248,6 +248,8 @@ uv run --no-sync python scripts/eval_latency.py rexnet1_0x --device cpu
 
 For smaller classifiers, export [static INT8 for ARM and x86 CPUs](https://docs.fgfm.dev/holocron/reference/models/models/#static-int8-for-cpu-classifiers)
 or [8-bit and mixed 4/8-bit Core ML weights](https://docs.fgfm.dev/holocron/reference/models/models/#compressed-core-ml-weights).
+[Check a completed trial](https://docs.fgfm.dev/holocron/getting-started/deployment/#check-quantized-classifiers)
+against its floating-point baseline for accuracy, latency, peak memory and model size.
 
 ### Docker container
 
