@@ -189,6 +189,14 @@ def _check_eval(model: nn.Module) -> None:
         raise ValueError("call eval() before reparametrizing")
 
 
+def _check_probabilities(actual: torch.Tensor, expected: torch.Tensor, atol: float) -> None:
+    if expected.shape[-1] == 1:
+        actual, expected = actual.sigmoid(), expected.sigmoid()
+    else:
+        actual, expected = actual.softmax(-1), expected.softmax(-1)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=atol)
+
+
 def _can_fold(model: nn.Module) -> bool:
     # Custom normalization may depend on the input even in evaluation mode.
     if not isinstance(model, (models.MobileOne, models.RepVGG, models.RepViT)):

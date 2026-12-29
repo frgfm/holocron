@@ -9,16 +9,23 @@ Holocron model ONNX export
 
 import argparse
 import inspect
+import os
 from copy import deepcopy
+from itertools import chain, islice, zip_longest
 from pathlib import Path
+from random import Random
 from tempfile import TemporaryDirectory
 
 import onnx
 import onnxruntime
 import torch
+from PIL import Image
+from torchvision.datasets.folder import IMG_EXTENSIONS
 
 from holocron import models
-from holocron.models.utils import _can_fold  # noqa: PLC2701
+from holocron.experiments import evaluation_transform
+from holocron.models.checkpoints import Checkpoint
+from holocron.models.utils import _can_fold, _check_probabilities  # noqa: PLC2701
 
 _RTOL, _ATOL = 1e-3, 3e-5
 
@@ -74,25 +81,136 @@ def _match_detections(outputs, reference):
             reference[field] = reference[field][indices]
 
 
+def _calibration(root, transform):
+    # Interleave directories so one class cannot fill the whole calibration set.
+    rng = Random(663)  # noqa: S311 -- reproducible calibration subset
+
+    def groups():
+        for parent, dirs, names in os.walk(root):
+            dirs.sort()
+            files = sorted(name for name in names if name.lower().endswith(IMG_EXTENSIONS))
+            if files:
+                rng.shuffle(files)
+                yield [Path(parent, name) for name in files[:100]]
+
+    folders = list(groups())
+    rng.shuffle(folders)
+    paths = (p for row in zip_longest(*folders) for p in row if p)
+    for path in islice(paths, 100):
+        with Image.open(path) as image:
+            yield transform(image.convert("RGB")).unsqueeze(0)
+
+
+def _quantize(source, calibration, shape, target):
+    from onnxruntime.quantization import CalibrationDataReader, QuantFormat, QuantType, quantize_static  # noqa: PLC0415
+
+    class Reader(CalibrationDataReader):
+        batches = iter(calibration)
+
+        def get_next(self):
+            try:
+                batch = next(self.batches)
+            except StopIteration:
+                return None
+            if (
+                not isinstance(batch, torch.Tensor)
+                or batch.shape != shape
+                or batch.device.type != "cpu"
+                or batch.dtype != torch.float32
+                or not torch.isfinite(batch).all()
+            ):
+                raise ValueError(f"Expected finite FP32 CPU calibration batches of shape {tuple(shape)}")
+            return {"images": batch.numpy()}
+
+    result = source.with_name("int8.onnx")
+    x86 = target == "x86_64"
+    quantize_static(
+        source,
+        result,
+        Reader(),
+        quant_format=QuantFormat.QDQ,
+        weight_type=QuantType.QInt8,
+        per_channel=True,
+        reduce_range=x86,
+        activation_type=QuantType.QUInt8 if x86 else QuantType.QInt8,
+        op_types_to_quantize=["Conv", "Gemm", "MatMul", "Add", "Relu", "GlobalAveragePool", "MaxPool"],
+        extra_options={"WeightSymmetric": True},
+    )
+    graph = onnx.load(result).graph
+    if not any(w.data_type == onnx.TensorProto.INT8 and len(w.dims) > 1 for w in graph.initializer) or not any(
+        node.op_type == "QuantizeLinear" for node in graph.node
+    ):
+        raise ValueError("No static INT8 weights and activations were produced")
+    return result
+
+
+def _verify(candidate, samples, references, *, int8=False):
+    onnx.checker.check_model(str(candidate))
+    options = onnxruntime.SessionOptions()
+    options.intra_op_num_threads = torch.get_num_threads()
+    options.inter_op_num_threads = 1
+    session = onnxruntime.InferenceSession(str(candidate), sess_options=options, providers=["CPUExecutionProvider"])
+    for idx, (sample, reference) in enumerate(zip(samples, references, strict=True)):
+        outputs = dict(
+            zip(reference, map(torch.from_numpy, session.run(None, {"images": sample.numpy()})), strict=True)
+        )
+        _match_detections(outputs, reference)
+        for name, expected in reference.items():
+            actual = outputs[name]
+            if not torch.isfinite(actual).all() or not torch.isfinite(expected).all():
+                raise ValueError(f"Non-finite values in output {name!r} on verification input {idx}")
+            if int8:
+                _check_probabilities(actual, expected, 0.15)
+                continue
+            floating = expected.is_floating_point()
+            torch.testing.assert_close(
+                actual,
+                expected,
+                rtol=_RTOL if floating else 0,
+                atol=_ATOL if floating else 0,
+                msg=lambda message, name=name, idx=idx: f"Output {name!r}, verification input {idx}: {message}",
+            )
+
+
 @torch.inference_mode()
-def export_model(model, images, path):
-    """Export a CPU FP32 evaluation model at a fixed input shape and verify runtime parity.
+def export_model(model, images, path, *, precision="fp32", target=None, calibration=None):
+    """Export a fixed-shape CPU model and check ONNX Runtime predictions.
+
+    INT8 requires a classifier, a target CPU and an iterable of preprocessed FP32
+    CPU batches matching images. Inputs and outputs remain FP32. Checks the
+    FP32 graph first, then bounds absolute INT8 probability drift at 0.15.
 
     Raises:
-        ValueError: if either runtime produces non-finite outputs
+        ValueError: if options are incompatible or either runtime produces non-finite outputs
     """
+    if precision == "int8":
+        if target not in {"arm64", "x86_64"} or calibration is None:
+            raise ValueError("INT8 requires calibration data and an arm64 or x86_64 target")
+        if images.dtype != torch.float32 or images.device.type != "cpu" or not torch.isfinite(images).all():
+            raise ValueError("INT8 export expects finite FP32 CPU inputs")
+    elif precision != "fp32" or target is not None or calibration is not None:
+        raise ValueError("Only INT8 export accepts calibration data and a target")
     if fold := _can_fold(model):
         model = deepcopy(model)
     model.eval()
-    samples = (images, torch.zeros_like(images), torch.rand_like(images))
+    probe = (
+        torch.rand(images.shape, device="cpu", dtype=torch.float32, generator=torch.Generator().manual_seed(0))
+        if precision == "int8"
+        else torch.rand_like(images)
+    )
+    samples = (images, torch.zeros_like(images), probe)
     references = [_outputs(model(sample)) for sample in samples]
+    if precision == "int8":
+        logits = references[0].get("logits")
+        if logits is None or logits.ndim != 2 or logits.dtype != torch.float32:
+            raise ValueError("INT8 export expects FP32 classification logits")
     if hasattr(model, "to_deploy"):
         model = model.to_deploy()
     elif fold:
         model.reparametrize()
     path = Path(path)
     with TemporaryDirectory(dir=path.parent) as directory:
-        candidate = Path(directory) / path.name
+        candidate = Path(directory) / "fp32.onnx"
         torch.onnx.export(
             model,
             images,
@@ -103,35 +221,20 @@ def export_model(model, images, path):
             input_names=["images"],
             output_names=list(references[0]),
         )
-        onnx.checker.check_model(str(candidate))
-        options = onnxruntime.SessionOptions()
-        options.intra_op_num_threads = torch.get_num_threads()
-        options.inter_op_num_threads = 1
-        session = onnxruntime.InferenceSession(str(candidate), sess_options=options, providers=["CPUExecutionProvider"])
-        for idx, (sample, reference) in enumerate(zip(samples, references, strict=True)):
-            outputs = dict(
-                zip(reference, map(torch.from_numpy, session.run(None, {"images": sample.numpy()})), strict=True)
-            )
-            _match_detections(outputs, reference)
-            for name, expected in reference.items():
-                actual = outputs[name]
-                if not torch.isfinite(actual).all() or not torch.isfinite(expected).all():
-                    raise ValueError(f"Non-finite values in output {name!r} on verification input {idx}")
-                floating = expected.is_floating_point()
-                torch.testing.assert_close(
-                    actual,
-                    expected,
-                    rtol=_RTOL if floating else 0,
-                    atol=_ATOL if floating else 0,
-                    msg=lambda message, name=name, idx=idx: f"Output {name!r}, verification input {idx}: {message}",
-                )
-        del session
+        _verify(candidate, samples, references)
+        if precision == "int8":
+            candidate = _quantize(candidate, calibration, images.shape, target)
+            _verify(candidate, samples, references, int8=True)
         candidate.replace(path)
 
 
 def main(args):
     info = models.get_model_info(args.arch)
     task = info.task
+    precision = getattr(args, "precision", "fp32")
+    calibration = getattr(args, "calibration", None)
+    if precision == "int8" and (task != "classification" or args.batch_size != 1):
+        raise ValueError("INT8 image calibration requires a batch-one classifier")
     factory = getattr(getattr(models, task), args.arch)
     kwargs = {} if args.in_channels == 3 else {"in_channels": args.in_channels}
     if "pretrained_backbone" in inspect.signature(factory).parameters:
@@ -151,9 +254,24 @@ def main(args):
     if args.checkpoint is not None:
         state_dict = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
         model.load_state_dict(state_dict.get("model", state_dict), strict=True)
-    images = torch.rand((args.batch_size, args.in_channels, args.height, args.width))
-    export_model(model, images, args.path)
-    print(f"Exported {args.path}; ONNX Runtime CPU outputs match PyTorch on three inputs.")
+    shape = (args.batch_size, args.in_channels, args.height, args.width)
+    if precision == "int8" and calibration is not None:
+        config = getattr(model, "default_cfg", None)
+        transform = config.transforms() if isinstance(config, Checkpoint) else evaluation_transform(232, 224)
+        calibration = _calibration(calibration, transform)
+        images = next(calibration, None)
+        if images is None or images.shape != shape:
+            raise ValueError(
+                f"Expected calibration images matching {shape} after preprocessing. For custom batches use export_model()."
+            )
+        calibration = chain((images,), calibration)
+    else:
+        images = torch.rand(shape)
+    export_model(
+        model, images, args.path, precision=precision, target=getattr(args, "target", None), calibration=calibration
+    )
+    check = "probability checks passed" if precision == "int8" else "outputs match PyTorch"
+    print(f"Exported {args.path} ({precision}). ONNX Runtime CPU {check} on three inputs.")
 
 
 if __name__ == "__main__":
@@ -161,6 +279,11 @@ if __name__ == "__main__":
         description="Holocron model ONNX export", formatter_class=argparse.ArgumentDefaultsHelpFormatter
     )
     parser.add_argument("arch", choices=models.list_models(), help="Architecture to use")
+    parser.add_argument("--precision", choices=("fp32", "int8"), default="fp32")
+    parser.add_argument("--target", choices=("arm64", "x86_64"), help="INT8 CPU target")
+    parser.add_argument(
+        "--calibration", type=Path, help="Representative RGB image directory for INT8 (up to 100 images)"
+    )
     parser.add_argument("--height", type=int, default=224, help="The height of the input image")
     parser.add_argument("--width", type=int, default=224, help="The width of the input image")
     parser.add_argument("--in-channels", type=int, default=3, help="The number of channels of the input image")

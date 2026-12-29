@@ -20,6 +20,7 @@
 
 ### New features
 
+- Export classifiers with static ONNX INT8 for ARM or x86 CPUs, or compress Core ML weights to 8 or mixed 4/8 bits.
 - Add convolution-aware Muon, MuSGD, Lion and schedule-free AdamW to the optimizers and reference scripts.
 - Add a model catalog: `list_models`, `get_model`, `get_model_info` and `list_checkpoints`.
 - Build a checkpoint's preprocessing in one call with `checkpoint.transforms()`.

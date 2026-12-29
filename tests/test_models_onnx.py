@@ -5,11 +5,12 @@ import onnx
 import onnxruntime
 import pytest
 import torch
+from PIL import Image
 from torch import nn
 
 from holocron import models
 from holocron.models.detection.yolo import _post_process  # noqa: PLC2701
-from scripts.export_to_onnx import _match_detections, _outputs, export_model, main  # noqa: PLC2701
+from scripts.export_to_onnx import _calibration, _match_detections, _outputs, export_model, main  # noqa: PLC2701
 
 
 def test_export_custom_norm(tmp_path):
@@ -216,3 +217,37 @@ def test_onnx_checkpoint_cli(trainer_checkpoint, tmp_path):
     torch.testing.assert_close(
         torch.from_numpy(session.run(None, {"images": images.numpy()})[0]), expected, rtol=1e-3, atol=1e-5
     )
+
+
+@pytest.mark.parametrize("target", ["arm64", "x86_64"])
+def test_static_int8_export(target, tmp_path):
+    model = nn.Sequential(nn.Conv2d(3, 4, 3), nn.AdaptiveAvgPool2d(1), nn.Flatten()).eval()
+    images, path = torch.rand(1, 3, 8, 8), tmp_path / "model.onnx"
+    export_model(model, images, path, precision="int8", target=target, calibration=iter([images, -images]))
+    graph = onnx.load(path).graph
+    params = {w.name: w for w in graph.initializer}
+    quantizer = next(node for node in graph.node if node.op_type == "QuantizeLinear")
+    dtype = onnx.TensorProto.INT8 if target == "arm64" else onnx.TensorProto.UINT8
+    assert params[quantizer.input[2]].data_type == dtype
+    kernel = next(w for w in params.values() if len(w.dims) == 4)
+    assert kernel.data_type == onnx.TensorProto.INT8
+    assert abs(onnx.numpy_helper.to_array(kernel)).max() == (127 if target == "arm64" else 64)
+
+
+def test_int8_invalid_calibration_preserves_destination(tmp_path):
+    path = tmp_path / "model.onnx"
+    path.write_bytes(b"existing")
+    images = torch.ones(1, 3, 4, 4)
+    with pytest.raises(ValueError, match="calibration"):
+        export_model(nn.Flatten(), images, path, precision="int8", target="arm64", calibration=[images.double()])
+    assert path.read_bytes() == b"existing"
+
+
+def test_calibration_balances_folders(tmp_path):
+    for value in (0, 255):
+        folder = tmp_path / str(value)
+        folder.mkdir()
+        for i in range(2):
+            Image.new("L", (1, 1), value).save(folder / f"{i}.png")
+    batches = _calibration(tmp_path, lambda x: torch.tensor(x.getpixel((0, 0))))
+    assert sorted(next(batches)[0, 0].item() for _ in range(2)) == [0, 255]

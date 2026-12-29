@@ -231,7 +231,33 @@ def test_coreml_fp16_folded_tolerance():
         _check_prediction(logits, expected, "FP16", 0, fp16=True)
 
 
-@pytest.mark.parametrize("options", [{"precision": "int8"}, {"compute_units": "neural_engine"}])
+@pytest.mark.parametrize("options", [{"precision": "int4"}, {"compute_units": "neural_engine"}])
 def test_coreml_rejects_invalid_options(options, tmp_path):
     with pytest.raises(ValueError, match=r"Core ML (precision|compute_units) must"):
         export_coreml(nn.Identity(), torch.ones(1, 3, 4, 4), tmp_path / "model.mlpackage", verify=False, **options)
+
+
+@pytest.mark.parametrize("precision", ["int8", "mixed"])
+def test_coreml_weight_storage(precision, coreml, tmp_path):
+    model = nn.Sequential(nn.Conv2d(3, 24, 3), nn.ReLU(), nn.Conv2d(24, 33, 1), nn.AdaptiveAvgPool2d(1), nn.Flatten())
+    x = torch.rand(1, 3, 8, 8)
+    verify = (
+        platform.system() == "Darwin"
+        and platform.machine() == "arm64"
+        and int(platform.mac_ver()[0].split(".")[0]) >= 15
+    )
+    path = export_coreml(model, x, tmp_path / "model.mlpackage", verify=verify, precision=precision)
+    spec = coreml.utils.load_spec(str(path))
+    block = next(iter(spec.mlProgram.functions["main"].block_specializations.values()))
+    types = coreml.proto.MIL_pb2
+    ops = [op for op in block.operations if op.type == "constexpr_blockwise_shift_scale"]
+    storage = [op.inputs["data"].arguments[0].value.type.tensorType.dataType for op in ops]
+    assert storage == [types.INT8, types.INT4 if precision == "mixed" else types.INT8]
+    if precision == "mixed":
+        assert ops[1].inputs["offset"].arguments[0].value.immediateValue.tensor.bytes.values == bytes(17)
+
+
+def test_compressed_binary_prediction():
+    logit = torch.tensor([[6.0]])
+    with pytest.raises(RuntimeError, match="verification"):
+        _check_prediction(-logit, logit, "Core ML", 0, compressed=True)

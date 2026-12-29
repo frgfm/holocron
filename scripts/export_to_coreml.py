@@ -25,11 +25,10 @@ def main(args):
     export_coreml(
         model, images, args.path, verify=not args.unverified, precision=args.precision, compute_units=args.compute_units
     )
-    status = (
-        f"Core ML {args.compute_units} predictions match PyTorch on three inputs ({args.precision} checks)"
-        if not args.unverified
-        else "Core ML inference NOT checked"
-    )
+    status = "Core ML inference NOT checked"
+    if not args.unverified:
+        check = "probability checks passed" if args.precision in {"int8", "mixed"} else "predictions match PyTorch"
+        status = f"Core ML {args.compute_units} {check} on three inputs ({args.precision})"
     print(f"Exported {args.path}; {status}.")
 
 
@@ -41,7 +40,12 @@ if __name__ == "__main__":
     parser.add_argument("--height", type=int, default=224, help="Fixed input height")
     parser.add_argument("--width", type=int, default=224, help="Fixed input width")
     parser.add_argument("--path", default="model.mlpackage", help="New output package path")
-    parser.add_argument("--precision", choices=("fp32", "fp16"), default="fp32", help="Core ML computation precision")
+    parser.add_argument(
+        "--precision",
+        choices=("fp32", "fp16", "int8", "mixed"),
+        default="fp32",
+        help="Compute precision or int8/mixed weight storage with FP16 compute",
+    )
     parser.add_argument(
         "--compute-units",
         choices=("cpu_only", "cpu_and_gpu", "cpu_and_ne", "all"),
