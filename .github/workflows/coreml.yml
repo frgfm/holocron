@@ -3,36 +3,27 @@ name: coreml
 on:
   pull_request:
     branches: main
+    # Only what the exports and the iPhone apps run: the package workflow tests everything else on Linux
     paths:
       - '.github/workflows/coreml.yml'
       - '.github/actions/setup-python-uv/**'
-      - '.github/workflows/package.yml'
-      - 'holocron/**'
+      - 'holocron/models/**'
+      - '!holocron/models/detection/**'
+      - '!holocron/models/segmentation/**'
+      - 'holocron/nn/**'
       - 'apps/ios/**'
       - 'apps/shared/**'
       - 'references/recognition/**.py'
-      - 'synthetic/**'
+      - 'synthetic/**.py'
+      - 'synthetic/renderers/**'
       - 'scripts/export_to_coreml.py'
-      - 'scripts/export_to_onnx.py'
-      - 'tests/**'
+      - 'tests/test_models_coreml.py'
+      - 'tests/test_ocr_coreml.py'
+      - 'tests/ocr_coreml.swift'
       - 'pyproject.toml'
       - 'uv.lock'
-  push:
-    branches: main
-    paths:
-      - '.github/workflows/coreml.yml'
-      - '.github/actions/setup-python-uv/**'
-      - '.github/workflows/package.yml'
-      - 'holocron/**'
-      - 'apps/ios/**'
-      - 'apps/shared/**'
-      - 'references/recognition/**.py'
-      - 'synthetic/**'
-      - 'scripts/export_to_coreml.py'
-      - 'scripts/export_to_onnx.py'
-      - 'tests/**'
-      - 'pyproject.toml'
-      - 'uv.lock'
+  schedule:
+    - cron: '0 7 * * 1'
 
 permissions:
   contents: read
@@ -47,6 +38,8 @@ env:
 
 jobs:
   predict:
+    # Dependabot's "quality" group only bumps linters. Commits pushed by someone else still run.
+    if: github.actor != 'dependabot[bot]' || !contains(github.head_ref, '/quality-')
     runs-on: macos-15
     timeout-minutes: 20
     steps:
