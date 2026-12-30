@@ -61,7 +61,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        # macOS runners are scarce: pull requests already use one in coreml.yml
+        os: ${{ fromJSON(github.event_name == 'schedule' && '["ubuntu-latest", "windows-latest", "macos-latest"]' || '["ubuntu-latest", "windows-latest"]') }}
         python: ['3.11', '3.14']
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -91,9 +92,10 @@ jobs:
       - name: Run tests
         env:
           UV_TORCH_BACKEND: cpu
+          OMP_NUM_THREADS: "1"
         run: |
-          UV_TORCH_BACKEND='cpu' make install-test
-          UV_TORCH_BACKEND='cpu' make test
+          make install-test
+          make test PYTEST_ARGS="-n 4 --dist worksteal"
       - uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7
         with:
           token: ${{ secrets.CODECOV_TOKEN }}

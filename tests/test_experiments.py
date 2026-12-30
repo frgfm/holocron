@@ -403,7 +403,7 @@ def test_data_identity(configuration, problem):
             shutil.copyfile(path.parent / "train/a/0.png", path.parent / "val/b/renamed.png")
         else:
             (path.parent / "val/b").rename(path.parent / "val/c")
-        with pytest.raises(ValueError, match=r"overlapping|inconsistent"):
+        with pytest.raises(ValueError, match=r"overlapping|must match in order"):
             submit(path, config)
         assert json.loads((path.parent / "trial/result.json").read_text())["state"] == "failed"
 

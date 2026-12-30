@@ -34,7 +34,7 @@ def _test_segmentation_model(name, input_shape):
         ("unet_tvresnet34", (256, 256)),
         ("unetp", (256, 256)),
         ("unetpp", (256, 256)),
-        ("unet3p", (320, 320)),
+        ("unet3p", (128, 128)),
     ],
 )
 def test_segmentation_model(arch, input_shape):

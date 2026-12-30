@@ -38,6 +38,18 @@ help: ## Show this help message
 venv:
 	uv venv --python 3.11
 
+# uv sync ignores UV_TORCH_BACKEND and would download the CUDA wheels on Linux
+ifeq (${UV_TORCH_BACKEND},cpu)
+define sync
+	uv export -q --locked --no-hashes $(1) -o ${PYTHON_REQ_FILE}
+	grep -vE '^(cuda|nvidia|triton)' ${PYTHON_REQ_FILE} | uv pip sync -
+endef
+else
+define sync
+	uv sync --locked $(1)
+endef
+endif
+
 install: ${PY_DIR} ${PYPROJECT_FILE} ## Install the core library
 	uv sync --locked --no-dev
 
@@ -51,7 +63,7 @@ set-version: ${GLOBAL_PYPROJECT} ${BACKEND_PYPROJECT} ## Set the version in the 
 
 
 install-quality: ${PY_DIR} ${PYPROJECT_FILE} ## Install with quality dependencies
-	uv sync --locked --extra quality
+	$(call sync,--extra quality)
 
 lint-check: ${PYPROJECT_FILE} ## Check code formatting and linting
 	uv run --no-sync ruff check . --config ${PYPROJECT_FILE}
@@ -96,17 +108,17 @@ publish: ${PY_DIR} ## Publish the package to PyPI
 ########################################################
 
 install-test: ${PY_DIR} ${PYPROJECT_FILE} ## Install with test dependencies
-	uv sync --locked --group ocr --group ocr-symbols --extra test
+	$(call sync,--group ocr --group ocr-symbols --extra test)
 
 test: ${PYPROJECT_FILE} ## Run the tests
-	uv run --no-sync pytest --cov-report xml
+	uv run --no-sync pytest --cov-report xml ${PYTEST_ARGS}
 
 ########################################################
 # Scripts
 ########################################################
 
 install-scripts: ${PY_DIR} ${PYPROJECT_FILE} ## Install with test dependencies
-	uv sync --locked --extra scripts
+	$(call sync,--extra scripts)
 
 bench-latency: ${PYPROJECT_FILE} ${LATENCY_SCRIPT} ## Measure model inference latency, throughput, and peak RSS
 	uv run --no-sync python ${LATENCY_SCRIPT} ${LATENCY_ARCH} ${LATENCY_ARGS}
