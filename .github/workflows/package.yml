@@ -89,6 +89,8 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-python-uv
+        with:
+          cache-renderer: 'true'
       - name: Run tests
         env:
           UV_TORCH_BACKEND: cpu

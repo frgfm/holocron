@@ -11,6 +11,9 @@ inputs:
   activate-environment:
     description: Activate a project virtual environment
     default: 'true'
+  cache-renderer:
+    description: Cache the compiled dependencies of the Rust text renderer, for jobs that install it
+    default: 'false'
 
 runs:
   using: composite
@@ -23,3 +26,13 @@ runs:
       with:
         version: '0.13.4'
         activate-environment: ${{ inputs.activate-environment }}
+    - if: inputs.cache-renderer == 'true'
+      id: rust
+      shell: bash
+      run: echo "version=$(rustc --version | cut -d' ' -f2)" >> "$GITHUB_OUTPUT"
+    # Cargo still recompiles the renderer itself: a checkout makes its sources newer than the cache
+    - if: inputs.cache-renderer == 'true'
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+      with:
+        path: synthetic/renderers/rust/target
+        key: renderer-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.version }}-${{ hashFiles('synthetic/renderers/rust/Cargo.*') }}
