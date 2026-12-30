@@ -19,7 +19,7 @@ struct Receipt: Equatable {
     ]
     private static let calendarDate = #/(?:^|[^\d])([0-9O]{4}[.\/-][0-9O]{1,2}[.\/-][0-9O]{1,2}|[0-9O]{1,2}(?:[.\/-][0-9O]{1,2}[.\/-]|[.\/ -][A-ZÉÛ]{3}[.\/ -])(?:[0-9O]{4}|[0-9O]{2}))(?!\d)/#
     private static let exclude = #/(?:SUB|SOUS)(?:TOT|\b)|\b(?:ITEMS?|SB\.?) TOTAL|\b(?:EXC|EXCL|EXCLUDING|HT|CHANGE)\b|SAVING|PROMO|DISCOUNT|REMISE|(?:GST|TAX|TVA|VAT) (?:PAYABLE|TOTAL)|(?:TOTAL|NETT?) (?:TAX|TVA|GST|ITEM|QTY)|TAXABLE|INCLUDED IN TOTAL|TOTAL \S{1,4} SUP+L|^\(TOTAL INCLUDED/#
-    private static let payable = #/^PAYABLE\b(?!.*%)|GR *AND TOTAL|(?:NET *|\b)[ÀA] *PAYER|AMOUNT (?:DUE|PAYABLE|TO BE PAID)|TOTAL (?:AFTER|DUE|PAYABLE|TTC)|BALANCE DUE|MONTANT (?:[ÀA]\b|TTC)/#
+    private static let payable = #/^PAYABLE\b(?!.*%)|GR *AND TOTAL|(?:NET *|\b)[ÀA] *PAYER|AMOUNT (?:DUE|PAYABLE|TO BE PAID)|TOTAL (?:DUE|PAYABLE|TTC)|BALANCE DUE|MONTANT (?:[ÀA]\b|TTC)/#
     private static let total = #/\b(?:[TI][O0][TF][ A-Z]?[AE][LI1]|TOTL|TOTA L)\b/#
     private static let payment = #/^(?:(?:TOTAL )?(?:CASH|TENDERED|PAID|ESP[ÈE]CES)|CHANGE|RENDU|CARTE|CARD|VISA|MASTERCARD|TAX CODE|(?:GST|VAT|TAX) SUMMARY)\b/#
     private static let price = #/(?:^|[^\d.,A-Z/]|\b[A-Z]{2,3}(?!O))([-−]?(?:[0-9O]{1,3}(?:[ ,.'’][0-9O]{3})+|[0-9O]+)[.,] ?[0-9O]{2})(?!\d|[.,]\d|\s*%)/#

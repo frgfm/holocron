@@ -574,6 +574,9 @@ def _runtime():
 class CompactOCR:
     """Read printed pages with ONNX Runtime and no training dependencies."""
 
+    _thermal = True
+    _thermal_ink = 255 - np.rint(255 * (np.arange(256) / 255) ** 0.82).astype(np.uint8)
+
     def __init__(self, directory, *, scan=False, threads=1, receipt=False, field=False):
         ort = _runtime()
         directory = Path(directory)
@@ -656,8 +659,8 @@ class CompactOCR:
                     pixels = pixels.copy()
                     pixels[: rules[rules < edge].max(initial=-1) + 1] = paper
                     pixels[rules[rules >= h - edge].min(initial=h) :] = paper
-            if self.receipt:
-                return 255 - np.rint(255 * ((paper - pixels) / span) ** 0.82).astype(np.uint8)
+            if self.receipt and self._thermal:
+                return self._thermal_ink[255 * (paper - pixels).astype(np.uint16) // span]
             return pixels
 
         crops = [
@@ -672,6 +675,8 @@ class CompactOCR:
         gain = (0.6 if self.receipt else 0.48) if printed else self.receipt
         profile = [gain, 0 if plate else level, plate] if version == 6 else [self.receipt]
         options = {"profile": np.float32(profile)} if version >= 5 else {}
+        bonus = 0.8 if printed and self.receipt and self._thermal else 1.8 if field == 4 and not self.field else 0
+        space = alphabet.index(" ") + 1 if bonus and " " in alphabet else 0
         order = sorted(range(len(crops)), key=lambda i: crops[i].shape[1])
         texts = [("", 0.0)] * len(crops)
         for start in range(0, len(order), batch_size):
@@ -685,9 +690,8 @@ class CompactOCR:
             images += 1
             (logp,) = self._run("reader", images=images, lengths=lengths, **options)
             indices = logp.argmax(-1)
-            if ((field == 4 and not self.field) or (printed and self.receipt)) and " " in alphabet:
-                space = alphabet.index(" ") + 1
-                indices[logp[..., space] + (0.8 if printed else 1.8) > logp.max(-1)] = space
+            if space:
+                indices[logp[..., space] + bonus > logp.max(-1)] = space
             emitted = indices != 0
             emitted[1:] &= indices[1:] != indices[:-1]
             for j, (i, n) in enumerate(zip(ids, lengths, strict=True)):
@@ -916,14 +920,20 @@ class CompactOCR:
             if crop.height >= crop.width:
                 page = crop
                 thumb = page.convert("L").resize((128, 128), Image.Resampling.LANCZOS)
-        aspect = np.log(np.array([page.height / page.width], dtype=np.float32))
-        if (
-            not self.receipt
-            and self._run("router", images=np.asarray(thumb, np.float32)[None, None] / 255, aspect=aspect)[0][0] <= 0
-        ):
-            return self._read_page(image)
+        gray = np.asarray(thumb, np.float32)
+        paper = np.percentile(gray, 50, method="inverted_cdf")
+        if not self.receipt:
+            aspect = np.log(np.float32(page.height / page.width))
+            score = self._run("router", images=gray[None, None] / 255, aspect=np.array([aspect]))[0][0]
+            if not (
+                score > 0
+                or (aspect > 0.48 and score > -3)
+                or (aspect > 0.25 and score > -1 and paper < 235 and (gray < paper - 10).mean() < 0.4)
+            ):
+                return self._read_page(image)
         reader = copy(self)  # Share weights but never leak the mode into the next call.
         reader.receipt = True
+        reader._thermal = paper >= 240 or page.height >= 2 * page.width
         lines, codes = reader._read_page(page)
         if page is not image:
             lines = _mapped(lines, image.size, np.array([[1, 0, x], [0, 1, y]]), codes)

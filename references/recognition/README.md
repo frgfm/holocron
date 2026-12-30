@@ -72,7 +72,7 @@ Training uses AdamW, cosine decay, gradient clipping and greedy CTC decoding. CU
 
 `history.json` records loss, validation CER, exact matches, timing, precision, arguments, font checksums and runtime versions. A fixed degraded set of training families (seed plus 100000) selects `best.pth`. `last.pth` stores the latest epoch. CUDA kernels can vary slightly across runs. Evaluation uses a separate seed and reports clean and degraded results by font split. CER and WER divide total edits by reference characters or words. Exact match counts correct strings. Page CER includes newlines.
 
-To resume, repeat the configuration with `--resume checkpoints/ocr/transfer/last.pth`. Keep the total epoch count unchanged. This restores AdamW, the schedule, FP16 loss scale, history and PyTorch random state. Different training settings or font checksums fail validation. Changing devices can change results. Use `--init` to start another phase with a different budget or line length.
+To resume, repeat the configuration and epoch count with `--resume checkpoints/ocr/transfer/last.pth`. For checkpoints that predate mixed precision, pass `--no-amp` on CUDA. Resume restores AdamW, the schedule, FP16 loss scale, history and PyTorch random state. Changed settings or fonts fail validation. Changing devices can change results. Use `--init` for a new training phase.
 
 ## Longer-line curriculum and normalization
 

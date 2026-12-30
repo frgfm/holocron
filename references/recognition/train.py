@@ -144,7 +144,7 @@ def main(args):
     if args.resume is not None:
         last = torch.load(args.resume, map_location="cpu", weights_only=True)
         ignored = {"output_dir", "resume", "init", "workers", "threads", "device", "stop_after_epochs"}
-        previous = {"deskew": False, "amp": args.amp, **last["configuration"]}
+        previous = {"deskew": False, "amp": args.amp and not cuda, **last["configuration"]}
         if (
             any(previous.get(k) != v for k, v in configuration.items() if k not in ignored)
             or last["fonts"] != fonts

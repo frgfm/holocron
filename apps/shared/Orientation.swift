@@ -444,12 +444,19 @@ extension OCR {
             var letters = line.letters[...]
             for (j, w) in line.words.enumerated() {
                 // Count agreement across cases. Keep the winning crop's spelling.
-                let key = glyphs ? w.text.lowercased() : w.text
+                var key = glyphs ? w.text.lowercased() : w.text
+                var score = line.confidence
+                if weights == nil {
+                    // Older and freshly trained sign checkpoints have no calibrated votes.
+                    key = w.text.lowercased().filter { $0.isLetter || $0.isNumber }
+                    let n = key.count
+                    guard n >= 3 || (n == 2 && score > 0.69) else { continue }
+                    score += 0.04 * Float(n == 2 ? 1 : min(n, 10)) + (key.allSatisfy(\.isNumber) ? 0.08 : 0)
+                } else if let correction {
+                    score += correction / sqrt(Float(max(1, w.text.count)))
+                }
                 let box = w.box.applying(line.transform)
                 if line.confidence > 0.61 { votes[key, default: []].append((box, line.proposal)) }
-                // Estimate uncertainty from the amount of visual evidence, independent of spelling.
-                let adjustment = (correction ?? 0) / sqrt(Float(max(1, w.text.count)))
-                var score = line.confidence + adjustment
                 // Reuse the two agreement weights for weak strokes and clipped ends.
                 if glyphs, let weights {
                     let part = letters.prefix(w.text.count)

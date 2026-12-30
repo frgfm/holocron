@@ -138,15 +138,18 @@ def test_automatic_receipt_restores_coordinates_and_resets():
             return [[0.5 - inputs["images"].min()]]
 
         def _read_page(self, image):
-            assert image.size == ((47, 72) if self.receipt else (128, 128))
+            slip = (47, 72) if self._thermal else (100, 170)
+            assert image.size == (slip if self.receipt else (128, 128))
             return [Line(str(self.receipt), (3, 3, 9, 9), "body")], [{"quad": [[3, 3], [9, 3], [9, 9], [3, 9]]}]
 
     reader = Reader()
     image = Image.new("L", (128, 128), 255)
-    ImageDraw.Draw(image).rectangle((40, 30, 80, 95), fill=0)
+    ImageDraw.Draw(image).rectangle((40, 30, 80, 95), outline=0)
     (line,), (code,) = reader.read_with_codes(image)
     assert line.text == "True"
     assert line.box == code["box"] == (40, 30, 46, 36)
+    reader._run = lambda *_a, **_kw: [[-2]]
+    assert reader(Image.new("L", (100, 170), 200))[0].text == "True"
     assert reader(Image.new("L", image.size, 255))[0].text == "False"
     reader.field = True
     assert reader(image)[0].text == "False"

@@ -121,7 +121,8 @@ def calibration(model, momentum=None):
             layer.momentum = previous
 
 
-def cosine(optimizer, steps, *, warmup=False):
+def optimize(model, loss_fn, lr, steps, stage, *, warmup=False, update_stats=True, groups=None, amp=True):
+    update = TrainingStep(model, lr, amp=amp, groups=groups)
     ramp = min(250, steps // 10) if warmup else 0
 
     def rate(step):
@@ -130,12 +131,7 @@ def cosine(optimizer, steps, *, warmup=False):
         progress = (step - ramp) / (steps - ramp)
         return 0.55 + 0.45 * math.cos(math.pi * progress)
 
-    return torch.optim.lr_scheduler.LambdaLR(optimizer, rate)
-
-
-def optimize(model, loss_fn, lr, steps, stage, *, warmup=False, update_stats=True, groups=None, amp=True):
-    update = TrainingStep(model, lr, amp=amp, groups=groups)
-    schedule = cosine(update.optimizer, steps, warmup=warmup)
+    schedule = torch.optim.lr_scheduler.LambdaLR(update.optimizer, rate)
     model.train(update_stats)
     # Average the joint fit during the final quarter. Keep the latest normalization buffers.
     average = torch.optim.swa_utils.AveragedModel(model) if stage == "joint" and steps >= 40 else None

@@ -1850,7 +1850,7 @@ struct OCR {
             }
             if inverted {
                 let turn = CGAffineTransform(a: -1, b: 0, c: 0, d: -1, tx: 2 * box.midX, ty: 2 * box.midY)
-                return ink.fit(local: box, frame: tight.applying(turn), transform: turn, flip: 3)
+                return ink.fit(local: box, frame: tight.applying(turn), transform: turn, flip: 3, occupancy: scale)
             }
             return ink.fit(local: box, frame: tight, transform: .identity, occupancy: scale)
         }

@@ -32,3 +32,7 @@ for model in "$src"/*.mlpackage; do
 done
 cp "$src/ocr.json" "$1/"
 rm -f "$1/street.words"
+# Incremental builds can switch from the iOS 18 export to the CPU export.
+for name in camera paper; do
+    if [ ! -d "$src/$name.mlpackage" ] && [ -d "$1/$name.mlmodelc" ]; then rm -r "$1/$name.mlmodelc"; fi
+done

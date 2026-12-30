@@ -360,7 +360,7 @@ def _check_signs(checkpoint, folder, args):
 
     with pytest.raises(ValueError, match="joint-weight"):
         train(checkpoint, folder, "--field-steps=7", "--joint-weight=0.2")
-    scene = train(checkpoint, folder, "--field-steps=7")
+    scene = train(checkpoint, folder, "--field-steps=40")  # Include joint weight averaging.
     cpu = _check_export(scene, folder, folder / "onnx")
     assert cpu.metadata["signs"]
     assert scene.metadata["history"][-1]["stage"] == "joint"
@@ -373,7 +373,7 @@ def _check_signs(checkpoint, folder, args):
     assert adapted.metadata["parameters"] == scene.metadata["parameters"]
     optical = train(folder / "keys/ocr.pth", folder / "optical", "--field-steps=5", "--detector-steps=0")
     assert optical.metadata["keys"]
-    torch.testing.assert_close(optical.detector.state_dict(), keys.detector.state_dict(), rtol=0, atol=0)
+    assert not _changed(optical.detector, keys.detector)
     assert _changed(optical.reader, keys.reader) == {f"adjust.{i}.field" for i in range(5)}
     np.testing.assert_array_equal(keys._run("reader", **x), scene._run("reader", **x))
     np.testing.assert_allclose(scene._run("reader", **x), cpu._run("reader", **x), atol=1e-4)

@@ -239,9 +239,9 @@ signs=(python -m references.recognition.train_mixed \
 
 The second run freezes the reader and refits reading order on `labels` and `dispatch`. Set `--detector-steps 0` for crop correction alone. Omit both `--field-steps` and `--refine-steps` to tune only the oriented detector on shifted and rescaled signs.
 
-[Export](../../apps/ios/README.md#export-another-checkpoint) with `--ios18` for accelerated detection. Swift uses `sign_votes` to score agreement across crops and detections without a word list. An optional third coefficient adjusts for length. Check exact IDs as well as street recall.
+[Export](../../apps/ios/README.md#export-another-checkpoint) with `--ios18` for accelerated detection. Swift ranks signs by crop agreement, letter confidence and length. Build 689 fits three `sign_votes` weights with L-BFGS on 22,099 synthetic candidate lists. See `list_selection` for coefficients and results on 3,477 held-out lists.
 
-A full joint fit resets the key profile and calibration. On a sign checkpoint, `--joint-weight 0.2` keeps 20% of the update and preserves calibration. Use `--detector-steps 0 --field-steps 2000` to tune only 304 visual offsets.
+A full joint fit resets the key profile and falls back to default voting. To preserve calibration, start from build 689 with `--joint-weight 0.2` to retain 20% of the update or `--detector-steps 0 --field-steps 2000` to tune only 304 visual offsets.
 
 ### Isolated characters
 

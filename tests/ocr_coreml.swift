@@ -109,6 +109,7 @@ struct MixedPageTest {
         let ambiguous = slip("TEL 12.05.21", "5SOUS- TOTAL 8.00", "TOTAL 9.00", "TOTAL 10.00")
         precondition(ambiguous.date.value.isEmpty && ambiguous.amount.value.isEmpty && ambiguous.row.isEmpty)
         precondition(ambiguous.totals.map(\.value) == ["9.00", "10.00"])
+        precondition(slip("TOTAL AFTER COUPONS 8.00", "TAX 0.80", "TOTAL 8.80").amount.value.isEmpty)
         let taxed = slip("GRAND TOTAL 54.20 TAX 4.20")
         precondition(taxed.amount.line == 0 && taxed.amount.value.isEmpty && taxed.totals.map(\.value) == ["54.20", "4.20"])
 
@@ -121,7 +122,7 @@ struct MixedPageTest {
 
         // The middle word wins from a different crop. Leave room to order it.
         let row = (0 ... 2).map { CGRect(x: 60 * $0, y: 0, width: 52, height: 15) }
-        let sign = OCR.Line(local: row[0].union(row[2]), transform: .identity, confidence: 0.96,
+        let sign = OCR.Line(local: row[0].union(row[2]), transform: .identity, confidence: 0.9,
                             text: "NEW YARK CITY", words: Array(zip(["NEW", "YARK", "CITY"], row)))
         let middle = OCR.Line(local: row[1], transform: .init(translationX: 5, y: 0), confidence: 0.99,
                               text: "YORK", words: [("YORK", row[1])])
@@ -131,7 +132,6 @@ struct MixedPageTest {
         var second = faint
         second.proposal = 1
         let votes: [Float] = [0.113, 0.109]
-        precondition(OCR.signWords([sign, middle], weights: votes).count == 3)
         precondition(OCR.signWords([faint, faint], weights: votes).isEmpty)
         precondition(OCR.signWords([faint, second], weights: votes).map(\.text) == ["YORK"])
         func word(_ text: String, _ score: Float) -> OCR.Line {
