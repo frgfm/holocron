@@ -114,10 +114,10 @@ def _test_classification_model(name, num_classes, pretrained):
 @pytest.mark.parametrize("factory", [classification.repvgg_a0, classification.mobileone_s0])
 def test_reparametrize(factory):
     torch.manual_seed(0)
-    model = factory()
+    model = factory().double()
     with pytest.raises(ValueError, match="eval"):
         model.reparametrize()
-    x = torch.rand(1, 3, 32, 32)
+    x = torch.rand(1, 3, 32, 32, dtype=torch.float64)
     with torch.no_grad():
         expected = model.eval()(x)
         model.reparametrize()

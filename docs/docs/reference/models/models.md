@@ -33,7 +33,7 @@ Some detection and segmentation factories load pretrained backbones by default.
 Benchmark every public model factory plus `CharacterClassifier` and `CTCRecognizer`:
 
 ```bash
-UV_TORCH_BACKEND=cpu uv sync --locked --extra scripts
+UV_TORCH_BACKEND=cpu make install-scripts
 uv run --no-sync python scripts/eval_latency.py all --output /tmp/holocron-inference.json
 ```
 

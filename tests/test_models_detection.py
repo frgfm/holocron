@@ -71,7 +71,7 @@ def _test_detection_model(name, input_size):
     [
         ("yolov1", (448, 448)),
         ("yolov2", (416, 416)),
-        ("yolov4", (608, 608)),
+        ("yolov4", (320, 320)),
     ],
 )
 def test_detection_model(arch, input_shape):
