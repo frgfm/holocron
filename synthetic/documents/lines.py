@@ -9,6 +9,7 @@ import hashlib
 import string
 from collections import defaultdict
 from contextlib import suppress
+from itertools import islice
 
 import holocron_print as native
 import numpy as np
@@ -17,14 +18,14 @@ from PIL import Image, ImageDraw
 
 from references.recognition.data import collate_lines, required_frames
 from references.recognition.documents import DOCUMENT_ALPHABET
-from references.recognition.orientation import axes, rectified_strip
+from references.recognition.orientation import axes, rectified_strips
 from references.recognition.runtime import fit, ink, sign_ink
 from synthetic.imaging import jpeg, resize, warp
 
-from .layout import _amount, _paragraph
+from .layout import TYPE_FONTS, _amount, _paragraph
 from .raster import native_strips
 from .receipts import receipt_text, register_field, thermal
-from .scenes import identifier, sign_word
+from .scenes import identifier, sign_pair
 
 # The extra historical and scientific characters also occur in SYNTH-OCR.
 PRINT = DOCUMENT_ALPHABET + r"\^{}~`•±×©áíóúÁÍÓÚñÑß‘§†¥"  # noqa: RUF001
@@ -58,7 +59,7 @@ def strip_tensor(a, rng=None, strength=1.0, text="", edges=None, *, worn=False, 
     """
     shift, slope, margin = 0.0, 0.0, 4
     if rng:
-        scale, occupancy = rng.uniform(0.82, 1.15), rng.uniform(0.69, 0.93)
+        scale, occupancy = scale * rng.uniform(0.82, 1.15), rng.uniform(0.69, 0.93)
         shift, margin = rng.uniform(-1.6, 1.6), rng.randint(2, 8)
         if worn and rng.random() < 0.2:
             scale, occupancy = rng.uniform(0.58, 1.15), rng.uniform(0.48, 0.79)
@@ -94,7 +95,7 @@ def strip_tensor(a, rng=None, strength=1.0, text="", edges=None, *, worn=False, 
         centers = (
             np.rint(((stops[1:] + stops[:-1]) * sx / 2 + margin - 0.5) / 4).astype(int).clip(0, a.shape[1] // 4 - 1)
         )
-    return torch.from_numpy(a.astype(np.float32)).unsqueeze(0).mul_(-1 / 127.5).add_(1), centers
+    return torch.from_numpy(1 - a[None].astype(np.float32) * (1 / 127.5)), centers
 
 
 def _text(rng, n, prose, fine=False):
@@ -149,12 +150,13 @@ def key_crops(corpus, rng):
                     yield mask, text
 
 
-def _crops(pages):
+def _crops(pages, propose=None):
     groups = defaultdict(list)
     prose = []
     alphabet, printable = set(ALPHABET), set(PRINT)
     for page in pages:
         gray = np.asarray(page.image if page.image.mode == "L" else page.image.convert("L"))
+        quads, texts = [], []
         for line, points in zip(page.lines, page.quads, strict=True):
             text = line.text.strip()
             if not text or len(text) > 112 or not (chars := set(text)).issubset(alphabet):
@@ -167,11 +169,38 @@ def _crops(pages):
                 quad = quad.copy()
                 dx, dy = quad[3] - quad[0]
                 quad[1:3] += np.array([dy, -dx]) * 0.32
-            a = ink(rectified_strip(gray, quad))
+            quads.append(quad)
+            texts.append(text)
+        if propose and quads:
+            quads = _boundaries(quads, propose(gray, page.layout in {"receipt", "register"}))
+        for text, raw in zip(texts, rectified_strips(gray, quads), strict=True):
+            a = ink(raw)
             h, w = a.shape
             if h and 2 <= w < 82 * h:
                 groups[round(w / h / 7)].append((a, text))
     return list(groups.values()), prose
+
+
+def _boundaries(quads, boxes):
+    # Keep the original label only when the detector sees one unambiguous line.
+    # Work in blocks to bound memory on dense ledgers.
+    if not boxes:
+        return quads
+    result = np.array(quads, dtype=np.float32, copy=True)
+    lo, hi = result.min(1), result.max(1)
+    pad = (hi[:, 1] - lo[:, 1]) * 0.12
+    for start in range(0, len(boxes), 64):
+        pred = np.asarray(boxes[start : start + 64])
+        a, b = pred[:, None, :2], pred[:, None, 2:]
+        overlap = (np.minimum(hi, b) - np.maximum(lo, a)).clip(min=0).prod(2)
+        coverage = overlap / np.maximum(1, (hi - lo).prod(1))
+        pure = overlap / np.maximum(1, (b - a).prod(2))
+        # A long line can lose several letters even when most of its area remains.
+        ends = (a[..., 0] <= lo[:, 0] + pad) & (b[..., 0] >= hi[:, 0] - pad)
+        i = np.flatnonzero((ends & (coverage > 0.8) & (pure > 0.5)).any(1) & ((coverage > 0.1).sum(1) == 1))
+        j = coverage[i].argmax(1)
+        result[j] = pred[i][:, [0, 1, 2, 1, 2, 3, 0, 3]].reshape(-1, 4, 2)
+    return result
 
 
 def _till(fonts, mono, rng, *, register=False):
@@ -231,13 +260,62 @@ def _fine_strip(a, edges, text, rng, typed):
     return strip_tensor(a, rng if rng.random() < 0.85 else None, 1.0, text, edges, worn=typed or rng.random() < 0.24)
 
 
-def batches(corpus, fonts, rng, codec, steps, *, stage="reader"):
+def resolution(step, steps):
+    # Keep at least 60% of updates at full resolution, including the last step of short runs.
+    return 0.75 if step < steps // 5 else 0.875 if step < 2 * steps // 5 else 1.0
+
+
+def _printed(a, text, rng, till):
+    # Quantize the print grid first. A scanner samples the already damaged ink.
+    h, w = a.shape
+    if till:
+        rows = rng.randint(11, 24)
+        cols = max(4 * len(text), round(w * rows / h * rng.uniform(0.6, 1.05)))
+        a = thermal(resize(a, (cols, rows), threads=1), rng)
+        pitch = rng.uniform(1, 2)
+        image = Image.fromarray(a).resize((round(cols * pitch), round(rows * pitch)), Image.Resampling.NEAREST)
+        a = _blur(np.asarray(image), pitch * rng.uniform(0.3, 0.7))
+    else:
+        a = _blur(a, rng.uniform(0.2, 0.75))
+        noise = np.random.default_rng(rng.getrandbits(64))
+        cutoff = rng.randint(68, 155)
+        a = (a > noise.integers(cutoff - 30, cutoff + 31, a.shape, dtype=np.uint8)).astype(np.uint8) * 255
+        if rng.random() < 0.24:
+            a = np.pad(a, ((0, rng.randint(1, 6)), (0, 0)))
+            a[-rng.randint(1, 3) :] = rng.randrange(142, 256)
+        rows = rng.randint(8, 15)
+        cols = max(4 * len(text), round(w * rows / h * rng.uniform(0.86, 1.2)))
+        a = np.asarray(Image.fromarray(a).resize((cols, round(len(a) * rows / h)), Image.Resampling.BICUBIC))
+    return strip_tensor(ink(255 - a, scan=True), rng if rng.random() < 0.35 else None, 0.34, text)[0]
+
+
+def _press(fonts, typed, prose, rng):
+    till = rng.random() < 0.5
+    length = rng.randint(6, 32)
+    for _ in range(4):
+        size = rng.randint(21, 38)
+        weight = rng.randint(250 if till else 350, 540)
+        face = rng.choice(typed if typed and not till and rng.random() < 0.7 else fonts)
+        texts = [
+            receipt_text(rng, rng.randrange(12))
+            if till and rng.random() < 0.35
+            else _text(rng, rng.randint(length // 2, length), prose, True)
+            for _ in range(8)
+        ]
+        if rng.random() < (0.7 if till else 0.4):
+            texts = [t.upper() for t in texts]
+        tracking = rng.uniform(0, 0.08 if till else 0.04) * size
+        for ((w, h), data, _), t in zip(native_strips(face, size, weight, tracking, texts), texts, strict=True):
+            yield _printed(np.frombuffer(data, np.uint8).reshape(h, w), t, rng, till), t
+
+
+def batches(corpus, fonts, rng, codec, steps, *, stage="reader", progressive=True, propose=None):
     """Mix realigned page crops with live, width-bucketed Rust renders.
 
     Yields:
         images, frame lengths, labels and optional frame targets
     """
-    worn, receipts, fine = stage != "reader", stage in {"receipts", "register"}, stage == "print_tuning"
+    worn, receipts, fine = stage != "reader", stage in {"receipts", "register"}, stage in {"print_tuning", "fine_print"}
     historic = []
     for face in fonts if worn else ():
         # Only some fonts can render a long s.
@@ -247,24 +325,31 @@ def batches(corpus, fonts, rng, codec, steps, *, stage="reader"):
     windows = corpus.windows(rng)
     if receipts or fine:
         _, mono = field_fonts(corpus, fonts)
+    if stage == "fine_print":
+        faces = zip(fonts, corpus.recipe["fonts"], strict=True)
+        typefaces = [f for f, r in faces if r["family"] in TYPE_FONTS]
     for step in range(steps):
         if step % 128 == 0:
-            groups, prose = _crops(next(windows))
+            groups, prose = _crops(next(windows), propose if step % 256 == 0 else None)
         # Bound the introductory curriculum even when scaling to millions of lines.
         fraction = 1.0 if worn else min(1.0, step / min(steps, 10000))
         strength = min(1.0, 0.12 + fraction * 5)
+        # Preserve the reader's 32 rows and scale ink and frame targets together.
+        scale = resolution(step, steps) if progressive and not worn else 1.0
         samples = []
         hints = []
         # Mix live fields with crops that have already passed through a camera simulation.
         crop_rate = 0.78 if receipts else 0.2 if fraction < 0.45 else 0.36
-        if receipts and step % 5:
+        if stage == "fine_print" and (step % 5 != 4 or not groups):
+            samples = list(_press(fonts, typefaces, prose, rng))
+        elif receipts and step % 5:
             samples, hints = zip(*_till(fonts, mono, rng, register=stage == "register"), strict=True)
         elif groups and fraction > 0.12 and rng.random() < crop_rate:
             group = rng.choices(groups, weights=list(map(len, groups)))[0]
             for a, text in rng.choices(group, k=32):
                 augment = rng if not (fine or receipts) or rng.random() < (0.45 if receipts else 0.72) else None
                 weathered = rng.random() < 0.30 if fine else worn
-                samples.append((strip_tensor(a, augment, strength, text, worn=weathered)[0], text))
+                samples.append((strip_tensor(a, augment, strength, text, worn=weathered, scale=scale)[0], text))
         else:
             n = (
                 rng.randint(3, rng.choice((20, 42, 58, 68)))
@@ -294,7 +379,7 @@ def batches(corpus, fonts, rng, codec, steps, *, stage="reader"):
                     if fine:
                         pixels, centers = _fine_strip(a, edges, text, rng, typed)
                     else:
-                        pixels, centers = strip_tensor(a, rng, strength, text, edges, worn=worn)
+                        pixels, centers = strip_tensor(a, rng, strength, text, edges, worn=worn, scale=scale)
                     samples.append((pixels, text))
                     hints.append(centers)
         images, lengths, labels = collate_lines(samples, multiple=128)
@@ -314,7 +399,7 @@ def field_fonts(corpus, fonts):
     return sans, mono
 
 
-def _sign_strip(data, text, rng):
+def _sign_strip(data, text, rng, scale):
     # Vary stroke weight, viewing distance and crop alignment.
     h, w = data.shape
     if rng.random() < 0.3:
@@ -358,7 +443,7 @@ def _sign_strip(data, text, rng):
     if top > 0 and rng.random() < 0.3:
         a = a.copy()
         a[: rng.randint(1, top)] = rng.randrange(256)
-    return strip_tensor(a, rng if rng.random() < 0.36 else None, text=text)[0], text
+    return strip_tensor(a, rng if rng.random() < 0.36 else None, text=text, scale=scale)[0], text
 
 
 def _sign_boxes(quads, columns, regions):
@@ -388,59 +473,76 @@ def _sign_crops(pages, rng, propose):
         boxes, pairs = _sign_boxes(page.quads, [line.column for line in page.lines], propose(image))
         texts = [line.text for line in page.lines]
         texts += [texts[i] + " " + texts[i + 1] for i in pairs]
+        quads, sizes, labels = [], [], []
         for text, box, u, v, w, h in zip(texts, boxes, *axes(boxes), strict=True):
             if h < 6 or not 0.72 * h < w < 32 * h:
                 continue
-            left, right = (rng.uniform(-0.09, 0.14) * h / w for _ in range(2))
-            y = rng.uniform(-0.10, 0.11)
-            q = box + np.outer([-left, right, right, -left], u) + np.outer([-y, -y, y, y], v)
+            # A proposal can miss more ink on one end. Limit the cut on narrow letters.
+            trim = min(0.13, w / (4 * h * len(text)))
+            left, right = (rng.uniform(-trim, 0.22) * h / w for _ in range(2))
+            # Slight tilt and vertical drift survive camera rectification.
+            y = rng.uniform(-0.04, 0.13)
+            a, b = rng.uniform(-0.06, 0.06), rng.uniform(-0.06, 0.06)
+            q = box + np.outer([-left, right, right, -left], u) + np.outer([a - y, b - y, b + y, a + y], v)
             span = 40 * w / h * (1 + left + right) / (1 + 2 * y)
-            raw = rectified_strip(image, q, (max(76, round(span * rng.uniform(0.95, 1.27))), 40))
+            quads.append(q)
+            sizes.append((max(76, round(span * rng.uniform(0.95, 1.27))), 40))
+            labels.append(text)
+        for text, raw in zip(labels, rectified_strips(image, quads, sizes), strict=True):
             pixels = sign_ink(raw, minimum=10)
             if pixels is not None:
                 yield pixels, text
 
 
-def sign_batches(documents, corpus, fonts, rng, codec, steps, print_fonts, propose):
-    fields = field_batches(field_fonts(documents, print_fonts), rng, steps, signs=True)
-    print_stream = batches(documents, print_fonts, rng, codec, steps, stage="print_tuning")
-    till = batches(documents, print_fonts, rng, codec, steps, stage="register")
+def sign_batches(documents, corpus, fonts, rng, codec, steps, print_fonts, propose, *, prepare=iter, progressive=True):
+    # Refresh proposals on the training thread. Workers only render from a fixed crop bank.
     pages = corpus.windows(rng, 5)
-    vocabulary = corpus.recipe.get("vocabulary", ())
     crops = []
+    stream = _word_batches(documents, fonts, rng, codec, steps, print_fonts, crops, progressive)
+    for _ in range(0, steps, 48):
+        crops[:] = (crops + list(_sign_crops(next(pages), rng, propose)))[-512:]
+        yield from prepare(islice(stream, 48))
+
+
+def _word_batches(documents, fonts, rng, codec, steps, print_fonts, crops, progressive):
+    # Frozen print and receipt paths need no rehearsal batches.
+    if print_fonts:
+        fields = field_batches(field_fonts(documents, print_fonts), rng, steps, signs=True)
+        print_stream = batches(documents, print_fonts, rng, codec, steps, stage="print_tuning")
+        till = batches(documents, print_fonts, rng, codec, steps, stage="register")
     for step in range(steps):
-        if step % 48 == 0:
-            crops = (crops + list(_sign_crops(next(pages), rng, propose)))[-512:]
-        if step % 8 == 1:
+        if print_fonts and step % 8 == 1:
             inputs, labels = next(fields)
             yield inputs, labels if inputs[2][1] else None
             continue
-        if step % 8 == 4:
+        if print_fonts and step % 8 == 4:
             thermal = (step // 8) % 2
             images, lengths, _, _ = next(till if thermal else print_stream)
             yield (images[:12], lengths[:12], float(thermal)), None
             continue
+        scale = resolution(step, steps) if progressive else 1.0
         if step % 4 == 2 and crops:
             samples = [
-                (strip_tensor(a, text=t, occupancy=rng.uniform(0.79, 0.93))[0], t) for a, t in rng.choices(crops, k=32)
+                (strip_tensor(a, text=t, scale=scale, occupancy=rng.uniform(0.79, 0.93))[0], t)
+                for a, t in rng.choices(crops, k=32)
             ]
         else:
             samples = []
             count = 2 if rng.random() < 0.19 else 1
             for _ in range(4):
-                texts = [" ".join(sign_word(rng, rng.randrange(2), vocabulary) for _ in range(count)) for _ in range(8)]
+                pairs = [sign_pair(rng, rng.randrange(2)) for _ in range(8 if count == 2 else 4)]
+                texts = [" ".join(pair) for pair in pairs] if count == 2 else [t for pair in pairs for t in pair]
                 size = rng.randint(18, 60)
                 batch = native_strips(
-                    rng.choice(fonts), size, rng.randint(240, 985), rng.random() ** 3 * size * 0.28, texts
+                    rng.choice(fonts), size, rng.randint(240, 985), size * (0.32 * rng.random() ** 3 - 0.045), texts
                 )
                 samples.extend(
-                    _sign_strip(np.frombuffer(raw, np.uint8).reshape(h, w), t, rng)
+                    _sign_strip(np.frombuffer(raw, np.uint8).reshape(h, w), t, rng, scale)
                     for ((w, h), raw, _), t in zip(batch, texts, strict=True)
                 )
         images, lengths, labels = collate_lines(samples, multiple=64)
-        # A stronger field correction identifies camera words without
-        # adding a separate recognizer or another input to the graph.
-        yield (images, lengths, (0.0, 4.0, 0.0)), labels
+        # Reader-only updates use the deployed camera strength and rehearse the frozen reader.
+        yield (images, lengths, (0.0, 4.0 if print_fonts else 3.55, 0.0)), labels
 
 
 def plates(rng, fonts, count):

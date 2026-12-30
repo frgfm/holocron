@@ -16,7 +16,8 @@ from PIL import Image, ImageFont
 from references.classification._fonts import FontRecord
 
 LAYOUTS = ("invoice", "statement", "catalog", "directory", "newspaper", "paper", "contract")
-PRINT_LAYOUTS = (*LAYOUTS, "columns", "ledger")
+TYPE_FONTS = {"Courier Prime", "Cutive Mono", "Tinos"}
+PRINT_LAYOUTS = (*LAYOUTS, "columns", "ledger", "form")
 SCENES = ("labels", "dispatch", "margin", "plates", "screen", "graphics", "equipment", "vehicle", "signs", "panel")
 CAMERA_LAYOUTS = ("keyboard", "controls", "monitor", "package")
 SCENES += CAMERA_LAYOUTS
@@ -178,7 +179,13 @@ class _Composer:
         size = rng.randint(14, 21) if dense else rng.randint(19, 30)
         if plan.layout == "ledger":
             size = rng.randint(10, 16)
-        self.body = Face(pick(), size, rng.choice((350, 400, 400, 450, 500)), rng.choice((0, 0, 0, 0, 0.5)))
+        if plan.layout == "form":
+            size = rng.randint(21, 34)
+            typed = [f for f in records if f.family in TYPE_FONTS]
+            body = rng.choice(typed) if typed and rng.random() < 0.7 else pick()
+        else:
+            body = pick()
+        self.body = Face(body, size, rng.choice((350, 400, 400, 450, 500)), rng.choice((0, 0, 0, 0, 0.5)))
         self.small = Face(pick(), max(12, round(0.8 * size)), 400)
         self.heading = Face(pick(), round(1.25 * size), rng.choice((550, 650, 750)), rng.choice((0, 0.5, 1)))
         self.title = Face(self.heading.record, rng.randint(38, 54), 700)
@@ -194,6 +201,52 @@ class _Composer:
     def mark(self, x, y, w, h, gray):
         self.plan.marks.append((x, y, x + w, y + h, gray))
 
+    def form(self, y):
+        rng = self.rng
+        labels = (
+            "Demande Service Date Quantité Référence Responsable Destination Adresse Société Identification"
+            if self.fr
+            else "Request Department Date Quantity Reference Contact Destination Address Company Authorization"
+        ).split()
+        size = self.body.size
+        while y + 3 * self.leading <= self.bottom:
+            self.block += 1
+            if rng.random() < 0.26:
+                body = _paragraph(rng, self.fr)
+                for text in _wrap(body.upper() if rng.random() < 0.25 else body, self.body, self.width):
+                    if y + self.leading > self.bottom:
+                        return
+                    self.put(text, self.margin, y, self.width, self.body)
+                    y += self.leading
+                continue
+            count = rng.choice((1, 2, 2, 3))
+            span = self.width // count
+            for col in range(count):
+                x = self.margin + col * span
+                if rng.random() < 0.33:
+                    side = size * 3 // 4
+                    self.mark(x, y, side, side, 30)
+                    self.mark(x + 2, y + 2, side - 4, side - 4, rng.choice((40, 255, 255)))
+                    x += size
+                key = rng.choice(labels) + rng.choice(("", ":", " #"))
+                if rng.random() < 0.5:
+                    key = key.upper()
+                self.put(key, x, y, span // 3, self.small, "label")
+                x += span // 3 + size // 2
+                width = self.margin + (col + 1) * span - x - size
+                if rng.random() < 0.82:
+                    self.mark(x, y + size + rng.randint(-4, 6), width, rng.randint(1, 4), rng.randrange(120))
+                if rng.random() < 0.86:
+                    n = max(4, int(width / (0.62 * size)))
+                    text = rng.choice((
+                        _token(rng, min(n, 12)),
+                        str(rng.randrange(10 ** min(n, 8))),
+                        next(_wrap(_paragraph(rng, self.fr), self.body, width)),
+                        rng.choice(labels),
+                    ))
+                    self.put(text.upper() if rng.random() < 0.4 else text, x, y, width, self.body, "value")
+            y += rng.randint(self.leading, self.leading * 2)
+
     def compose(self):
         layout = self.plan.layout
         rng = self.rng
@@ -205,6 +258,7 @@ class _Composer:
             "newspaper": ("Le Courrier du matin", "The Morning Gazette"),
             "columns": ("Bulletin des séances", "Record of proceedings"),
             "ledger": ("Effectifs par service", "Staffing by department"),
+            "form": ("Fiche de demande", "Application form"),
             "paper": ("Analyse des variations saisonnières", "Analysis of seasonal variations"),
             "contract": ("Convention de services", "Service agreement"),
         }[layout][0 if self.fr else 1]
@@ -226,7 +280,9 @@ class _Composer:
         self.block += 1
         self.put(title, x, y, w, self.title, "title", "center" if layout in {"paper", "newspaper"} else "left")
         y += round(1.42 * self.title.size)
-        if layout == "directory":
+        if layout == "form":
+            self.form(y)
+        elif layout == "directory":
             self.directory(y)
         elif layout in {"statement", "catalog", "invoice", "ledger"}:
             self.table(y)

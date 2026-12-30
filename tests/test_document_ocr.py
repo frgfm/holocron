@@ -19,6 +19,15 @@ from references.recognition.synth_ocr import source_group, training_records
 from references.recognition.train_mixed import crop_targets, oriented_targets
 
 
+def test_oversized_scan_coordinates():
+    reader = object.__new__(CompactOCR)
+    reader.metadata = {}
+    reader._read_page = lambda im: ([Line("A", (0, 0, *im.size), "title")], [{"quad": [[0, 0], list(im.size)]}])
+    image = Image.new("L", (65537, 32))
+    lines, codes = reader.read_with_codes(image)
+    assert lines[0].box == codes[0]["box"] == (0, 0, *image.size)
+
+
 @pytest.mark.parametrize(("ink", "paper"), [("#add8e6", "white"), ("white", "black"), ("#ff0000", "#008200")])
 def test_faint_or_reversed_print(ink, paper):
     image = Image.new("RGB", (96, 96), paper)

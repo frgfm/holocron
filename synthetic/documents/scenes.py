@@ -237,55 +237,57 @@ def _mark(rng, side, *, control=False):
     return im.resize((side, side), Image.Resampling.LANCZOS)
 
 
-_SIGNS = [
-    s.split()
-    for s in (
-        "road sale rent stop open way park gate west east bar car bus taxi route free exit food only shop store express",
-        "rue place quai entrée sortie marché parc ouvert soir gare sans arrêt bus nord sud libre parking centre hôtel",
-    )
-]
-
-
-def sign_word(rng, fr, vocabulary=()):
+def sign_word(rng, fr):
+    # Sample letters independently so even unfamiliar sequences get supervision.
     p = rng.random()
+    if p < 0.035:
+        return str(rng.randint(10, 9999))
     if p < 0.06:
         return f"{rng.choice(('', '', '-'))}{rng.randrange(1, 20) * 5}%"
-    if p < 0.20:
-        text = "".join(
-            rng.choice("bcdfghklmnprstvw") + rng.choice("aaeeiou") + rng.choice(("", "", "", "r", "n", "s"))
-            for _ in range(rng.randint(2, 3))
-        )
-    elif p < (0.32 if vocabulary else 0.68):
-        letters = rng.choice(
-            (string.ascii_lowercase + "etaoinshrdl",) * 5 + (string.digits, string.ascii_uppercase + string.digits)
-        )
-        text = "".join(rng.choices(letters, k=rng.randint(3, rng.choice((5, 7, 9)))))
-    else:
-        # Favor earlier words in the ranked lists.
-        terms = vocabulary[fr] if vocabulary and p < 0.95 else _SIGNS[fr]
-        text = terms[int(len(terms) * rng.random() ** 2)]
-        if rng.random() < 0.07:
-            text = rng.choice(("#", "&", "@", "")) + text + rng.choice((".", "!", "?", "'s", "&", "-"))
-    return rng.choice((text.upper(),) * 4 + (text.capitalize() if text.endswith("'s") else text.title(), text))
+    if p < 0.12:
+        units, cents = rng.randint(1, 99), f"{rng.randrange(100):02}"
+        return f"{units},{cents}€" if fr else f"{rng.choice(('£', '$', '$'))}{units}.{cents}"
+    n = round(rng.triangular(2, 10, 3))
+    if p < 0.25:
+        pool = rng.choice(("1lI0OS5U2ZB8G6", string.ascii_letters + string.digits))
+        return "".join(rng.choices(pool, k=n))
+    text = "".join(rng.choices(string.ascii_lowercase, k=n))
+    if rng.random() < 0.32:
+        i = rng.randrange(1, len(text))
+        insert = rng.choice("éèàçêô") if fr and rng.random() < 0.5 else rng.choice((text[i], "-", "'", "&"))
+        text = text[:i] + insert + text[i:]
+    return rng.choice((text.upper(),) * 4 + (text.capitalize(), text))
 
 
-def _signs(plan, rng, records, vocabulary, graphic):
+def sign_pair(rng, fr):
+    # Change one glyph, often at a vulnerable end of the crop.
+    text = sign_word(rng, fr)
+    i = rng.choice((0, len(text) - 1, rng.randrange(len(text))))
+    groups = "Il1i", "DOQ0", "GC6", "B8", "Z2", "S5", "EF", "UVY", "oce", "hnm"
+    pool = next((g for g in groups if text[i] in g), string.ascii_letters)
+    other = rng.choice(pool.replace(text[i], ""))
+    return text, text[:i] + other + text[i + 1 :]
+
+
+def _signs(plan, rng, records, graphic):
     plan.width, plan.height = 960, 640
     # Break up the background with window frames, reflections and grilles.
     plan.background = Image.new("L", (960, 640), rng.randrange(256))
     draw = ImageDraw.Draw(plan.background)
-    for _ in range(90):
-        x, y = rng.randrange(-128, 960), rng.randrange(-96, 640)
-        w, h = rng.randrange(16, 236), rng.randrange(40, 214)
-        draw.rectangle((x, y, x + w, y + h), rng.randrange(256), rng.randrange(256), rng.randint(1, 8))
-        if rng.random() < 0.5:
-            for dx in range(x, x + w, rng.randint(8, 62)):
-                draw.ellipse((dx, y, dx + rng.randrange(4, 27), y + rng.randrange(4, 22)), rng.choice((5, 245)))
+    floor = rng.randint(100, 250)
+    for y in range(rng.randrange(-floor, 1), 640, floor):
+        bay, bar = rng.randint(58, 210), rng.randint(2, 9)
+        frame, glass = rng.randrange(256), rng.randint(28, 202)
+        for x in range(rng.randrange(-bay, 1), 960, bay):
+            draw.rectangle((x, y, x + bay, y + floor), glass + rng.randint(-28, 52), frame, bar)
+            if rng.random() < 0.6:
+                draw.rectangle((x + 12, y + 20, x + bay - 12, y + 25), rng.choice((16, 245)))
+        draw.rectangle((0, y, 960, y + floor // 5), frame)
         if rng.random() < 0.4:
-            for j in range(y, y + h, rng.randint(4, 24)):
-                draw.line((x, j, x + w, j), rng.randrange(256), 2)
+            for j in range(y, y + floor, rng.randint(4, 17)):
+                draw.line((0, j, 960, j), glass // 2, 2)
     # Receding buildings carry several signs seen through the same lens.
-    cols, rows = rng.choice(((1, 2), (2, 2), (2, 3), (3, 3), (2, 4), (3, 4), (4, 4)))
+    cols, rows = rng.choice(((1, 1), (1, 2), (2, 2), (2, 3), (3, 3), (2, 4), (3, 4), (4, 4)))
     sans = [r for r in records if "Sans" in r.family and "Italic" not in r.path.name] or records
     cells = range(cols * rows)
     # Sparse storefronts put a few small words among many tempting non-text shapes.
@@ -296,21 +298,22 @@ def _signs(plan, rng, records, vocabulary, graphic):
         x = round((col + rng.uniform(0.49, 0.51)) * 960 / cols)
         y = round((row + rng.uniform(0.44, 0.55)) * 640 / rows)
         if i not in occupied:
-            side = rng.randint(19, 84)
-            graphic("logo", x - side // 2, y - side // 2, _mark(rng, side, control=True))
+            if rng.random() < 0.3:
+                side = rng.randint(19, 84)
+                graphic("logo", x - side // 2, y - side // 2, _mark(rng, side, control=True))
             continue
         angle = rng.choice([rng.uniform(-3, 3), rng.uniform(-11, 11), rng.uniform(-26, 26), 0, 0, 0])
-        n = 1 if sparse else rng.choice((1, 1, 1, 1, 2, 2, 3))
+        n = 1 if sparse or rows == 1 else rng.choice((1, 1, 1, 1, 2, 2, 3))
         size = (
             rng.randint(13, 37)
             if sparse
-            else round(rng.triangular(16, min(340 / cols, 305 / rows / n), min(42, 281 / rows / n)))
+            else round(rng.triangular(16, min(256, 340 / cols, 305 / rows / n), min(185, 281 / rows / n)))
         )
         face = Face(
-            rng.choice(sans if rng.random() < 0.42 else records),
+            rng.choice(sans if rng.random() < 0.64 else records),
             size,
-            rng.randrange(300, 990),
-            min(31, rng.random() ** 3 * size * 0.28),
+            rng.randrange(200, 870),
+            min(31, size * (0.46 * rng.random() ** 3 - 0.025)),
         )
         a = math.radians(angle)
         c, si = math.cos(a), math.sin(a)
@@ -341,12 +344,26 @@ def _signs(plan, rng, records, vocabulary, graphic):
             layer = Image.new("L", plan.background.size)
             ImageDraw.Draw(layer).polygon(panel, rng.randint(130, 205))
             plan.background.paste(paper, (0, 0, *layer.size), layer)
+        # A logo can touch the first letter. Keep it out of the transcript.
+        if w > 4 * size and rng.random() < 0.25:
+            side = round(size * rng.uniform(0.62, 1.05))
+            u, v = slab((w - side) / 2, 0)[0]
+            graphic("logo", round(u - side / 2), round(v - side / 2), _mark(rng, side, control=True))
+            x += c * side / 2
+            y += si * side / 2
+            w -= side
+        numbers = rng.random() < 0.09
         for j in range(n):
             dy = (j - (n - 1) / 2) * pitch
             count = rng.randint(1, min(4, max(1, round(w / (2.15 * size)))))
-            words = [sign_word(rng, plan.language == "fr", vocabulary) for _ in range(count)]
-            gap = max(2, round(size * rng.uniform(0.11, 0.58)))
-            advance = min(size * rng.uniform(0.33, 0.94), (w - gap * (count - 1)) / sum(map(len, words)))
+            if numbers:
+                words = [str(rng.randint(10, 999)) for _ in range(count)]
+            elif count == 2 and rng.random() < 0.4:
+                words = sign_pair(rng, plan.language == "fr")
+            else:
+                words = [sign_word(rng, plan.language == "fr") for _ in range(count)]
+            gap = max(2, round(size * rng.uniform(0.08, 0.67)))
+            advance = min(size * rng.uniform(0.34, 0.81), (w - gap * (count - 1)) / sum(map(len, words)))
             spans = [max(1, int(advance * len(t))) for t in words]
             start = -(sum(spans) + gap * (count - 1)) / 2
             for k, (text, span) in enumerate(zip(words, spans, strict=True)):
@@ -466,7 +483,7 @@ def _display(plan, rng, body, graphic):
         plan.slots.append(Slot(text, x, y, plan.width - x - 100, face, kind, i, ink=paper if i < top else ink))
 
 
-def scene(records, seed, layout, language, vocabulary=()):
+def scene(records, seed, layout, language):
     rng = random.Random(seed)  # noqa: S311
     plan = Plan(1280, 1536, language, layout)
     fr = language == "fr"
@@ -487,7 +504,7 @@ def scene(records, seed, layout, language, vocabulary=()):
 
     if layout in CAMERA_LAYOUTS or layout in {"signs", "panel"}:
         if layout == "signs":
-            _signs(plan, rng, records, vocabulary, graphic)
+            _signs(plan, rng, records, graphic)
         elif layout == "panel":
             _panel(plan, rng, (body, heavy, small))
         else:

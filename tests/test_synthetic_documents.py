@@ -38,8 +38,9 @@ def records():
 @pytest.mark.parametrize("layout", [*PRINT_LAYOUTS, "receipt", "register"])
 def test_projection_and_supervision(records, layout):
     text = None
+    mode = {"form": "fax", "receipt": "thermal"}.get(layout, "photo")
     for image, row in variants(
-        records, 86, 1, languages=["fr"], layouts=[layout], captures=("clean", "photo"), detail="character"
+        records, 86, 1, languages=["fr"], layouts=[layout], captures=("clean", mode), detail="character"
     ):
         check_geometry(row)
         check_text(row, "character")
@@ -230,6 +231,11 @@ def test_pipeline_and_holdout_guards(records, tmp_path, monkeypatch):
     boxes = [line.box for line in page.lines[:5]]
     assert runtime.recognize(page.image, boxes, batch_size=3) == engine.recognize(page.image, boxes, batch_size=3)
     _check_mixed(args.output_dir / "ocr.pth", train, fonts, records[1].family, engine)
+    norm = engine.reader.encoder[1]
+    count, momentum = norm.num_batches_tracked.item(), norm.momentum
+    train_document._calibrate(engine.reader.train(), corpus, random.Random(8), torch.device("cpu"), 1)  # noqa: S311
+    assert norm.num_batches_tracked.item() == count + 1
+    assert norm.momentum == momentum
     image_path = train.parent / json.loads(train.read_text().splitlines()[0])["image"]
     image_path.write_bytes(b"damage")
     with pytest.raises(ValueError, match="checksum"):
@@ -246,10 +252,27 @@ def test_price_endings():
     assert 200 < sum(p.endswith((".00", ",00")) for p in prices) < 400
 
 
+def test_progressive_width_keeps_repeated_characters():
+    assert [lines.resolution(i, 5) for i in range(5)] == [0.75, 0.875, 1, 1, 1]
+    assert lines.resolution(0, 1) == 1
+    for scale in (0.75, 0.875, 1):
+        tile, centers = lines.strip_tensor(
+            np.full((32, 12), 255, np.uint8), text="1111", edges=range(0, 13, 3), scale=scale
+        )
+        assert tile.shape[-1] // 4 >= 7
+        assert len(set(centers)) == 4
+
+
 def test_sign_neighbors():
+    rng = random.Random(183)  # noqa: S311
+    for _ in range(32):
+        a, b = lines.sign_pair(rng, True)
+        assert sum(c != d for c, d in zip(a, b, strict=True)) == 1
     a = np.array([[0, 0], [20, 0], [20, 20], [0, 20]])
     words = [a, a * [0.25, 0.7] + [21, 3], a + 24]
     merged = a * [1.2, 1] + [1, 0]
+    np.testing.assert_array_equal(lines._boundaries(words, [[0, 0, 25, 20]]), words)
+    np.testing.assert_array_equal(lines._boundaries(words, [[0, 0, 20, 21]])[0], a * [1, 1.05])
     for crops, pair in [([], a * [1.3, 1]), ([merged], merged)]:
         boxes, _ = lines._sign_boxes(words, [0, 1, 0], crops)
         assert np.allclose(boxes, [*words, pair])
@@ -257,13 +280,11 @@ def test_sign_neighbors():
 
 def _check_mixed(base, train, fonts, held, engine):
     root = base.parents[1]
-    scenes, target, bundle, words = root / "scenes", root / "mixed", root / "cpu", root / "words"
+    scenes, target, bundle = root / "scenes", root / "mixed", root / "cpu"
     render = [f"--font-dir={fonts}", f"--held-out={held}", "--renderers=rust"]
     layouts = ["labels", "margin", "plates", "screen", "graphics", "vehicle", "equipment", "signs", "panel", "controls"]
     args = [*render, f"--pages={len(layouts)}", f"--output={scenes}", "--layouts", *layouts]
-    words.write_text("café", encoding="utf-8")
-    exporter.main(exporter.get_parser().parse_args([*args, "--sign-words", str(words), str(words)]))
-    assert Corpus(scenes / "pages.jsonl").recipe["vocabulary"] == [["café"]] * 2
+    exporter.main(exporter.get_parser().parse_args(args))
     assert audit(scenes / "pages.jsonl")["sources"] == len(layouts)
     common = [f"--documents={train}", f"--scenes={scenes / 'pages.jsonl'}", "--threads=1"]
     steps = [f"--font-dir={fonts}", "--detector-steps=2", "--direction-steps=2"]
@@ -283,9 +304,8 @@ def _check_mixed(base, train, fonts, held, engine):
         extended = DocumentOCR(coded / "ocr.pth")
         assert extended.metadata["format"] == 4
         assert sum(extended.metadata["parameters"].values()) < 350000
-        state = extended.detector.state_dict()
-        for key, value in mixed.detector.state_dict().items():
-            assert torch.equal(value, state[key])
+        coded_detector = extended.detector
+        assert not _changed(mixed.detector, coded_detector)
         _check_export(extended, coded, root / "cpu-codes")
         refined, adapted, final, slips = root / "print", root / "receipt", root / "lines", root / "till" / "pages.jsonl"
         args = [*render, "--layouts=receipt", "--pages=1", "--seed=1", f"--output={slips.parent}"]
@@ -303,7 +323,7 @@ def _check_mixed(base, train, fonts, held, engine):
         train_document.main(train_document.get_parser().parse_args([*args, *tune, "--line-weight=1"]))
         extended = DocumentOCR(refined / "ocr.pth")
         tuned = DocumentOCR(final / "ocr.pth")
-        changed = {k for k, v in tuned.detector.state_dict().items() if not torch.equal(v, state[k])}
+        changed = _changed(tuned.detector, coded_detector)
         assert changed
         assert all(k.startswith(("base.1.decoder", "base.1.bridge", "base.1.classifier")) for k in changed)
         assert isinstance(tuned.reader, ReceiptReader)
@@ -312,7 +332,24 @@ def _check_mixed(base, train, fonts, held, engine):
         args = [str(final / "ocr.pth"), *common, f"--font-dir={fonts}", f"--output-dir={daily}"]
         train_mixed.main(train_mixed.get_parser().parse_args([*args, "--code-steps=1", "--field-steps=2"]))
         _check_profiles(extended, (tuned, final, 1), (DocumentOCR(daily / "ocr.pth"), daily, 3))
+        _check_print(daily / "ocr.pth", slips, root / "reader6", fonts)
         _check_signs(daily / "ocr.pth", root / "signs", [*common, *steps])
+
+
+def _changed(model, previous):
+    state = previous.state_dict()
+    return {k for k, v in model.state_dict().items() if not torch.equal(v, state[k])}
+
+
+def _check_print(checkpoint, pages, folder, fonts):
+    args = [f"--tune-print={checkpoint}", f"--corpus={pages}", f"--output-dir={folder}", f"--font-dir={fonts}"]
+    train_document.main(train_document.get_parser().parse_args([*args, "--reader-steps=6", "--device=cpu"]))
+    active, previous = DocumentOCR(folder / "ocr.pth"), DocumentOCR(checkpoint)
+    assert active.metadata["parameters"] == previous.metadata["parameters"]
+    assert active.metadata["fine_print"]
+    changed = _changed(active.reader, previous.reader)
+    assert changed
+    assert all(k.startswith("adjust.") and ".plate." not in k and not k.endswith("field") for k in changed)
 
 
 def _check_signs(checkpoint, folder, args):
@@ -321,6 +358,8 @@ def _check_signs(checkpoint, folder, args):
         train_mixed.main(train_mixed.get_parser().parse_args(cli))
         return DocumentOCR(dst / "ocr.pth")
 
+    with pytest.raises(ValueError, match="joint-weight"):
+        train(checkpoint, folder, "--field-steps=7", "--joint-weight=0.2")
     scene = train(checkpoint, folder, "--field-steps=7")
     cpu = _check_export(scene, folder, folder / "onnx")
     assert cpu.metadata["signs"]
@@ -329,6 +368,13 @@ def _check_signs(checkpoint, folder, args):
     keys = train(folder / "ocr.pth", folder / "keys", "--detector-steps=0", "--key-steps=2")
     assert keys.metadata["keys"]
     assert keys.metadata["parameters"] == scene.metadata["parameters"]
+    adapted = train(folder / "keys/ocr.pth", folder / "adapt", "--field-steps=2", "--joint-weight=0.2")
+    assert adapted.metadata["keys"]
+    assert adapted.metadata["parameters"] == scene.metadata["parameters"]
+    optical = train(folder / "keys/ocr.pth", folder / "optical", "--field-steps=5", "--detector-steps=0")
+    assert optical.metadata["keys"]
+    torch.testing.assert_close(optical.detector.state_dict(), keys.detector.state_dict(), rtol=0, atol=0)
+    assert _changed(optical.reader, keys.reader) == {f"adjust.{i}.field" for i in range(5)}
     np.testing.assert_array_equal(keys._run("reader", **x), scene._run("reader", **x))
     np.testing.assert_allclose(scene._run("reader", **x), cpu._run("reader", **x), atol=1e-4)
     refined = train(folder / "ocr.pth", folder / "geometry")
@@ -403,6 +449,13 @@ def _export_with_retry(checkpoint, bundle, monkeypatch):
     return CompactOCR(bundle)
 
 
+def test_fax_preserves_faded_register_ink():
+    page = Image.new("L", (64, 32), 126)
+    ImageDraw.Draw(page).rectangle((12, 8, 48, 23), fill=42)
+    fax, _, _ = capture(page, "fax", 0, layout="register")
+    assert fax.getextrema() == (0, 255)
+
+
 def test_photocopy_preserves_thin_statement_dashes():
     page = Image.new("L", (512, 768), 255)
     draw = ImageDraw.Draw(page)
@@ -473,7 +526,7 @@ def test_invoice_amounts_and_coordinates(records, language):
 def test_capture_balancing_and_paired_seeds(records):
     samples = variants(records, 0, 4, languages=("fr",), layouts=("invoice",), detail="line")
     assert [row["capture"] for _, row in samples] == list(CAPTURES)
-    for layout in ("invoice", *CAMERA_LAYOUTS):
+    for layout in ("invoice", "signs", *CAMERA_LAYOUTS):
         pair = ("scan", "photo") if layout == "invoice" else ("clean", "camera")
         (_, a), (_, b) = variants(
             records, 27, 1, layouts=[layout], renderers=["rust"], captures=pair, detail="character"
@@ -504,8 +557,13 @@ def test_native_text_and_advances(records):
         assert max(mask) > 160
         assert len(edges) == len(text) + 1
         assert all(np.diff(edges) > 0)
-    spaced = native.strips(data, 19, 400, 1, texts)
-    assert spaced[0][0][0] > strips[0][0][0]
+    tight, spaced = (native.strips(data, 19, 400, gap, texts) for gap in (-1, 1))
+    assert tight[0][0][0] < strips[0][0][0] < spaced[0][0][0]
+    # Letter spacing must not move the internal edge of a single fi ligature.
+    plain, tracked = (native.strips(data, 40, 400, gap, ["fi"])[0] for gap in (0, 16))
+    assert tracked[2][1] == plain[2][1] < tracked[0][0]
+    with pytest.raises(ValueError, match="spacing"):
+        native.strips(data, 19, 400, -2, texts)
     justified = native.strips(data, 19, 400, 0, texts, False, 6)
     assert justified[0][2][-1] == pytest.approx(strips[0][2][-1] + 6)
     assert justified[2] == strips[2]

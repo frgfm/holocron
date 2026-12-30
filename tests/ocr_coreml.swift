@@ -84,6 +84,9 @@ struct MixedPageTest {
         precondition(slip("TOTAL|4|7.00").amount.value.isEmpty)
         precondition(slip("Total 6% supplies|12.00", "Item total|8.00").amount.value.isEmpty)
         precondition(slip("TOTAL|a1.50").amount.value.isEmpty && slip("PAYABLE|RM12.50").amount.value == "12.50")
+        let rupiah = slip("STUDIO", "15/04/26", "ROLL|5.000", "TOTAL|15.000")
+        precondition(rupiah.amount.value == "15.000" && rupiah.amount.inferred && rupiah.row.isEmpty)
+        precondition(slip("A|5.000", "FEE|1.50", "TOTAL|15.000").amount.value.isEmpty)
         let grouped = slip("TOTAL Rp|25.000")
         precondition(grouped.amount.value == "25.000" && grouped.amount.inferred && slip("TOTAL|25.000").amount.value.isEmpty)
         precondition(slip("GST payable (6%)|3.40", "GST Summary", "TOTAL|3.40").amount.value.isEmpty)
@@ -91,6 +94,11 @@ struct MixedPageTest {
         precondition(slip("TOTAL|8.20", "Rounding|0.00", "Cash|10.00").amount.value == "8.20")
         precondition(slip("TOTAL 8.19", "Rounding 0.01", "Net tax 0.83").amount.value.isEmpty)
         precondition(slip("TOTAL 8.19", "Rounding 0.01").amount.value.isEmpty)
+        let adjusted = slip("Total 8.19", "RND ADJ 0.01", "8.20", "Payment 10.00", "Change 1.80")
+        precondition(adjusted.amount.value == "8.20" && adjusted.amount.inferred && adjusted.row.isEmpty)
+        precondition(slip("Cash 10.00", "Change 1.80").amount.value.isEmpty)
+        precondition(slip("AMOUNT DUE 15.00", "8.00", "Cash 10.00", "Change 2.00").amount.value == "15.00")
+        precondition(slip("8.20", "Card 10.00", "Cash 10.00", "Change 1.80").amount.value.isEmpty)
         precondition(slip("TOTAL 8.19", "Rounded 0.01", "Net total 8.20").amount.value == "8.20")
         precondition(slip("TOTAL 8.19", "Rounded total 8.20").amount.value == "8.20")
         precondition(slip("TOTAL 8.21", "Round off -0.01", "Net amount 8.20").amount.value == "8.20")
@@ -113,11 +121,32 @@ struct MixedPageTest {
 
         // The middle word wins from a different crop. Leave room to order it.
         let row = (0 ... 2).map { CGRect(x: 60 * $0, y: 0, width: 52, height: 15) }
-        let sign = OCR.Line(local: row[0].union(row[2]), transform: .identity, confidence: 0.9,
+        let sign = OCR.Line(local: row[0].union(row[2]), transform: .identity, confidence: 0.96,
                             text: "NEW YARK CITY", words: Array(zip(["NEW", "YARK", "CITY"], row)))
-        let middle = OCR.Line(local: row[1], transform: .identity, confidence: 0.99, text: "YORK", words: [("YORK", row[1])])
+        let middle = OCR.Line(local: row[1], transform: .init(translationX: 5, y: 0), confidence: 0.99,
+                              text: "YORK", words: [("YORK", row[1])])
         let words = OCR.signWords([sign, middle]).sorted { $0.box.minX < $1.box.minX }
         precondition(words.map(\.text) == ["NEW", "YORK", "CITY"])
+        let faint = OCR.Line(local: row[1], transform: .identity, confidence: 0.86, text: "YORK", words: middle.words)
+        var second = faint
+        second.proposal = 1
+        let votes: [Float] = [0.113, 0.109]
+        precondition(OCR.signWords([sign, middle], weights: votes).count == 3)
+        precondition(OCR.signWords([faint, faint], weights: votes).isEmpty)
+        precondition(OCR.signWords([faint, second], weights: votes).map(\.text) == ["YORK"])
+        func word(_ text: String, _ score: Float) -> OCR.Line {
+            OCR.Line(local: row[0], transform: .identity, confidence: score, text: text, words: [(text, row[0])])
+        }
+        let id = word("qÉ7-", 0.96)
+        precondition(OCR.signWords([id, id], weights: [0.18, 0.13, -0.44]).map(\.text) == [id.text])
+        var signal = word(id.text, 0.75)
+        let calibrated: [Float] = [0.15, 0.11, -0.59]
+        signal.letters = [0.75, 0.75, 0.75, 0.75]
+        precondition(OCR.signWords([signal], weights: calibrated, glyphs: true).count == 1)
+        signal.letters = [0.45, 0.85, 0.85, 0.85]
+        precondition(OCR.signWords([signal], weights: calibrated, glyphs: true).isEmpty)
+        let lower = word("qé7-", 0.65)
+        precondition(OCR.signWords([signal, lower], weights: calibrated, glyphs: true).map(\.text) == [id.text])
 
         let sheet = try await sample("Codes")
         precondition(sheet.lines.contains { $0.text == "9359076466588" })

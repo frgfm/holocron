@@ -1,6 +1,5 @@
 import json
 import platform
-import zlib
 
 import pytest
 import torch
@@ -73,19 +72,17 @@ def test_coreml_document_export(tmp_path, version):
         meta["register"] = {"steps": 1}
     if version == 6:
         models["direction"].fit.reset_parameters()
-        meta["signs"] = meta["rectify"] = meta["keys"] = meta["scored"] = True
+        meta.update(signs=True, rectify=True, keys=True, scored=True, glyph_scores=True, fine_print=True)
+        meta["sign_votes"] = [0.09, 0.03, -0.44]
     state = {**meta, **{k: v.state_dict() for k, v in models.items()}}
     if version == 6:
         models["router"] = train_router.ReceiptRouter()
         train_router._attach(state, models["router"])
     torch.save(state, checkpoint)
-    recipe = tmp_path / "recipe.json"
-    recipe.write_text(json.dumps({"vocabulary": [["Exit", "B12", "at"], ["exit", "arrêt", "hall"]]}))
     fast = version == 6 and int(platform.mac_ver()[0].split(".")[0]) >= 15
-    export(checkpoint, bundle, sign_recipe=recipe if version == 6 else None, ios18=fast)
-    if version == 6:
-        assert zlib.decompress((bundle / "street.words").read_bytes(), -15) == b"exit\nhall"
-    assert {p.stem for p in bundle.glob("*.mlpackage")} == set(models) | ({"camera"} if fast else set())
+    export(checkpoint, bundle, ios18=fast)
+    assert not (bundle / "street.words").exists()
+    assert {p.stem for p in bundle.glob("*.mlpackage")} == set(models) | ({"camera", "paper"} if fast else set())
     for name in models.keys() - {"layout"}:
         spec = ct.utils.load_spec(str(bundle / f"{name}.mlpackage"))
         assert set(spec.mlProgram.functions) == ({"main", "short"} if fast and name == "reader" else {"main"})
@@ -101,8 +98,11 @@ def test_coreml_document_export(tmp_path, version):
     metadata = json.loads((bundle / "ocr.json").read_text())
     assert metadata["alphabet"] == ALPHABET
     assert metadata.get("accelerated", False) == fast
+    assert metadata.get("paper", False) == fast
     assert metadata.get("scene_order") == meta.get("scene_order")
-    assert all(metadata.get(flag, False) == (version == 6) for flag in ("rectify", "keys", "scored", "router"))
+    assert metadata.get("sign_votes") == meta.get("sign_votes")
+    for flag in ("rectify", "keys", "scored", "router", "glyph_scores", "fine_print"):
+        assert metadata.get(flag, False) == (version == 6)
     assert metadata.get("register", False) == (version == 5)
     with pytest.raises(FileExistsError):
         export(checkpoint, bundle)

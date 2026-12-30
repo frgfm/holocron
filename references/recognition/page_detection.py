@@ -82,9 +82,9 @@ def detector_sample(page, side):
     return warp(pixels, inverse(matrix), size, border=None), boxes
 
 
-def patch(sample, rng):
+def patch(sample, rng, side=160):
     pixels, boxes = sample
-    h, w = 160, 320
+    h, w = side, 2 * side
     i = rng.randrange(max(1, pixels.shape[0] - h + 1))
     j = rng.randrange(max(1, pixels.shape[1] - w + 1))
     # Leave white padding and empty targets beyond the edges of narrow receipts.
@@ -92,7 +92,10 @@ def patch(sample, rng):
     target = np.zeros((4, h, w), np.float32)
     target[0, : crop.shape[0], : crop.shape[1]] = 1 - crop / 255
     h, w = crop.shape
-    for left, top, right, bottom in boxes - [j, i, j, i]:
+    # Most lines lie outside a small training window.
+    left, top, right, bottom = boxes.T
+    visible = (right > j) & (bottom > i) & (left < j + w) & (top < i + h)
+    for left, top, right, bottom in boxes[visible] - [j, i, j, i]:
         height = bottom - top
         dx = min(0.1 * (right - left), 0.12 * height)
         start, end = max(0, round(left + dx)), min(w, round(right - dx))
@@ -107,6 +110,7 @@ def patch(sample, rng):
 
 
 def detector_loss(output, target):
+    output = output.float()
     prob, label = output[:, 0].sigmoid(), target[:, 0]
     bce = F.binary_cross_entropy_with_logits(output[:, 0], label)
     dice = 1 - (2 * (prob * label).sum() + 1) / (prob.sum() + label.sum() + 1)

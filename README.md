@@ -123,7 +123,7 @@ It recognizes rotated and mirrored English and French print alongside upright te
 The same detector [locates barcodes and QR codes](https://github.com/frgfm/Holocron/blob/main/references/recognition/COMPACT.md#locate-barcodes-and-qr-codes)
 without reading their values. Choose a picture in **Photos** or use **Capture** or **Live** on the camera.
 On detected [receipts](https://github.com/frgfm/Holocron/blob/main/apps/ios/README.md#check-a-receipt), check the merchant, date and total against their source lines.
-Xcode fetches the [348,566-parameter reader](https://huggingface.co/frgfm/holocron-ocr/tree/main/print) at build time and bundles 582 KB of Core ML files.
+Xcode downloads the [349,999-parameter reader](https://huggingface.co/frgfm/holocron-ocr/tree/main/mobile) at build time (548 KB zipped). It reads unfamiliar words and IDs without a dictionary.
 [Run the same model on CPU](https://github.com/frgfm/Holocron/blob/main/references/recognition/COMPACT.md#read-a-page) to get Markdown and JSON with line positions.
 This needs a clone of the repository, uv and stable Rust, which builds one of its dependencies. `pip install pylocron` does not include it.
 

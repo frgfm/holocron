@@ -370,7 +370,11 @@ def bounds(points, size):
     return (*start.tolist(), *end.tolist())
 
 
-def _mapped(lines, size, inverse):
+def _mapped(lines, size, inverse, codes=()):
+    for code in codes:
+        quad = project(np.asarray(code["quad"], float), inverse)
+        code.update(quad=quad.tolist(), box=bounds(quad, size))
+
     def restore(line):
         q = corners(line)
         if inverse is not None:
@@ -624,6 +628,12 @@ class CompactOCR:
         if isinstance(image, Image.Image):
             image = _contrast(image)
         gray = np.asarray(image)
+        height, width = gray.shape
+        printed = (
+            self.metadata.get("fine_print")
+            and not self.field
+            and (self.receipt or (quads is None and width < height <= 1152 and len(boxes) >= 8))
+        )
 
         def crop(i, box):
             if quads is not None:
@@ -633,18 +643,34 @@ class CompactOCR:
             pixels = gray[max(0, top) : max(0, bottom), max(0, left - pad) : max(0, right + pad)]
             if not pixels.size:
                 raise ValueError("line box must overlap the image")
+            h, w = pixels.shape
+            if not printed or (span := int(np.ptp(pixels))) <= 24:
+                return pixels
+            paper = int(pixels.max())
+            if h > 5 and w > 2 * h:
+                # Discard form rules along either edge before fitting the ink.
+                edge = max(2, h // 4)
+                dark = pixels < paper - span // 3
+                rules = np.flatnonzero(dark.sum(1) * 4 >= 3 * w)
+                if len(rules):
+                    pixels = pixels.copy()
+                    pixels[: rules[rules < edge].max(initial=-1) + 1] = paper
+                    pixels[rules[rules >= h - edge].min(initial=h) :] = paper
+            if self.receipt:
+                return 255 - np.rint(255 * ((paper - pixels) / span) ** 0.82).astype(np.uint8)
             return pixels
 
         crops = [
             fit(ink(crop(i, b), scan=self.scan), occupancy=0.81 if self.field else 0.86)[0] for i, b in enumerate(boxes)
         ]
-        return self._read(crops, batch_size)
+        return self._read(crops, batch_size, printed=printed)
 
-    def _read(self, crops, batch_size, *, plate=False, field=None):
+    def _read(self, crops, batch_size, *, plate=False, field=None, printed=False):
         alphabet = self.metadata["alphabet"]
         version = self.metadata["format"]
         level = self.field if field is None else field
-        profile = [self.receipt, 0 if plate else level, plate] if version == 6 else [self.receipt]
+        gain = (0.6 if self.receipt else 0.48) if printed else self.receipt
+        profile = [gain, 0 if plate else level, plate] if version == 6 else [self.receipt]
         options = {"profile": np.float32(profile)} if version >= 5 else {}
         order = sorted(range(len(crops)), key=lambda i: crops[i].shape[1])
         texts = [("", 0.0)] * len(crops)
@@ -659,9 +685,9 @@ class CompactOCR:
             images += 1
             (logp,) = self._run("reader", images=images, lengths=lengths, **options)
             indices = logp.argmax(-1)
-            if field == 4 and not self.field and " " in alphabet:
+            if ((field == 4 and not self.field) or (printed and self.receipt)) and " " in alphabet:
                 space = alphabet.index(" ") + 1
-                indices[logp[..., space] + 1.8 > logp.max(-1)] = space
+                indices[logp[..., space] + (0.8 if printed else 1.8) > logp.max(-1)] = space
             emitted = indices != 0
             emitted[1:] &= indices[1:] != indices[:-1]
             for j, (i, n) in enumerate(zip(ids, lengths, strict=True)):
@@ -871,6 +897,12 @@ class CompactOCR:
             Ordered OCR lines and a list of code regions in original image coordinates.
             Earlier checkpoints return an empty region list.
         """
+        # Bound the working image before deskew exceeds the native warp limit.
+        if max(image.size) > 65536 or image.width * image.height > 64 << 20:
+            size = tuple(max(1, round(4096 * d / max(image.size))) for d in image.size)
+            lines, codes = self.read_with_codes(image.resize(size, reducing_gap=2))
+            scale = np.diag([image.width / size[0], image.height / size[1], 1])
+            return _mapped(lines, image.size, scale, codes), codes
         if not self.metadata.get("router") or self.field or image.height < image.width:
             return self._read_page(image)
         page = image
@@ -894,10 +926,7 @@ class CompactOCR:
         reader.receipt = True
         lines, codes = reader._read_page(page)
         if page is not image:
-            lines = _mapped(lines, image.size, np.array([[1, 0, x], [0, 1, y]]))
-            for code in codes:
-                quad = np.add(code["quad"], (x, y))
-                code.update(quad=quad.tolist(), box=bounds(quad, image.size))
+            lines = _mapped(lines, image.size, np.array([[1, 0, x], [0, 1, y]]), codes)
         return lines, codes
 
     def _read_page(self, image):
@@ -983,7 +1012,8 @@ class CompactOCR:
         scored = [(Line(t, b, ""), p) for b, (t, p) in zip(boxes, self._recognize(gray, boxes), strict=True) if t]
         lines = [line for line, p in scored if p >= (0.92 if scene else 0.7)]
         tilted = [
-            (OrientedLine(t, bounds(q, image.size), "body", quad=tuple(map(tuple, q))), p) for (t, p), q in additions
+            (OrientedLine(t, bounds(q, image.size), "body", quad=tuple(map(tuple, q.tolist()))), p)
+            for (t, p), q in additions
         ]
         if codes and self.metadata["format"] == 6:
             reliable = [line for line, p in scored + tilted if _word(line.text, p)]

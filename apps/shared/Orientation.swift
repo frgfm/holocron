@@ -58,7 +58,7 @@ extension OCR {
         }
     }
 
-    func angled(_ components: [Component], data: [Float], stride: Int, scale: Vec) async throws -> [Region] {
+    func angled(_ components: [Component], data: [Float], stride: Int, scale: Vec, offset: Vec = .zero) async throws -> [Region] {
         let area = data.count / 4
         return try await Self.concurrent(components) { component -> Region? in
             func point(_ i: Int) -> Vec { Vec(Double(2 * (i % stride) + 1), Double(2 * (i / stride) + 1)) }
@@ -74,7 +74,7 @@ extension OCR {
             var theta = atan2(2 * cross, squares.x - squares.y) / 2
             // The component itself gives a stable slope on long lines.
             // Use the detector's double-angle estimates on short fragments.
-            if max(squares.x, squares.y) < 0.22 * n * h * h {
+            if max(squares.x, squares.y) < (wideScene && glyphScores ? 0.08 : 0.22) * n * h * h {
                 let a = ids.reduce(Vec.zero) { $0 + Vec(Double(data[2 * area + $1]), Double(data[3 * area + $1])) }
                 theta = atan2(a.y, a.x) / 2
             }
@@ -88,7 +88,7 @@ extension OCR {
                 let p = dot(point(i) - center, u); l = min(l, p); r = max(r, p)
             }
             let c = center + u * ((l + r) / 2)
-            return Region(center: c * scale, x: u * ((r - l) / 2 + 1 + 0.24 * h) * scale, y: v * ((wideScene ? 0.59 : 0.66) * h) * scale)
+            return Region(center: c * scale + offset, x: u * ((r - l) / 2 + 1 + 0.24 * h) * scale, y: v * ((wideScene ? 0.59 : 0.66) * h) * scale)
         }.compactMap { $0 }
     }
 
@@ -195,17 +195,24 @@ extension OCR {
 
     // A half-turn preserves the layout of rows on a page or receipt.
     func upsideDown(_ boxes: [CGRect], _ page: [UInt8], _ width: Int) async throws -> Bool {
-        let samples = boxes.lazy.filter { $0.width > 4 * $0.height }.prefix(8).compactMap { b in
-            Region(center: Vec(b.midX, b.midY), x: Vec(b.width / 2, 0), y: Vec(0, b.height / 2)).crop(page, width)
+        let wide = boxes.filter { $0.width > 4 * $0.height }
+        // A logo or a stack of rules can dominate the first rows of a form.
+        let count = min(8, wide.count)
+        let samples = (0 ..< count).compactMap { i in
+            let b = wide[!receipt && finePrint ? i * wide.count / count : i]
+            return Region(center: Vec(b.midX, b.midY), x: Vec(b.width / 2, 0), y: Vec(0, b.height / 2)).crop(page, width)
         }
         let votes = try await directions(Array(samples))
         let inverted = votes.filter { $0.flip == 3 }
         guard inverted.count >= 2 else { return false }
         // Confirm the half-turn on a few lines. Price rows can look symmetric.
-        let pairs = try await read(inverted.prefix(4).flatMap { [$0.prepared(0), $0.prepared(3)] })
+        let check = finePrint ? votes.prefix(6) : inverted.prefix(4)
+        let pairs = try await read(check.flatMap { [$0.prepared(0), $0.prepared(3)] }, printed: finePrint)
+        // Blurred logos can win an entire page when both readings are poor.
+        let floor: Float = finePrint ? 0.65 : 0
         var gain: Float = 0
         for i in stride(from: 0, to: pairs.count, by: 2) {
-            gain += (pairs[i + 1]?.confidence ?? 0) - (pairs[i]?.confidence ?? 0)
+            gain += max(floor, pairs[i + 1]?.confidence ?? 0) - max(floor, pairs[i]?.confidence ?? 0)
         }
         return gain > (inverted.count > votes.count / 2 ? 0 : 0.25)
     }
@@ -334,34 +341,38 @@ extension OCR {
     func signs(_ regions: [Region], _ page: [UInt8], _ width: Int, large: [[Region]] = []) async throws -> [Line] {
         // Interleave scales so the best regions from each get more crop variants.
         let multiscale = !large.isEmpty
-        let limits = multiscale ? [36, 32, 24, 20] : [field ? 64 : 38]
+        let limits = multiscale ? [36, 32, 24, 20, 16, 24] : [field ? 64 : 38]
         let levels = zip([regions] + large, limits).enumerated().map { i, pair in
             Array(pair.0.lazy.filter { $0.isWord && (i == 0 || $0.height >= 8) }.prefix(pair.1))
         }
-        let words = (0 ..< limits[0]).flatMap { i in levels.compactMap { i < $0.count ? $0[i] : nil } }
+        let proposals = (0 ..< limits[0]).flatMap { i in levels.compactMap { i < $0.count ? $0[i] : nil } }
+        let words = Array(proposals.prefix(128))
         // Try both polarities on selected words. In a street scene a sloped
         // baseline can belong to upright letters on a receding storefront.
         let views: [(Double, Double, Double)] = field
             ? [(0, 1, 1), (-0.12, 0.88, 1), (-0.26, 0.74, 1), (-0.32, 0.68, 1)]
             : [(0.09, 0.90, 1.05), (-0.05, 0.80, 0.95), (0.34, 0.92, 1.00),
                (0.14, 0.81, 1.29), (0.09, 0.89, 0.76), (0.28, 1.02, 1.44)]
-        let variants = multiscale ? [views[0], views[3], views[2], (0.14, 0.70, 0.97), views[4],
-                                     (0.01, 0.93, 1.52), (0.43, 0.81, 1.27), views[5]] : views
+        let variants = multiscale ? [views[0], glyphScores ? (0.07, 0.72, 1.15) : views[3], views[2], (0.14, 0.70, 0.97),
+                                     glyphScores ? (0.21, 0.97, 0.72) : views[4], (0.01, 0.93, 1.52), (0.43, 0.81, 1.27), views[5]] : views
         let (top, logits) = try await refine(words, page, width)
         // The mean of the five direction logits predicts whether the crop is
         // legible. Their differences still select the orientation.
         let ids = top.indices.filter { i in
             !multiscale || !scored || logits[11 * i ..< 11 * i + 5].reduce(0, +) >= -3.35 * 5
         }
+        let recover = multiscale && signVotes != nil
         let masks = try await Self.concurrent(ids) { [field] i in
             let r = top[i]
             let count = multiscale ? (i < 20 ? 8 : i < 41 ? 4 : i < 63 ? 2 : 1)
                 : (i < 8 ? 6 : i < 18 ? 3 : i < 26 ? 2 : 1)
-            let budget = multiscale && r.width < 1.3 * r.height ? min(4, count) : count
+            // Vertical signs get two directions within the same eight-read budget.
+            let paired = recover && abs(r.axis.x) < 0.65
+            let budget = multiscale && (paired || r.width < 1.3 * r.height) ? min(4, count) : count
             return variants.prefix(field ? views.count : budget).flatMap { dx, dy, scale in
                 let x = r.x * (1 + dx * r.height / r.width)
                 let y = dx > 0.15 && r.axis.x > 0.75 ? Vec(0, length(r.y) / r.axis.x) : r.y
-                let a = Region(center: r.center, x: x, y: y * dy)
+                let a = Region(center: r.center, x: x, y: y * (recover ? dy * 1.08 : dy))
                 let w = max(76, Int(((multiscale ? 42.8 : 40) * scale * a.width / a.height).rounded()))
                 // Sample signs directly at the reader's ink height (32 × 0.86).
                 let h = field ? 40 : 28
@@ -398,12 +409,24 @@ extension OCR {
         }
         let crops = try await Self.concurrent(Array(masks.indices)) { [field] i in
             let vertical = abs(masks[i][0].region.axis.x) < 0.65
-            if field, vertical { return masks[i].flatMap { [$0.prepared(0), $0.prepared(3)] } }
+            if field || recover, vertical {
+                return masks[i].flatMap { [$0.prepared(0, direct: recover), $0.prepared(3, direct: recover)] }
+            }
             let pose = turns.isEmpty ? 0 : turns[i].gap > 10 ? turns[i].flip : votes[vertical ? 1 : 0]
             return masks[i].map { $0.prepared(pose, direct: !field) }
         }
-        if multiscale { return Self.signWords(try await read(crops.flatMap { $0 }, signs: true).compactMap { $0 }) }
-        let threshold: Float = field ? 0.62 : common.isEmpty ? 0.76 : 0.88 / 1.24
+        if multiscale {
+            let options = try await read(crops.flatMap { $0 }, signs: true)
+            var i = 0, lines = [Line]()
+            for (id, group) in crops.enumerated() {
+                for _ in group {
+                    if var line = options[i] { line.proposal = id; lines.append(line) }
+                    i += 1
+                }
+            }
+            return Self.signWords(lines, weights: signVotes, glyphs: glyphScores)
+        }
+        let threshold: Float = field ? 0.62 : 0.76
         return try await best(crops, threshold: threshold, signs: true)
     }
 
@@ -413,30 +436,51 @@ extension OCR {
     }
 
     // Count agreement only at the same location, so repeated signs stay separate.
-    static func signWords(_ lines: [Line]) -> [Line] {
-        var votes = [String: [CGRect]]()
+    static func signWords(_ lines: [Line], weights: [Float]? = nil, glyphs: Bool = false) -> [Line] {
+        let correction = weights?.dropFirst(2).first
+        var votes = [String: [(CGRect, Int)]]()
         var choices = [(source: Int, index: Int, box: CGRect, key: String, score: Float)]()
         for (i, line) in lines.enumerated() where line.confidence > 0.45 {
+            var letters = line.letters[...]
             for (j, w) in line.words.enumerated() {
-                let key = w.text.lowercased().filter { $0.isLetter || $0.isNumber }
-                let n = key.count
-                guard n >= 3 || (n == 2 && line.confidence > 0.69) else { continue }
+                // Count agreement across cases. Keep the winning crop's spelling.
+                let key = glyphs ? w.text.lowercased() : w.text
                 let box = w.box.applying(line.transform)
-                if line.confidence > 0.61 { votes[key, default: []].append(box) }
-                let score = line.confidence + 0.04 * Float(min(n, 10)) - (n == 2 ? 0.04 : 0)
-                    + (key.allSatisfy(\.isNumber) ? 0.08 : 0)
+                if line.confidence > 0.61 { votes[key, default: []].append((box, line.proposal)) }
+                // Estimate uncertainty from the amount of visual evidence, independent of spelling.
+                let adjustment = (correction ?? 0) / sqrt(Float(max(1, w.text.count)))
+                var score = line.confidence + adjustment
+                // Reuse the two agreement weights for weak strokes and clipped ends.
+                if glyphs, let weights {
+                    let part = letters.prefix(w.text.count)
+                    letters = letters.dropFirst(w.text.count)
+                    if let first = part.first, let last = part.last, let low = part.min() {
+                        let mean = part.reduce(0, +) / Float(part.count)
+                        let ends = (first + last) / 2 + mean - 2 * line.confidence
+                        score += weights[0] * (low - line.confidence) + weights[1] * (ends + line.uncertainty)
+                    }
+                }
                 choices.append((i, j, box, key, score))
             }
         }
         for i in choices.indices {
             let item = choices[i]
-            let support = votes[item.key]?.count { overlap($0, item.box) > 0.55 } ?? 0
-            choices[i].score += 0.11 * log1p(Float(support))
+            // Correlated views of one proposal provide less evidence than independent detections.
+            var last = -1, views: Float = 0, groups: Float = 0
+            for (box, id) in votes[item.key] ?? [] where overlap(box, item.box) > 0.55 {
+                views += 1
+                if id != last { groups += 1; last = id }
+            }
+            choices[i].score += (weights?[0] ?? 0.11) * log1p(views) + (weights?[1] ?? 0) * log1p(groups)
         }
-        var selected = [CGRect](), keep = [IndexSet](repeating: [], count: lines.count)
-        for x in choices.filter({ $0.score >= 1.016 }).sorted(by: { $0.score > $1.score }) {
-            if !selected.contains(where: { overlap(x.box, $0) > 0.81 }) {
-                selected.append(x.box)
+        var selected = [(CGRect, String)](), keep = [IndexSet](repeating: [], count: lines.count)
+        let threshold: Float = weights == nil ? 1.016 : correction == nil ? 1.09 : glyphs ? 0.62 : 0.825
+        let limit: CGFloat = correction == nil ? 0.81 : 0.75
+        for x in choices.filter({ $0.score >= threshold }).sorted(by: { $0.score > $1.score }) {
+            if !selected.contains(where: { box, key in
+                overlap(x.box, box) > (weights != nil && x.key == key ? 0.45 : limit)
+            }) {
+                selected.append((x.box, x.key))
                 keep[x.source].insert(x.index)
             }
         }

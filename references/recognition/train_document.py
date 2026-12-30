@@ -7,12 +7,9 @@
 
 import argparse
 import json
-import math
 import random
-import time
-from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
-from itertools import chain, islice, repeat
+from itertools import chain, islice
 from pathlib import Path
 
 import numpy as np
@@ -23,6 +20,8 @@ from holocron.models.recognition import ConvCTCRecognizer, PairwiseLayout
 from holocron.trainer import resolve_device
 from holocron.utils import CTCCodec
 from references.classification._fonts import _sha256
+from references.recognition._training import add_options, blend, calibration, ctc_loss, merge_fonts, optimize, prefetch
+from references.recognition.data import collate_lines
 from references.recognition.ocr import ReceiptReader
 from references.recognition.page_detection import (
     MixedDetector,
@@ -32,85 +31,56 @@ from references.recognition.page_detection import (
     patch,
     upright,
 )
-from references.recognition.runtime import PRINT_ROLES, layout_inputs
-from references.recognition.train import ctc_loss
+from references.recognition.runtime import PRINT_ROLES, decode_boxes, layout_inputs
 from synthetic.documents import lines
 from synthetic.documents.corpus import Corpus
+from synthetic.imaging import resize
 
 
-def optimize(model, loss_fn, lr, steps, stage, *, warmup=False, update_stats=True, groups=None):
-    optimizer = torch.optim.AdamW(groups or model.parameters(), lr=lr)
-    if warmup:
-
-        def rate(step):
-            progress = max(0, (step / steps - 0.16) / 0.84)
-            return min(1.0, 0.04 + step / 250) * (0.53 + 0.47 * math.cos(math.pi * progress))
-
-        schedule = torch.optim.lr_scheduler.LambdaLR(optimizer, rate)
-    else:
-        schedule = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, steps, eta_min=lr * 0.1)
-    model.train(update_stats)
-    started = time.monotonic()
-    history = []
-    losses = []
-    for step in range(1, steps + 1):
-        optimizer.zero_grad(set_to_none=True)
-        loss = loss_fn(model)
-        if not torch.isfinite(loss):
-            raise FloatingPointError(f"non-finite {stage} loss at step {step}")
-        loss.backward()
-        torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
-        optimizer.step()
-        schedule.step()
-        losses.append(loss.item())
-        if step % 200 == 0 or step == steps:
-            summary = {
-                "stage": stage,
-                "step": step,
-                "loss": sum(losses) / len(losses),
-                "seconds": time.monotonic() - started,
-            }
-            print(json.dumps(summary), flush=True)
-            history.append(summary)
-            losses.clear()
-    return history
+def _mixed(base):
+    detector = MixedDetector(codes=True, scenes=base.get("format") == 6, signs=base.get("signs", False))
+    detector.load_state_dict(base["detector"])
+    return detector
 
 
-def train_detector(pages, rng, device, steps, initial=None, slips=None, *, weight=0.2):
-    def windows():
+def train_detector(pages, rng, device, steps, initial=None, slips=None, *, weight=0.2, amp=True, progressive=True):
+    def patches():
         sides = (960, 1088, 1280, 1408, 1536, 1664) if slips else (1024, 1152, 1280, 1408, 1536, 1664)
         till = slips.windows(rng, 6) if slips else None
-        for batch in pages.windows(rng, 12 if slips else 16):
-            samples = [detector_sample(page, rng.choice(sides)) for page in batch]
-            if till:
-                # Narrow receipts run at a lower resolution on the phone.
-                samples.extend(detector_sample(p, rng.choice((608, 704, 768, 864, 960, 1104))) for p in next(till))
-            yield from repeat(samples, 64 if slips else 96)
+        normal = pages.windows(rng, 12 if slips else 16)
+        previous = None
+        for i in range(steps):
+            scale = lines.resolution(i, steps) if progressive else 1.0
+            if previous != scale or i % (64 if slips else 96) == 0:
+                previous = scale
+                data = [detector_sample(p, round(scale * rng.choice(sides))) for p in next(normal)]
+                if till:
+                    # Narrow receipts run at a lower resolution on the phone.
+                    widths = (608, 704, 768, 864, 960, 1104)
+                    data.extend(detector_sample(p, round(scale * rng.choice(widths))) for p in next(till))
+            side = 8 * round(160 * scale / 8)
+            yield torch.from_numpy(np.stack([patch(rng.choice(data), rng, side) for _ in range(6)]))
 
-    samples = windows()
+    samples = prefetch(patches()) if device.type == "cuda" else patches()
     if initial is None:
         model = line_detector()
     else:
         # Direction and code detection share the encoder. Only update the upright decoder.
-        detector = MixedDetector(codes=True)
-        detector.load_state_dict(initial)
+        detector = _mixed(initial)
         model = detector.base.requires_grad_(True)
         model[1].encoder.requires_grad_(False)
     model.to(device)
-    if device.type == "cpu":
+    if device.type in {"cpu", "cuda"}:
         model.to(memory_format=torch.channels_last)
 
     def loss_fn(net):
-        data = next(samples)
-        batch = torch.from_numpy(np.stack([patch(rng.choice(data), rng) for _ in range(6)])).to(device)
+        batch = next(samples).to(device, non_blocking=True)
         return detector_loss(net(batch[:, :1]), batch[:, 1:])
 
     if initial is None:
-        return model, optimize(model, loss_fn, 0.003, steps, "detector")
-    history = optimize(model, loss_fn, 0.00022, steps, "lines", update_stats=False)
-    for key, tensor in detector.cpu().state_dict().items():
-        if tensor.is_floating_point():
-            torch.lerp(initial[key], tensor, weight, out=tensor)
+        return model, optimize(model, loss_fn, 0.003, steps, "detector", amp=amp, warmup=True)
+    history = optimize(model, loss_fn, 0.00022, steps, "lines", update_stats=False, amp=amp)
+    blend(initial["detector"], detector.cpu().state_dict(), weight)
     return detector, history
 
 
@@ -163,55 +133,100 @@ def train_layout(pages, rng, steps):
     return model, optimize(model, loss_fn, 0.002, steps, "layout")
 
 
-def train_reader(pages, fonts, rng, device, steps, initial=None, *, stage="reader"):
-    receipts, fine = stage in {"receipts", "register"}, stage == "print_tuning"
+def _calibrate(reader, pages, rng, device, batches):
+    # Match the narrow padding of inference batches on unaugmented training crops.
+    groups, _ = lines._crops(next(pages.windows(rng)))
+    crops = sorted(chain.from_iterable(groups), key=lambda p: p[0].shape[1] / len(p[0]))
+    if len(crops) < 32:
+        return
+    # Fifteen updates at 0.02 move the running statistics about a quarter of the way.
+    with calibration(reader, 0.02):
+        for start in rng.choices(range(0, len(crops) - 31, 32), k=batches):
+            samples = [(lines.strip_tensor(a, text=t)[0], t) for a, t in crops[start : start + 32]]
+            x, lengths, _ = collate_lines(samples, multiple=16)
+            reader(x.to(device, non_blocking=True), lengths)
+
+
+def _proposals(base, device):
+    model = _mixed(base).base.eval().to(device)
+
+    @torch.inference_mode()
+    def propose(gray, receipt):
+        size = gray.shape[::-1]
+        edge = min(1152, max(640, 448 * max(size) // min(size))) if receipt else 1152
+        shape = tuple(max(8, 8 * round(d * edge / max(size) / 8)) for d in size)
+        x = torch.from_numpy(resize(gray, shape, threads=1).copy()).to(device)
+        out = model(1 - x[None, None] / 255)[0].cpu().numpy()
+        return decode_boxes(out[0], out[1:], size, receipt=receipt)
+
+    return propose
+
+
+def train_reader(
+    pages, fonts, rng, device, steps, initial=None, *, stage="reader", amp=True, progressive=True, propose=None
+):
+    receipts, fine = stage in {"receipts", "register"}, stage in {"print_tuning", "fine_print"}
     codec = CTCCodec(lines.ALPHABET)
     if initial is None:
         model = ConvCTCRecognizer(len(codec.alphabet))
+        crop_rng = deepcopy(rng)
     else:
         model = ReceiptReader(initial) if stage == "receipts" else deepcopy(initial)
+        if stage == "fine_print":
+            # Only the printer corrections participate. Keep even AdamW decay
+            # off the field, key and plate weights when their gain is zero.
+            for layer in model.adjust:
+                layer.plate.requires_grad_(False)
+                layer.field.requires_grad_(False)
     model.to(device)
-    batches = lines.batches(pages, fonts, rng, codec, steps, stage=stage)
+    if device.type == "cuda":
+        model.to(memory_format=torch.channels_last)
+    batches = prefetch(
+        lines.batches(pages, fonts, rng, codec, steps, stage=stage, progressive=progressive, propose=propose)
+    )
 
     def loss_fn(net):
-        nonlocal pending
-        images, lengths, labels, centers = pending.result()
-        pending = worker.submit(next, batches, None)
-        if receipts:
+        images, lengths, labels, centers = next(batches)
+        images = images.to(device, non_blocking=True)
+        if stage == "fine_print":
+            logp = net(images, lengths, profile=0.7)
+        elif receipts:
             end = lengths + torch.randint(4, lengths.shape)
             support = torch.arange(images.shape[-1] // 4) < end[:, None]
-            logp = net(images.to(device), lengths, support=support.to(device))
+            logp = net(images, lengths, support=support.to(device, non_blocking=True))
         else:
-            logp = net(images.to(device), lengths)
+            logp = net(images, lengths)
         if logp.device.type == "mps":
             logp = logp.cpu()
         loss = ctc_loss(logp, lengths, labels, codec)
         if centers is not None:
             # Only live renders have advance labels. Use the same logits as CTC.
-            loss += (0.07 if fine else 0.1) * F.nll_loss(logp.permute(1, 2, 0), centers.to(logp.device))
+            loss += (0.07 if fine else 0.1) * F.nll_loss(
+                logp.permute(1, 2, 0), centers.to(logp.device, non_blocking=True)
+            )
         return loss
 
-    # Keep one batch in flight while the accelerator processes the previous one.
-    with ThreadPoolExecutor(max_workers=1) as worker:
-        pending = worker.submit(next, batches)
-        if stage == "receipts":
-            return model, optimize(model, loss_fn, 0.0015, steps, "receipts", update_stats=False)
-        if initial is None:
-            return model, optimize(model, loss_fn, 0.0016, steps, "reader", warmup=True)
-        if receipts:
-            history = optimize(model, loss_fn, 0.00044, steps, stage, update_stats=False)
-        else:
-            history = optimize(model, loss_fn, 0.000115 if fine else 0.00023, steps, "refine", update_stats=not fine)
-    # Average the weights before and after refinement, keeping one reader at inference.
-    tuned = model.cpu().state_dict()
-    for key, tensor in initial.cpu().state_dict().items():
-        if tensor.is_floating_point():
-            tensor.lerp_(tuned[key], 0.72 if fine else 0.5)
-    return initial, history
+    rates = {
+        "reader": 0.0024,
+        "receipts": 0.0015,
+        "register": 0.00044,
+        "print_tuning": 0.000115,
+        "refine": 0.00023,
+        "fine_print": 0.0012,
+    }
+    history = optimize(
+        model, loss_fn, rates[stage], steps, stage, warmup=initial is None, update_stats=not (receipts or fine), amp=amp
+    )
+    if initial is None and steps >= 100:
+        _calibrate(model, pages, crop_rng, device, min(15, steps // 100))
+    if initial is not None and stage not in {"receipts", "fine_print"}:
+        blend(initial.cpu().state_dict(), model.cpu().state_dict(), 0.72 if fine else 0.5)
+    return model, history
 
 
 def get_parser():
     parser = argparse.ArgumentParser(description=__doc__)
+    add_options(parser, resize=True)
     parser.add_argument("--corpus", required=True, type=Path, help="generated pages.jsonl with its recipe.json")
     parser.add_argument("--font-dir", "--compact", required=True, type=Path, help="fonts used by the corpus recipe")
     parser.add_argument("--synth-ocr", type=Path, help="additional SYNTH-OCR training manifest")
@@ -224,11 +239,10 @@ def get_parser():
         "--tune-lines", type=Path, nargs=2, metavar=("MODEL", "RECEIPTS"), help="refine upright detection"
     )
     parser.add_argument("--line-weight", type=float, default=0.2, help="fraction of tuned decoder weights to keep")
-    tune.add_argument("--tune-print", type=Path, help="refine a format 4 reader on small and typewritten print")
+    tune.add_argument("--tune-print", type=Path, help="refine small print in a format 4 or 6 checkpoint")
     tune.add_argument("--tune-receipts", type=Path, help="adapt only the reader in this checkpoint to thermal print")
     parser.add_argument("--refine-steps", type=int, default=0, help="extra reader updates on worn print")
     parser.add_argument("--seed", type=int, default=610)
-    parser.add_argument("--device", default="auto")
     parser.add_argument("--threads", type=int, default=3)
     parser.add_argument("--detector-device", help="override --device for the independent detection stage")
     parser.add_argument("--detector-threads", type=int, help="override --threads during detector training")
@@ -253,29 +267,26 @@ def main(args):
     detector_device = resolve_device(args.detector_device) if args.detector_device else device
     rng = random.Random(args.seed)  # noqa: S311
     pages = Corpus(args.corpus)
+    training = {"amp": args.amp, "progressive": args.progressive}
     model, receipt_corpus = args.tune_lines or (None, None)
     fonts = None if receipt_corpus else lines.font_data(args.font_dir, pages.recipe["fonts"])
     if checkpoint := args.tune_receipts or args.tune_print or model:
         if args.refine_steps:
             raise ValueError("checkpoint tuning cannot use --refine-steps")
         base = torch.load(checkpoint, map_location="cpu", weights_only=True)
-        versions = (4,) if args.tune_print else (4, 5)
+        versions = (4, 6) if args.tune_print else (4, 5) if args.tune_receipts else (4, 5, 6)
         if base.get("format") not in versions or base["alphabet"] != lines.ALPHABET:
             raise ValueError(f"tuning expects a checkpoint in {versions} with the print alphabet")
+        scenes = base["format"] == 6
         slips = Corpus(receipt_corpus) if receipt_corpus else None
-        recipes = [pages.recipe, slips.recipe] if slips else [pages.recipe]
-        held = set(base["held_out"]).union(*(r["configuration"]["held_out"] for r in recipes))
-        for recipe in recipes:
-            base["fonts"].extend(f for f in recipe["fonts"] if f not in base["fonts"])
-        if any(f["family"] in held for f in base["fonts"]):
-            raise ValueError("a training font belongs to the held-out split")
+        held = merge_fonts(base, pages, slips)
         if args.synth_ocr:
             pages.include(args.synth_ocr, args.reserve or [], held_out=held)
         args.output_dir.mkdir(parents=True, exist_ok=False)
         if slips:
             stage, steps, device = "line_tuning", args.detector_steps, detector_device
             detector, history = train_detector(
-                pages, rng, device, steps, base["detector"], slips, weight=args.line_weight
+                pages, rng, device, steps, base, slips, weight=args.line_weight, **training
             )
             base["detector"] = detector.state_dict()
             pages.sources.update(slips.sources)
@@ -283,18 +294,21 @@ def main(args):
             torch.set_num_threads(args.threads)
             stage, steps = ("receipts" if args.tune_receipts else "print_tuning"), args.reader_steps
             reader = ConvCTCRecognizer(len(lines.ALPHABET))
-            if base["format"] == 5:
-                stage = "register"
-                reader = ReceiptReader(reader)
+            if base["format"] >= 5:
+                stage = "fine_print" if scenes else "register"
+                reader = ReceiptReader(reader, scenes=scenes)
             reader.load_state_dict(base["reader"])
-            tuned, history = train_reader(pages, fonts, rng, device, steps, reader, stage=stage)
-            base["format"] = 5 if args.tune_receipts else 4
+            propose = _proposals(base, device) if scenes else None
+            tuned, history = train_reader(
+                pages, fonts, rng, device, steps, reader, stage=stage, propose=propose, **training
+            )
+            if args.tune_receipts:
+                base["format"] = 5
             base["parameters"]["reader"] = sum(p.numel() for p in tuned.parameters())
             base["reader"] = tuned.cpu().state_dict()
             base.pop("reader_sha256", None)
         base["history"].extend(history)
         base["external_groups"] = sorted(set(base["external_groups"]) | pages.sources)
-        base["held_out"] = sorted(held)
         base[stage] = {
             "base_sha256": _sha256(checkpoint),
             "corpus_sha256": pages.recipe["pages_sha256"],
@@ -303,6 +317,7 @@ def main(args):
             "steps": steps,
             "device": str(device),
             "torch": str(torch.__version__),
+            **training,
         }
         torch.save(base, args.output_dir / "ocr.pth")
         (args.output_dir / "history.json").write_text(json.dumps(history, indent=2) + "\n", encoding="utf-8")
@@ -324,7 +339,7 @@ def main(args):
         "torch": str(torch.__version__),
         "lines": pages.recipe["counts"]["lines"] + extra_lines,
     }
-    detector, det_history = train_detector(pages, rng, detector_device, args.detector_steps)
+    detector, det_history = train_detector(pages, rng, detector_device, args.detector_steps, **training)
     # Keep each stage reproducible when the other stages' budgets change.
     torch.manual_seed(args.seed)
     rng.seed(args.seed)
@@ -333,10 +348,10 @@ def main(args):
     torch.set_num_threads(args.threads)
     torch.manual_seed(args.seed)
     rng.seed(args.seed)
-    reader, reader_history = train_reader(pages, fonts, rng, device, args.reader_steps)
+    reader, reader_history = train_reader(pages, fonts, rng, device, args.reader_steps, **training)
     if args.refine_steps:
         rng.seed(args.seed + 1)
-        reader, extra = train_reader(pages, fonts, rng, device, args.refine_steps, reader, stage="refine")
+        reader, extra = train_reader(pages, fonts, rng, device, args.refine_steps, reader, stage="refine", **training)
         reader_history.extend(extra)
     models = {"detector": detector, "layout": layout, "reader": reader}
     metadata["parameters"] = {name: sum(p.numel() for p in model.parameters()) for name, model in models.items()}

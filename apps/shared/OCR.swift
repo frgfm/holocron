@@ -17,6 +17,9 @@ struct OCR {
         let text: String
         let words: [(text: String, box: CGRect)]
         var role = ""
+        var proposal = 0
+        var letters = [Float]()
+        var uncertainty: Float = 0
     }
 
     private struct Metadata: Decodable {
@@ -26,6 +29,8 @@ struct OCR {
         let alphabet: String
         let roles: [String]
         let scene_order: [Double]?
+        let sign_votes: [Float]?
+        let glyph_scores, fine_print, paper: Bool?
     }
 
     enum Failure: LocalizedError {
@@ -42,6 +47,7 @@ struct OCR {
     private static let edge = 1536
     private static let bandHeight = 384
     var receipt = false
+    private var thermal = true
     var uprightOnly = false // Skip angled detection on automatic receipts and aligned pages.
     private var grayPage: (CGImage, [UInt8])?
     var field = false
@@ -53,21 +59,23 @@ struct OCR {
     private let cameraSizes: Set<SIMD2<Int>>
     private let detectorOutputs: [String]
     private let hasProfile, hasRegister, scenes, street, hasKeys: Bool
+    let finePrint: Bool
     private var narrowFields: Bool { receipt && hasRegister }
     private let reader, layout: MLModel
-    private let router, shortReader: MLModel?
+    private let router, shortReader, paper: MLModel?
     let direction: MLModel?
     let rectify, scored: Bool
+    let signVotes: [Float]?
+    let glyphScores: Bool
+    private var visualSigns: Bool { signVotes?.count == 3 }
     let sceneOrder: [Double]
     private let alphabet: [Character]
-    // A word can also be the beginning of a longer one. True marks a complete word.
-    private(set) var common = [UInt64: Bool]()
     private let roles: [String]
 
     init(directory: URL) async throws {
         @Sendable func load(_ name: String, _ function: String? = nil) async throws -> MLModel {
             let config = MLModelConfiguration()
-            config.computeUnits = name == "camera" ? .cpuAndNeuralEngine : .cpuOnly
+            config.computeUnits = name == "camera" || name == "paper" ? .cpuAndNeuralEngine : .cpuOnly
             if #available(iOS 18, macOS 15, *) {
                 config.functionName = function
                 config.optimizationHints.reshapeFrequency = .infrequent
@@ -86,24 +94,13 @@ struct OCR {
         hasKeys = scenes && info.keys == true
         rectify = street && info.rectify == true
         scored = rectify && info.scored == true
+        signVotes = street ? info.sign_votes : nil
+        if let signVotes, !(2 ... 3).contains(signVotes.count) { throw Failure.model }
+        glyphScores = info.glyph_scores == true && info.sign_votes?.count == 3
         alphabet = Array(info.alphabet)
-        let words = directory.appendingPathComponent("street.words")
-        if street, FileManager.default.fileExists(atPath: words.path) {
-            // The first 63 CTC symbols must be digits, upper case, lower case and space.
-            let bytes = try NSData(contentsOf: words).decompressed(using: .zlib) as Data
-            guard info.alphabet.hasPrefix("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz "),
-                  bytes.allSatisfy({ $0 == 10 || (97 ... 122).contains($0) }) else { throw Failure.model }
-            for word in bytes.split(separator: 10) where (3 ... 12).contains(word.count) {
-                var key: UInt64 = 0
-                for c in word {
-                    if key >= 29 * 29, common[key] == nil { common[key] = false }
-                    key = key * 29 + UInt64(c - 96)
-                }
-                common[key] = true
-            }
-        }
         roles = info.roles
         hasRegister = info.register == true
+        finePrint = scenes && info.fine_print == true
         sceneOrder = info.scene_order ?? []
         guard sceneOrder.isEmpty || (16 ... 17).contains(sceneOrder.count) else { throw Failure.model }
         detectorOutputs = Array(["regions", "oriented", "codes"].prefix(format - 1))
@@ -116,6 +113,7 @@ struct OCR {
         let slots = Array(0 ..< (street ? 5 : 4))
         detectors = try await Self.concurrent(slots) { _ in try await load("detector") }
         let fast = info.accelerated == true
+        paper = info.paper == true ? try await load("paper") : nil
         shortReader = fast ? try await load("reader", "short") : nil
         camera = fast ? try await Self.concurrent(slots) { _ in try await load("camera") } : []
         let shapes = camera.first?.modelDescription.inputDescriptionsByName["images"]?.multiArrayConstraint?.shapeConstraint
@@ -174,10 +172,10 @@ struct OCR {
                     return gray[row * w + (2 * (i % width) + 1) * w / (2 * width)]
                 }
             }
-            if !receipt, let scaled = process(gray, w, width, height, { vImageScale_Planar8(&$0, &$1, nil, 0) }) { return scaled }
+            if !receipt || finePrint, let scaled = process(gray, w, width, height, { vImageScale_Planar8(&$0, &$1, nil, 0) }) { return scaled }
         }
         // Leave other channel orders, profiles and cropped images to Core Graphics.
-        if !rgb, !receipt, uprightOnly || (streetPhoto && max(width, height) > 1024),
+        if !rgb, !receipt || finePrint, uprightOnly || (streetPhoto && max(width, height) > 1024),
            width == image.width, height == image.height,
            image.bitmapInfo.rawValue == CGImageAlphaInfo.noneSkipFirst.rawValue,
            image.bitsPerPixel == 32, image.colorSpace?.name == CGColorSpace.sRGB,
@@ -404,13 +402,16 @@ struct OCR {
                 gray = try pixels(image, width: 128, height: 128)
             }
         }
+        let paper = Ink.levels(gray, 1).1
+        // Bright scans benefit from stronger ink and gap correction. Retain the
+        // original transitions on naturally shaded paper.
+        thermal = paper >= 240 || image.height >= 2 * image.width
         if receipt { return image }
         let aspect = log(Float(image.height) / Float(image.width))
         let inputs = try ["images": tensor(gray.map { Float($0) / 255 }, [1, 1, 128, 128]), "aspect": tensor([aspect], [1])]
         guard let score = try await predict(router, inputs, ["score"]).first?.first else { throw Failure.model }
         // A narrow slip can have very few rows. Keep dense statements on the page path.
         if score > 0 || (aspect > 0.48 && score > -3) { return image }
-        let paper = Ink.levels(gray, 1).1
         let ink = gray.count(where: { Int($0) < paper - 10 })
         if aspect > 0.25, score > -1, paper < 235, 5 * ink < 2 * gray.count { return image }
         // On the thumbnail, aligned print varies more across rows than along them.
@@ -440,8 +441,38 @@ struct OCR {
             }
             if y - before > 3 * 112 { rows += 1 }
         }
-        uprightOnly = rows > 40 && 2 * y > (large ? 5 : 4) * x && !margin(0, 1) && !margin(127, -1)
+        let form = finePrint && !large && paper > 240 && rows > 24 && y > x
+        uprightOnly = form || (rows > 40 && 2 * y > (large ? 5 : 4) * x && !margin(0, 1) && !margin(127, -1))
         return nil
+    }
+
+    private func glyphs(_ a: [UInt8], _ bg: [UInt8], _ w: Int, _ sign: Int, keys: Bool) -> [CGRect] {
+        let h = a.count / w
+        var mask = a.indices.map { Float(sign * (Int(a[$0]) - Int(bg[$0]))) }
+        guard let parts = try? components(&mask, stride: w, width: w, height: h,
+                                          threshold: keys ? 26 : 16, peak: keys ? 45 : 28, minimum: keys ? 12 : 14) else { return [] }
+        return parts.compactMap { q in
+            let y = q.pixels.min()! / w, dy = q.pixels.max()! / w + 1 - y, dx = q.right - q.left
+            let n = q.pixels.count
+            guard (2 ..< 2 * dy).contains(dx), n * 10 >= dx * dy else { return nil }
+            if !keys {
+                guard (8 ... 110).contains(dy), dy < 14 * dx, n * 100 < 96 * dx * dy || dx * 3 < dy else { return nil }
+                return CGRect(x: q.left, y: y, width: dx, height: dy)
+            }
+            guard (6 ..< 100).contains(dy), dy < 7 * dx else { return nil }
+            let p = max(2, dy / 5)
+            guard q.left >= p, q.right + p < w, y >= p, y + dy + p < h else { return nil }
+            let threshold = sign * Int(bg[(y + dy / 2) * w + q.left + dx / 2]) + 20
+            var dirty = 0
+            for i in [y - p, y + dy + p] {
+                for j in q.left - p ... q.right + p where sign * Int(a[i * w + j]) > threshold { dirty += 1 }
+            }
+            for j in [q.left - p, q.right + p] {
+                for i in y - p ... y + dy + p where sign * Int(a[i * w + j]) > threshold { dirty += 1 }
+            }
+            guard dirty <= (dx + dy + 4 * p) / 4 else { return nil }
+            return CGRect(x: q.left - p, y: y - p, width: dx + 2 * p, height: dy + 2 * p)
+        }
     }
 
     // Isolated strokes need a clear border and regular spacing in both axes.
@@ -450,30 +481,11 @@ struct OCR {
         let scale = max(1, Double(max(image.width, image.height)) / 800)
         let w = Int(Double(image.width) / scale), h = Int(Double(image.height) / scale)
         let a = try pixels(image, width: w, height: h)
-        guard let bg = process(a, w, w, h, {
-            vImageBoxConvolve_Planar8(&$0, &$1, nil, 0, 0, 21, 21, 0, vImage_Flags(kvImageEdgeExtend))
-        }) else { return nil }
-        var best = 5, size = 0.0, keys = [CGRect]()
+        guard let bg = mean(a, w, 21) else { return nil }
+        var best = 5, size = 0.0, keys = [CGRect](), bright = false
         for sign in [1, -1] {
-            var mask = a.indices.map { Float(sign * (Int(a[$0]) - Int(bg[$0]))) }
-            guard let parts = try? components(&mask, stride: w, width: w, height: h, threshold: 26, peak: 45, minimum: 12) else { continue }
-            let candidates = parts.compactMap { q -> CGRect? in
-                let y = q.pixels.min()! / w, dy = q.pixels.max()! / w + 1 - y, dx = q.right - q.left
-                guard (6 ..< 100).contains(dy), (2 ..< 2 * dy).contains(dx),
-                      dy < 7 * dx, q.pixels.count * 10 >= dx * dy else { return nil }
-                let p = max(2, dy / 5)
-                guard q.left >= p, q.right + p < w, y >= p, y + dy + p < h else { return nil }
-                let threshold = sign * Int(bg[(y + dy / 2) * w + q.left + dx / 2]) + 20
-                var dirty = 0
-                for i in [y - p, y + dy + p] {
-                    for j in q.left - p ... q.right + p where sign * Int(a[i * w + j]) > threshold { dirty += 1 }
-                }
-                for j in [q.left - p, q.right + p] {
-                    for i in y - p ... y + dy + p where sign * Int(a[i * w + j]) > threshold { dirty += 1 }
-                }
-                guard dirty <= (dx + dy + 4 * p) / 4 else { return nil }
-                return CGRect(x: q.left - p, y: y - p, width: dx + 2 * p, height: dy + 2 * p)
-                    .applying(CGAffineTransform(scaleX: scale, y: scale)).integral
+            let candidates = glyphs(a, bg, w, sign, keys: true).map {
+                $0.applying(CGAffineTransform(scaleX: scale, y: scale)).integral
             }
             guard (6 ... 160).contains(candidates.count) else { continue }
             let spacing = candidates.map { p -> Double in
@@ -491,22 +503,44 @@ struct OCR {
                 let group = candidates.indices.filter { abs(candidates[$0].height - height) < height * 0.36 }
                 let votes = group.count { abs(spacing[$0] - pitch) < pitch * 0.22 }
                 if votes > best && 8 * votes > 3 * group.count {
-                    best = votes; size = height
+                    best = votes; size = height; bright = sign > 0
                     keys = candidates.filter { abs($0.height - height) < height * 0.44 }
                 }
             }
         }
         guard !keys.isEmpty else { return nil }
         let page = try pixels(image, width: image.width, height: image.height)
+        // Estimate the row direction from nearby keys, independent of their labels.
+        var slopes = keys.compactMap { a -> Float? in
+            var distance = Double.infinity, slope: Float?
+            for b in keys {
+                let x = b.midX - a.midX, y = b.midY - a.midY
+                guard abs(x) > size, abs(y) < 0.73 * abs(x) else { continue }
+                let d = hypot(x, y)
+                if d < distance { distance = d; slope = Float(y / x) }
+            }
+            return slope
+        }
+        let tilt = slopes.count >= 4 ? Double(Self.median(&slopes)) : 0
+        let u = normalize(Vec(1, tilt)), v = Vec(-u.y, u.x)
+        let rotated = abs(tilt) > 0.05
         let crops = keys.compactMap { b -> Strip? in
+            if rotated {
+                let r = Region(center: Vec(b.midX, b.midY), x: u * (b.width / 2), y: v * (b.height / 2))
+                let w = max(2, Int((23 * b.width / b.height).rounded()))
+                let ink = Ink(r.sample(page, image.width, size: (w, 28)).data, width: w, bright: bright)
+                return Candidate(ink: ink, region: r).prepared(0, direct: true)
+            }
             guard let (ink, frame) = crop(b, page, image.width) else { return nil }
             return ink.fit(local: b, frame: frame, transform: .identity)
         }
         let lines = try await read(crops, glyph: true).compactMap { $0 }.filter {
-            $0.text.count <= 2 && $0.confidence >= 0.59 && $0.text.allSatisfy { $0.isLetter || $0.isNumber }
+            $0.text.count <= 2 && $0.confidence >= (rotated ? 0.70 : 0.59) && $0.text.allSatisfy { $0.isLetter || $0.isNumber }
         }
-        let good = lines.filter { $0.confidence > 0.86 }
-        guard good.count >= 4, good.count * 5 >= keys.count else { return best >= 12 && best * 4 > keys.count * 3 ? [] : nil }
+        let good = lines.filter { $0.confidence > (rotated ? 0.81 : 0.86) }
+        guard good.count >= 4, good.count * 6 >= keys.count || (good.count >= 8 && 3 * best > keys.count) else {
+            return best >= 12 && best * 4 > keys.count * 3 ? [] : nil
+        }
         let chars = good.filter { $0.text.count == 1 }
         let close = chars.count { q in
             lines.contains { r in
@@ -514,7 +548,9 @@ struct OCR {
             }
         }
         guard close * 4 <= chars.count, Set(chars.map(\.text)).count * 2 >= chars.count, chars.count >= 6 else { return nil }
-        var rows = Self.clusters(lines, size * 0.6, \.box.midY).map { $0.sorted { $0.box.midX < $1.box.midX } }
+        var rows = Self.clusters(lines, size * 0.6) {
+            $0.box.midY - (rotated ? tilt * $0.box.midX : 0)
+        }.map { $0.sorted { $0.box.midX < $1.box.midX } }
         // A heading above a keypad has tighter spacing. Read it as one line.
         for (i, row) in rows.enumerated() where row.count >= 4 {
             guard zip(row, row.dropFirst()).count(where: { $1.box.midX - $0.box.midX < 1.5 * size }) >= 3 else { continue }
@@ -563,28 +599,32 @@ struct OCR {
             sample.indices.dropFirst().filter { abs(Int(sample[$0]) - Int(sample[$0 - 1])) >= 10 }.count >= 1200
         let dark = flat < 1740 && bg < 138 && 2 * bg < hi + lo + 24
         textured = street && hi - lo > 30 && (field ? flat < 3240 : photo || dark)
+        if streetPhoto, max(w, h) >= 1024 { grayPage = (image, try pixels(image, width: w, height: h)) }
         if street, !field, min(w, h) >= 256, w * 10 >= h * 9 {
             // Screen text forms horizontal bands when averaged. Point samples
             // still see the strokes, including light text on a dark display.
             let a = try pixels(image, width: 64, height: 64)
-            var x = 0, y = 0, smooth = 0, alias = 0, rough = 0, last = 0
+            var x = 0, y = 0, smooth = 0, alias = 0
             for j in 8 ..< 56 {
-                var total = 0
                 for i in (j * 64 + 8) ..< (j * 64 + 56) {
                     let dx = abs(Int(a[i]) - Int(a[i + 1])), dy = abs(Int(a[i]) - Int(a[i + 64]))
-                    x += dx; total += dy
+                    x += dx; y += dy
                     if max(dx, dy) < 6 { smooth += 1 }
                     alias += abs(Int(sample[i]) - Int(sample[i + 64]))
                 }
-                y += total
-                if j > 8 { rough += abs(last - total) }
-                last = total
             }
             if w > h && h >= 320 && x < 8 * 48 * 48 && 10 * y > 13 * x && smooth > 1460 && alias > y + 8 * 48 * 48 {
                 textured = false; uprightOnly = true; grayPage = (image, try pixels(image, width: w, height: h))
-            } else if hasKeys, (rough * 100 > 32 * y || !textured), let result = try await keys(image) { return result }
+            } else if hasKeys, let result = try await keys(image) { return result }
+            // Sparse storefronts can lack texture. Reuse the screen test to avoid rows of print.
+            if glyphScores, !textured, !uprightOnly, w > 1024, w * 4 > h * 5, x > y, bg < 224, hi - lo > 48 {
+                let rgb = try pixels(image, width: 32, height: 32, rgb: true)
+                if stride(from: 0, to: rgb.count, by: 4).count(where: { abs(Int(rgb[$0]) - Int(rgb[$0 + 2])) > 24 }) > 52 {
+                    textured = true
+                    grayPage = (image, try pixels(image, width: w, height: h))
+                }
+            }
         }
-        if streetPhoto, max(w, h) > 1024 { grayPage = (image, try pixels(image, width: w, height: h)) }
         if street, !textured, !field, h >= w, h > 1152 {
             // Small print fades when averaged. Large isolated labels survive.
             func edges(_ a: [UInt8]) -> Int {
@@ -701,8 +741,7 @@ struct OCR {
         return try (page, image === guide && page.colorSpace?.model != .rgb ? page : rotate(guide))
     }
 
-    // Partition small items into a bounded number of tasks. Reassemble
-    // in input order so completion order never changes the transcript.
+    // Distribute expensive crops across workers and restore the original order.
     static func concurrent<Input: Sendable, Output: Sendable>(
         _ values: [Input], limit: Int = 6,
         transform: @Sendable @escaping (Input) async throws -> Output
@@ -713,7 +752,7 @@ struct OCR {
             for i in 0 ..< n {
                 tasks.addTask {
                     var chunk: [Output] = []
-                    for j in i * values.count / n ..< (i + 1) * values.count / n {
+                    for j in stride(from: i, to: values.count, by: n) {
                         try Task.checkCancellation()
                         let value = try await transform(values[j])
                         chunk.append(value)
@@ -725,7 +764,7 @@ struct OCR {
             for try await (i, chunk) in tasks {
                 parts[i] = chunk
             }
-            return parts.flatMap { $0 }
+            return values.indices.map { parts[$0 % n][$0 / n] }
         }
     }
 
@@ -737,19 +776,57 @@ struct OCR {
 
     private typealias Maps = (w: Int, h: Int, stride: Int, scale: Vec, normal: [Float], angled: [Float], codes: [Barcode], art: [Float])
 
-    private func detect(_ image: CGImage, edge: Int, codesOnly: Bool = false, level: Int = 0) async throws -> Maps {
-        let scale = Double(edge) / Double(max(image.width, image.height))
+    private func mean(_ a: [UInt8], _ w: Int, _ k: UInt32) -> [UInt8]? {
+        process(a, w, w, a.count / w) {
+            vImageBoxConvolve_Planar8(&$0, &$1, nil, 0, 0, k, k, 0, vImage_Flags(kvImageEdgeExtend))
+        }
+    }
+
+    // Boost faint signs on the smallest view. Read the original pixels.
+    private func contrast(_ a: [UInt8], _ w: Int) -> [UInt8] {
+        guard let bg = mean(a, w, 35) else { return a }
+        var result = a
+        for i in a.indices { result[i] = UInt8(abs(Int(a[i]) - Int(bg[i]))) }
+        guard let spread = mean(result, w, 35) else { return a }
+        let gain = (0 ... 255).map { min(6, 52.8 / (5 + Double($0))) }
+        for i in a.indices {
+            let v = Double(a[i])
+            result[i] = UInt8(clamping: Int(128 + 0.1 * (v - 128) + (v - Double(bg[i])) * gain[Int(spread[i])]))
+        }
+        return result
+    }
+
+    private func detect(_ image: CGImage, edge: Int, codesOnly: Bool = false, level: Int = 0,
+                        crop: CGRect? = nil) async throws -> Maps {
+        let cols = Int(crop?.width ?? CGFloat(image.width))
+        let rows = Int(crop?.height ?? CGFloat(image.height))
+        let scale = Double(edge) / Double(max(cols, rows))
         // Preserve the vertical pitch of fine print while reducing horizontal work.
         let narrow = uprightOnly && !receipt && image.height <= 1152 && !codesOnly
-        let w = max(1, Int((Double(image.width) * scale * (narrow ? 0.85 : 1)).rounded()))
-        let h = max(1, Int((Double(image.height) * scale).rounded()))
-        let width = (w + 7) / 8 * 8, height = (h + 7) / 8 * 8
-        let gray = try pixels(image, width: w, height: h)
+        let w = max(1, Int((Double(cols) * scale * (narrow ? 0.85 : 1)).rounded()))
+        let h = crop == nil ? max(1, Int((Double(rows) * scale).rounded())) : 432
+        // The upright function can process a whole sheet in one call. Pad with
+        // paper to a compiled shape, retaining the unpadded map dimensions.
+        let sheet = uprightOnly && !codesOnly && !field && level == 0 && !sparse && !streetPhoto &&
+            h >= w && h <= 1152 && w <= (h == 1152 ? 1024 : h <= 768 ? 704 : 448) ? paper : nil
+        let width = sheet == nil ? (w + 7) / 8 * 8 : max((w + 63) / 64 * 64, h == 1152 ? 256 : 448)
+        let height = sheet == nil ? (h + 7) / 8 * 8 : max(640, (h + 127) / 128 * 128)
+        let input: [UInt8]
+        if let crop {
+            guard let (page, plane) = grayPage, page === image else { throw Failure.image }
+            guard let scaled = process(plane, cols, w, h, pitch: image.width, { src, dst in
+                src.data += Int(crop.minY) * image.width + Int(crop.minX)
+                src.height = UInt(rows)
+                return vImageScale_Planar8(&src, &dst, nil, 0)
+            }) else { throw Failure.image }
+            input = scaled
+        } else { input = try pixels(image, width: w, height: h) }
+        let gray = level == 3 && signVotes != nil ? contrast(input, w) : input
         // Keep 48 rows of context at each seam, then join the cores
         // before grouping connected pixels. Completion order is irrelevant.
         let extra = level > 0
-        let invert = extra && level < 3
-        let bands = extra ? [0 ..< height] : Self.bands(height: height)
+        let invert = extra && level != 3
+        let bands = extra || sheet != nil ? [0 ..< height] : Self.bands(height: height)
         let outputs = try await Self.concurrent(bands) { [self] band in
             let rows = max(0, band.lowerBound - 48) ..< min(height, band.upperBound + 48)
             let input = try MLMultiArray(shape: [1, 1, NSNumber(value: rows.count), NSNumber(value: width)],
@@ -768,18 +845,18 @@ struct OCR {
                     }
                 }
             }
-            let i = extra ? 1 + level : band.lowerBound / Self.bandHeight
+            let i = extra ? (1 + level) % detectors.count : band.lowerBound / Self.bandHeight
             let fast = wideScene && cameraSizes.contains(SIMD2(width, rows.count))
-            let model = fast ? camera[i] : detectors[i]
+            let model = sheet ?? (fast ? camera[i] : detectors[i])
             var inputs = ["images": input]
             let skip = codesOnly || sparse || streetPhoto
             if model.modelDescription.inputDescriptionsByName["skip"] != nil {
                 let branch: Float = codesOnly ? 2 : skip ? 1 : uprightOnly ? -1 : 0
                 inputs["skip"] = try tensor([branch], [1])
             }
-            // The camera graph has no upright map. Keep the same indices for
-            // both detectors without allocating the missing plane.
-            let names = fast ? ["oriented", "oriented", "codes"] : detectorOutputs
+            // Alias the unused output so all graphs share the same plane indices.
+            let names = sheet != nil ? ["regions", "regions", "codes"] :
+                fast ? ["oriented", "oriented", "codes"] : detectorOutputs
             let output = try await self.outputs(model, inputs, codesOnly ? ["codes"] : names)
             let area = width * rows.count
             let count = area / (scenes ? 16 : 32)
@@ -808,7 +885,7 @@ struct OCR {
             }
             return map
         }
-        let ratio = Vec(Double(image.width) / Double(w), Double(image.height) / Double(h))
+        let ratio = Vec(Double(cols) / Double(w), Double(rows) / Double(h))
         let art = detectorOutputs.count == 3 && !extra ? assemble(codesOnly ? 0 : 2, 8, scenes ? 4 : 2) : []
         let codes = art.isEmpty ? [] : locateCodes(art, stride: width / 8, scale: 8 * ratio, image: image, gray: gray, width: w)
         if codesOnly { return (w, h, width, ratio, [], [], codes, []) }
@@ -824,19 +901,14 @@ struct OCR {
         guard (6 ..< 176).contains(paper - lo), paper < 248 else { return image }
 
         // Subtract the local paper level. Limit the gain in shadows and on blank paper.
-        func mean(_ input: [UInt8], _ divisor: Double) -> [UInt8]? {
-            let k = 1 + 2 * UInt32((Double(min(w, h)) / divisor).rounded())
-            return process(input, w, w, h) {
-                vImageBoxConvolve_Planar8(&$0, &$1, nil, 0, 0, k, k, 0, vImage_Flags(kvImageEdgeExtend))
-            }
-        }
+        func size(_ divisor: Double) -> UInt32 { 1 + 2 * UInt32((Double(min(w, h)) / divisor).rounded()) }
         let gray = try pixels(image, width: w, height: h)
-        guard let bg = mean(gray, 38) else { return image }
+        guard let bg = mean(gray, w, size(38)) else { return image }
         var ink = [UInt8](repeating: 0, count: gray.count)
         for i in gray.indices {
             ink[i] = UInt8(clamping: Int(bg[i]) - Int(gray[i]))
         }
-        guard let depth = mean(ink, 24) else { return image }
+        guard let depth = mean(ink, w, size(24)) else { return image }
         let gain = min(3, max(1, 80 / Float(paper - lo)))
         let gains = (0 ... 255).map { min(4.5 * gain, max(1.25, 40 * gain / (6 + Float($0)))) }
         for i in ink.indices {
@@ -864,14 +936,61 @@ struct OCR {
         } catch Failure.dense where fallback { return [] }
     }
 
+    // Widely spaced letters can produce separate center strips. Group strokes
+    // of similar height along a common baseline, in either contrast polarity.
+    private func lettering(_ image: CGImage) async throws -> [Region] {
+        guard signVotes != nil else { return [] }
+        let scale = 832 / Double(max(image.width, image.height))
+        let w = Int(Double(image.width) * scale), h = Int(Double(image.height) * scale)
+        guard min(w, h) > 17 else { return [] }
+        let a = try pixels(image, width: w, height: h)
+        guard let bg = mean(a, w, 17) else { return [] }
+        let groups = try await Self.concurrent([1, -1]) { [self] sign -> [(Double, Region)] in
+            let boxes = glyphs(a, bg, w, sign, keys: false).sorted { $0.midX < $1.midX }
+            guard boxes.count < 450 else { return [] }
+            var groups = [(Double, Region)]()
+            var used = [Bool](repeating: false, count: boxes.count)
+            for (i, p) in boxes.enumerated() where !used[i] {
+                var heights = [p.height], q = p
+                for j in i + 1 ..< boxes.count {
+                    let b = boxes[j], dx = b.midX - q.midX, dy = b.midY - q.midY
+                    if b.midX - q.maxX > 2 * p.height { break }
+                    let gap = (b.minX - q.maxX) / p.height
+                    guard gap > -0.19, gap < 0.76, abs(b.height / p.height - 1) < 0.37,
+                          dx > 0.21 * p.height, abs(dy) < 0.17 * p.height + dx * 0.42 else { continue }
+                    if heights.count > 1, abs(dy - (q.midY - p.midY) / (q.midX - p.midX) * dx) > p.height * 0.25 { continue }
+                    used[j] = true; heights.append(b.height); q = b
+                }
+                guard heights.count >= 3 else { continue }
+                let u = normalize(Vec(q.midX - p.midX, q.midY - p.midY))
+                let l = Vec(p.minX, p.midY), r = Vec(q.maxX, q.midY), height = heights.sorted()[heights.count / 2]
+                let region = Region(center: (l + r) / (2 * scale), x: u * ((dot(r - l, u) * 0.5 + height * 0.09) / scale),
+                                    y: Vec(-u.y, u.x) * (height * 0.64 / scale))
+                if region.isWord { groups.append((Double(min(8, heights.count)) * sqrt(height), region)) }
+            }
+            return groups
+        }
+        return groups.joined().sorted { $0.0 > $1.0 }.map(\.1)
+    }
+
     // Fit large signs into the detector's receptive field. Read the original ink.
     private func largeSigns(_ image: CGImage) async throws -> [[Region]] {
         guard wideScene else { return [] }
-        return try await Self.concurrent([(1, 992), (2, 688), (3, 448)]) { level, edge in
-            var m = try await detect(image, edge: edge, level: level)
+        async let letters = lettering(image)
+        // A closer view of the central band reuses the first camera band's shape.
+        let w = Double(image.width), h = Double(image.height)
+        let dx = min(w, round(0.71 * max(w, h))), dy = min(h, max(1, round(dx * 432 / 1280)))
+        let band = CGRect(x: round((w - dx) / 2), y: round(0.39 * (h - dy)), width: dx, height: dy)
+        let edges = visualSigns && dx >= 384 && dy < h ? [992, 688, 448, 1280] : [992, 688, 448]
+        var scales = try await Self.concurrent(Array(edges.enumerated())) { i, edge in
+            let crop = i == 3 ? band : nil
+            var m = try await detect(image, edge: edge, level: i + 1, crop: crop)
             let parts = try orientedParts(&m, fallback: true, extra: true)
-            return try await angled(parts, data: m.angled, stride: m.stride / 2, scale: m.scale)
+            let origin = crop.map { Vec($0.minX, $0.minY) } ?? .zero
+            return try await angled(parts, data: m.angled, stride: m.stride / 2, scale: m.scale, offset: origin)
         }
+        try await scales.insert(letters, at: 3)
+        return scales
     }
 
     private func scan(_ sourceImage: CGImage) async throws -> ([Line]?, [Barcode]) {
@@ -888,7 +1007,7 @@ struct OCR {
             else { edge = 400 }
         } else if receipt {
             edge = min(1152, max(clear ? 640 : 704, 448 * max(image.width, image.height) / min(image.width, image.height)))
-        } else if uprightOnly { edge = image.width > image.height ? 864 : image.height > 1152 ? 768 : 1088 }
+        } else if uprightOnly { edge = image.width > image.height ? 864 : image.height > 1152 ? 768 : finePrint ? 1152 : 1088 }
         else if sparse { edge = 1152 }
         else if textured { edge = min(1280, max(960, image.width, image.height)) }
         else if street && image.width > image.height { edge = min(1152, max(768, image.width)) }
@@ -1173,10 +1292,12 @@ struct OCR {
                             threshold: Float, peak: Float, minimum: Int) throws -> [Component]
     {
         var components: [Component] = []
+        var pending = [Int](), indices = [Int]()
         // Eight-connected center strips vote for the upper and lower edges.
         for start in 0 ..< width * h where map[start] >= threshold && start % width < w {
-            var pending = [start], score = -Float.infinity
-            var left = w, right = 0, indices = [Int]()
+            pending.append(start)
+            indices.removeAll(keepingCapacity: true)
+            var score = -Float.infinity, left = w, right = 0
             // Flood contiguous spans instead of pushing all eight neighbours per pixel.
             while let i = pending.popLast() {
                 if map[i] < threshold { continue }
@@ -1207,6 +1328,7 @@ struct OCR {
             if score >= peak, indices.count >= minimum {
                 guard components.count < 1500 else { throw Failure.dense }
                 components.append((left, right, indices, score))
+                indices = []
             }
         }
         return components
@@ -1366,7 +1488,9 @@ struct OCR {
     }
 
     // Contrast, tight ink bounds and bilinear sampling match the training coordinates.
-    private func crop(_ box: CGRect, _ page: [UInt8], _ stride: Int) -> (Ink, CGRect)? {
+    private static let thermalInk = (0 ... 255).map { UInt8((255 * pow(Double($0) / 255, 0.82)).rounded()) }
+
+    private func crop(_ box: CGRect, _ page: [UInt8], _ stride: Int, printed: Bool = false) -> (Ink, CGRect)? {
         let pad = Int((box.height * 0.06).rounded())
         let l = max(0, Int(box.minX) - pad), r = min(stride, Int(box.maxX) + pad)
         let w = r - l, h = Int(box.height)
@@ -1374,6 +1498,21 @@ struct OCR {
         a.reserveCapacity(w * h)
         for y in Int(box.minY) ..< Int(box.maxY) {
             a.append(contentsOf: page[(y * stride + l) ..< (y * stride + r)])
+        }
+        // A form rule at the edge can set the scale for every letter in a field.
+        if printed, let paper = a.max(), let low = a.min(), paper - low > 24 {
+            if h > 5, w > 2 * h {
+                let limit = paper - (paper - low) / 3
+                for i in 0 ..< max(2, h / 4) {
+                    for j in [i, h - 1 - i] where a[j * w ..< j * w + w].count(where: { $0 < limit }) * 4 >= 3 * w {
+                        for k in (2 * j < h ? 0 ..< (j + 1) * w : j * w ..< a.count) { a[k] = paper }
+                    }
+                }
+            }
+            if receipt && thermal {
+                let span = Int(paper - low)
+                for k in a.indices { a[k] = 255 - Self.thermalInk[255 * Int(paper - a[k]) / span] }
+            }
         }
         let ink = Ink(a, width: w)
         let tight = ink.bounds.offsetBy(dx: CGFloat(l), dy: box.minY)
@@ -1481,120 +1620,13 @@ struct OCR {
             }
             guard let best = lines.max(by: { score($0) < score($1) }) else { return nil }
             if wideScene, best.confidence < 0.737, votes[best.text] == 1 { return nil }
-            // Repeated bars often look like a short word. Check a second crop.
-            if signs, !field, best.text.count == 3, best.confidence < threshold + 0.05,
-               Set(best.text).count <= 2, !lines.contains(where: { $0.text == best.text && $0.local.width != best.local.width }) { return nil }
             return best
         }
     }
 
-    // Only re-rank characters the network proposed. A base-29 code fits 12 letters in UInt64.
-    private struct Beam {
-        var score: Float = 0, confidence: Float = 0, prefix: Float = 0
-        var token: UInt64 = 0, key: UInt64 = 0
-        var last = 0, kind = 0, start = 0, end = -1, count = 0, known = 0
-        var emits = false
-
-        mutating func finish(_ words: [UInt64: Bool], wide: Bool) {
-            if (3 ... 12).contains(count - start), words[token] == true {
-                score += wide ? 3.25 + 0.23 * Float(min(10, count - start)) : 4.4
-                known += count - start
-            }
-            token = 0
-            start = count + 1
-        }
-    }
-
-    private func decode(_ logits: [Float], at start: Int, step: Int, frames: Int) -> (String, Float, [Int])? {
-        let wide = wideScene, limit = wide ? 6 : 8
-        var paths = [Beam()], pool = [Beam]()
-        var trail = [(Int, Int, Int)]()
-        var lastTime = -2, previous = 0, greedySum: Float = 0, n: Float = 0
-        for t in 0 ..< frames {
-            let at = start + t * step
-            if logits[at] >= -0.005 { continue }
-            var greedy = 0, level = -Float.infinity
-            pool.removeAll(keepingCapacity: true)
-            for k in 0 ... alphabet.count where logits[at + k] > -6.5 {
-                let score = logits[at + k] + (k == 63 ? (wide ? 2.05 : 1.8) : 0)
-                let p = exp(logits[at + k])
-                if score > level { greedy = k; level = score }
-                let kind = k == 63 ? 0 : k <= 10 ? 3 : k <= 36 ? 2 : k <= 62 ? 1 : 4
-                for var v in paths {
-                    v.score += score
-                    v.emits = k > 0 && (k != v.last || lastTime + 1 != t)
-                    if v.emits {
-                        // Keep a plausible prefix alive until the next character,
-                        // without accumulating a dictionary bonus at every step.
-                        v.score -= v.prefix
-                        v.prefix = 0
-                        if k == 63 { v.finish(common, wide: wide) }
-                        else {
-                            // Penalize abrupt changes of case and mixed letters and digits.
-                            if kind == 4 || (v.kind == 1 && kind == 2) ||
-                                (v.kind == 2 && kind == 1 && v.count > v.start + 1) ||
-                                (v.kind == 3 && kind < 3) || (kind == 3 && (1 ... 2).contains(v.kind))
-                            {
-                                v.score -= 1.15
-                            }
-                            v.token = kind < 3 && v.token != .max ? v.token &* 29 &+ UInt64((k - 11) % 26 + 1) : .max
-                            if wide, kind < 4 { v.score += 0.55 }
-                            if wide, kind < 3, v.count - v.start < 12, let word = common[v.token] {
-                                v.prefix = word ? 3 : 2.3
-                                v.score += v.prefix
-                            }
-                        }
-                        v.kind = kind
-                        v.key = v.key &* 257 &+ UInt64(k)
-                        v.count += 1
-                        v.confidence += p
-                    }
-                    v.last = k
-                    if pool.count == limit, v.score <= pool[limit - 1].score { continue }
-                    // Blanks separate repeated characters, even with the same prefix.
-                    if let pos = pool.firstIndex(where: { $0.key == v.key && $0.last == k }) {
-                        if pool[pos].score >= v.score { continue }
-                        pool.remove(at: pos)
-                    }
-                    pool.insert(v, at: pool.firstIndex { $0.score < v.score } ?? pool.count)
-                    if pool.count > limit { pool.removeLast() }
-                }
-            }
-            swap(&pool, &paths)
-            // Only surviving paths need a backpointer.
-            for i in paths.indices where paths[i].emits {
-                trail.append((paths[i].end, paths[i].last, t))
-                paths[i].end = trail.count - 1
-            }
-            if greedy != 0, greedy != previous || lastTime + 1 != t {
-                greedySum += exp(logits[at + greedy]); n += 1
-            }
-            previous = greedy
-            lastTime = t
-        }
-        for i in paths.indices {
-            paths[i].score -= paths[i].prefix
-            paths[i].finish(common, wide: wide)
-        }
-        guard let best = paths.max(by: { $0.score < $1.score }), best.count > 0 else { return nil }
-        var end = best.end, chars = [Character](), cuts = [Int]()
-        while end >= 0 {
-            let (parent, k, t) = trail[end]
-            chars.append(alphabet[k - 1])
-            if k == 63 { cuts.append(4 * t + 2) }
-            end = parent
-        }
-        let length = Float(best.count)
-        let bonus: Float = best.known == 0 ? 0 : 0.24 * min(1, Float(best.known) / length + 0.15)
-        let confidence = (0.63 * best.confidence / length + 0.37 * greedySum / max(1, n) + bonus) / 1.24
-        return (String(chars.reversed()), confidence, cuts.reversed())
-    }
-
-    func read(_ crops: [Strip], plate: Bool = false, signs: Bool = false, glyph: Bool = false) async throws -> [Line?] {
+    func read(_ crops: [Strip], plate: Bool = false, signs: Bool = false, glyph: Bool = false, printed: Bool = false) async throws -> [Line?] {
         let ids = crops.indices.sorted { crops[$0].pixels.count < crops[$1].pixels.count }
         let classes = alphabet.count + 1
-        // Single-word training crops underrepresent spaces on real signs.
-        let space = signs && !field ? alphabet.firstIndex(of: " ").map { $0 + 1 } : nil
         func width(_ i: Int) -> Int { crops[ids[i]].pixels.count / 32 }
         var batches = [(ArraySlice<Int>, Int)]()
         for start in stride(from: 0, to: ids.count, by: 16) {
@@ -1609,10 +1641,12 @@ struct OCR {
             if cut > start { batches.append((ids[start ..< cut], width(cut - 1) + 12)) }
             batches.append((ids[cut ..< end], pitch))
         }
-        // Pair short and long batches so one worker doesn't get all the padding.
-        let balanced = batches.indices.map { batches[$0.isMultiple(of: 2) ? $0 / 2 : batches.count - 1 - $0 / 2] }
         let short = signs && wideScene ? shortReader : nil
-        let results = try await Self.concurrent(balanced, limit: short == nil ? 4 : 6) { [self] batch, pitch in
+        // Calibrate gaps between strokes and words. All printed glyphs compete on the same scale.
+        let blank: Float = signs && wideScene && visualSigns ? 0.61 : 0
+        let measure = signs && wideScene && glyphScores
+        let space = measure || (printed && receipt && thermal) ? alphabet.firstIndex(of: " ").map { $0 + 1 } : nil
+        let results = try await Self.concurrent(batches, limit: short == nil ? 4 : 6) { [self] batch, pitch in
             let lengths = batch.map { Int32(crops[$0].pixels.count / 128) }
             var buffer = [Float](repeating: 1, count: batch.count * 32 * pitch)
             for (j, id) in batch.enumerated() {
@@ -1628,43 +1662,47 @@ struct OCR {
             ]
             if short == nil, scenes {
                 let key: Float = glyph && hasKeys ? (crops.count == 1 ? -0.7 : -0.62) : 0
-                let profile: [Float] = [receipt ? 1 : 0, signs ? (wideScene ? 3.55 : 4) : field && !plate ? 1 : 0,
-                                        plate ? 1 : key]
-                input["profile"] = try tensor(profile, [3])
+                let ink: Float = printed ? (receipt ? 0.6 : 0.48) : receipt ? 1 : 0
+                let sign: Float = signs ? (wideScene ? 3.55 : 4) : field && !plate ? 1 : 0
+                input["profile"] = try tensor([ink, sign, plate ? 1 : key], [3])
             } else if short == nil, hasProfile {
                 input["profile"] = try tensor([Float(receipt ? 1 : 0)], [1])
             }
-            let logits = try await predict(short ?? reader, input, ["logp"])[0]
-            guard logits.count == pitch / 4 * batch.count * classes else { throw Failure.model }
-            return batch.enumerated().compactMap { j, id -> (Int, Line)? in
-                let strip = crops[id]
-                func line(_ text: String, _ confidence: Float, _ spaces: [Int]) -> Line {
-                    Line(local: strip.local, transform: strip.transform, confidence: confidence,
-                         text: text, words: strip.words(text, spaces: spaces))
-                }
-                if space != nil, !common.isEmpty {
-                    let result = decode(logits, at: j * classes, step: batch.count * classes, frames: Int(lengths[j]))
-                    return result.map { (id, line($0.0, $0.1, $0.2)) }
-                }
-                var last = 0, text = "", confidence: Float = 0, spaces = [Int]()
-                for t in 0 ..< Int(lengths[j]) {
-                    let base = (t * batch.count + j) * classes
-                    // A blank above 90% wins even with the sign reader's space bonus.
-                    if logits[base] > -0.1 { last = 0; continue }
-                    var k = 0
-                    for c in 1 ..< classes where logits[base + c] > logits[base + k] {
-                        k = c
+            let output = try await outputs(short ?? reader, input, ["logp"])[0]
+            guard output.count == pitch / 4 * batch.count * classes else { throw Failure.model }
+            return values(output) { logits in
+                batch.enumerated().compactMap { j, id -> (Int, Line)? in
+                    let strip = crops[id]
+                    var last = 0, text = "", confidence: Float = 0, spaces = [Int]()
+                    var letters = [Float](), uncertainty: Float = 0
+                    for t in 0 ..< Int(lengths[j]) {
+                        let base = (t * batch.count + j) * classes
+                        // A blank above 90% cannot lose to another class.
+                        if logits[base] > -0.1 { last = 0; continue }
+                        var k = 1
+                        for c in 2 ..< classes where logits[base + c] > logits[base + k] { k = c }
+                        if let space, logits[base + space] + 0.8 > max(logits[base + k], logits[base] - blank) {
+                            k = space
+                        } else if logits[base] - blank >= logits[base + k] { k = 0 }
+                        if measure { uncertainty += max(-0.9, logits[base + k]) }
+                        if k > 0, k != last {
+                            text.append(alphabet[k - 1])
+                            if alphabet[k - 1] == " " { spaces.append(4 * t + 2) }
+                            let p = exp(logits[base + k])
+                            confidence += p
+                            if measure {
+                                uncertainty -= max(-5, logits[base + k])
+                                if alphabet[k - 1] != " " { letters.append(p) }
+                            }
+                        }
+                        last = k
                     }
-                    if let space, logits[base + space] + 1.8 > logits[base + k] { k = space }
-                    if k > 0, k != last {
-                        text.append(alphabet[k - 1])
-                        if alphabet[k - 1] == " " { spaces.append(4 * t + 2) }
-                        confidence += exp(logits[base + k])
-                    }
-                    last = k
+                    guard !text.isEmpty else { return nil }
+                    let n = Float(text.count)
+                    return (id, Line(local: strip.local, transform: strip.transform, confidence: confidence / n,
+                                     text: text, words: strip.words(text, spaces: spaces),
+                                     letters: letters, uncertainty: uncertainty / n))
                 }
-                guard !text.isEmpty else { return nil }
-                return (id, line(text, confidence / Float(text.count), spaces))
             }
         }
         var lines = [Line?](repeating: nil, count: crops.count)
@@ -1802,10 +1840,12 @@ struct OCR {
     }
 
     private func upright(_ boxes: [CGRect], _ page: [UInt8], _ width: Int) async throws -> [Line] {
-        let scale = field || (uprightOnly && !receipt && page.count / width > 1152) ? 0.81 : 0.86
+        let height = page.count / width
+        let printed = finePrint && !field && (receipt || (width < height && height <= 1152 && boxes.count >= 8))
+        let scale = field || (uprightOnly && !receipt && height > 1152) ? 0.81 : 0.86
         let inverted = receipt || uprightOnly ? try await upsideDown(boxes, page, width) : false
         let crops = try await Self.concurrent(boxes) { box in
-            guard let (ink, tight) = crop(box, page, width) else {
+            guard let (ink, tight) = crop(box, page, width, printed: printed) else {
                 return Strip(local: box, transform: .identity, pixels: [Float](repeating: 1, count: 384), ink: box, width: 4)
             }
             if inverted {
@@ -1814,7 +1854,7 @@ struct OCR {
             }
             return ink.fit(local: box, frame: tight, transform: .identity, occupancy: scale)
         }
-        return try await read(crops).compactMap { $0 }.filter { $0.confidence >= 0.7 }
+        return try await read(crops, printed: printed).compactMap { $0 }.filter { $0.confidence >= 0.7 }
     }
 
     private func transcribe(_ image: CGImage, _ page: [UInt8], _ boxes: [CGRect], _ regions: [Region]) async throws

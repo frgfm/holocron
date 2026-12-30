@@ -43,15 +43,17 @@ def records():
     return inspect_fonts([SANS, SERIF], CTCCodec(ALPHABET).alphabet)
 
 
-def test_ctc_repeats_spaces_punctuation_and_impossible_alignment():
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
+def test_ctc_repeats_spaces_punctuation_and_impossible_alignment(dtype):
     codec = CTCCodec("AB .")
     assert codec.decode([1, 1, 0, 1, 3, 3, 2, 4, 4]) == "AA B."
     assert not codec.decode([0, 0])
-    probabilities = torch.randn(5, 1, 5).log_softmax(-1).requires_grad_()
+    probabilities = torch.randn(5, 1, 5).log_softmax(-1).to(dtype).requires_grad_()
     loss = train.ctc_loss(probabilities, torch.tensor([5]), ["AAB"], codec)
     loss.backward()
+    assert loss.dtype == torch.float32
     assert torch.isfinite(loss)
-    assert probabilities.grad is not None
+    assert torch.isfinite(probabilities.grad).all()
     with pytest.raises(ValueError, match="repeated"):
         train.ctc_loss(probabilities, torch.tensor([2]), ["AA"], codec)
 
@@ -294,6 +296,7 @@ def test_resume_matches_uninterrupted_optimization(monkeypatch, tmp_path, device
         assert torch.equal(value, actual["model"][key])
     assert expected["history"][-1]["train_loss"] == actual["history"][-1]["train_loss"]
     assert expected["scheduler"] == actual["scheduler"]
+    assert expected["scaler"] == actual["scaler"]
 
 
 def test_character_preprocessing_preserves_punctuation_baseline(records):

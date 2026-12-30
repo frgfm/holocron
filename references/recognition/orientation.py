@@ -17,21 +17,19 @@ _CORNERS = np.array([[0, 1, 2, 3], [1, 0, 3, 2], [3, 2, 1, 0], [2, 3, 0, 1]])
 
 def rectified_strip(image, quad, output=None):
     # Keep array inputs as arrays so many crops can share the same page pixels.
-    points = np.asarray(quad, np.float32)
-    if output:
-        w, h = output
-    else:
-        sides = np.linalg.norm(points - points[[3, 0, 1, 2]], axis=1)
-        w = max(1, round(float((sides[1] + sides[3]) / 2)))
-        h = max(1, round(float((sides[0] + sides[2]) / 2)))
-    return next(rectified_strips(image, points[None], [(w, h)]))
+    return next(rectified_strips(image, [quad], [output] if output else None))
 
 
-def rectified_strips(image, quads, sizes):
+def rectified_strips(image, quads, sizes=None):
+    if not len(quads):
+        return
     # Clip before cropping. Pillow fills out-of-page pixels with black.
     pil = isinstance(image, Image.Image)
     size = image.size if pil else image.shape[::-1]
     points = np.asarray(quads, np.float32)
+    if sizes is None:
+        sides = np.linalg.norm(points - points[:, [1, 2, 3, 0]], axis=2)
+        sizes = np.maximum(1, np.rint((sides[:, :2] + sides[:, 2:]) * 0.5)).astype(int)
     lo = np.clip(np.floor(points.min(1)).astype(int) - 2, 0, np.subtract(size, 1))
     hi = np.clip(np.ceil(points.max(1)).astype(int) + 2, lo + 1, size)
     target = np.float32(sizes)[:, None] * np.float32([[0, 0], [1, 0], [1, 1], [0, 1]])
@@ -43,7 +41,7 @@ def rectified_strips(image, quads, sizes):
         crop = (
             np.asarray(image.crop((*start, *end)).convert("L")) if pil else image[start[1] : end[1], start[0] : end[0]]
         )
-        pixels = warp(crop, matrix, output, border=255, cubic=True)
+        pixels = warp(crop, matrix, tuple(output), border=255, cubic=True)
         yield Image.fromarray(pixels) if pil else pixels
 
 

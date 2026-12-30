@@ -31,7 +31,6 @@ def get_parser():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--font-dir", required=True, type=Path)
     parser.add_argument("--manifest", type=Path)
-    parser.add_argument("--sign-words", type=Path, nargs=2, metavar=("EN", "FR"), help="ranked word lists")
     parser.add_argument("--receipt-layouts", type=Path, help="text-free JSONL from synthetic/receipt_layouts.swift")
     parser.add_argument("--held-out", nargs="+", default=["Noto Serif", "Ubuntu"])
     parser.add_argument("--split", choices=("train", "held"), default="train")
@@ -81,20 +80,12 @@ def main(args):
         "sources": manifest["source_revisions"] if manifest else {},
         "configuration": dict(held_out=args.held_out, split=args.split, **options, seed=args.seed, pages=args.pages),
     }
-    words = [p.read_text(encoding="utf-8").split() for p in args.sign_words or ()]
-    if words:
-        if "signs" not in args.layouts or not all(words):
-            raise ValueError("--sign-words requires signs and two nonempty lists")
-        allowed = set(DOCUMENT_ALPHABET)
-        if any(len(w) > 24 or not allowed.issuperset(w) for group in words for w in group):
-            raise ValueError("expected up to 24 document characters per word")
-        recipe["vocabulary"] = words
     if args.receipt_layouts:
         if not {"receipt", "register"}.intersection(args.layouts):
             raise ValueError("--receipt-layouts needs a receipt or register layout")
         options["templates"] = load_layouts(args.receipt_layouts)
         recipe["receipt_layouts_sha256"] = _sha256(args.receipt_layouts)
-    examples = variants(selected, args.seed, args.pages, **options, vocabulary=words)
+    examples = variants(selected, args.seed, args.pages, **options)
     args.output.mkdir(parents=True, exist_ok=True)
     if any(args.output.iterdir()):
         raise FileExistsError(f"choose an empty directory for the corpus: {args.output}")
