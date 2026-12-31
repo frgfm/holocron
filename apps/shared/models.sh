@@ -4,11 +4,11 @@ set -eu
 
 src=${HOLOCRON_MODELS:-}
 if [ -z "$src" ]; then
-    revision=76afb28ee0de3887dc89ad1631df3c6e8db4f651
+    revision=b8bb2f36f5aab853605fceb14ec83f28db0a0974
     archive=coreml
-    sha=a6b69f244abd69bcadac58e7e26670ec8decbbc6482df1c69ee29d05c89eadb9
+    sha=2fdf82c236037aa580c8cfbdf8c167f64ee54d132ff74b9ca6a7fabc77903afd
     case ${IPHONEOS_DEPLOYMENT_TARGET:-18} in
-        17|17.*) archive=coreml17; sha=a30e4896aaf753f80ca8938373782e607404dc49a26902d4fe7dede0cc6588e7 ;;
+        17|17.*) archive=coreml17; sha=b1f4b413c7197f97ec6084056e6802199259bc112f79176ffd955fee0dba5b46 ;;
     esac
     cache="$HOME/Library/Caches/holocron"
     mkdir -p "$cache"
