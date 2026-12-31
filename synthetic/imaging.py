@@ -68,6 +68,10 @@ def warp(image, matrix, size, *, border=0, cubic=False, threads=4):
 
 def jpeg(image, quality):
     buf = io.BytesIO()
-    Image.fromarray(image).save(buf, format="JPEG", quality=quality)
-    with Image.open(buf) as source:
-        return source.copy()
+    source = image if isinstance(image, Image.Image) else Image.fromarray(image)
+    source.save(buf, format="JPEG", quality=quality)
+    # Camera exports can write this exact stream without decoding and recompressing it.
+    result = Image.open(buf)
+    if result.mode == "RGB":
+        result.info["camera_jpeg"] = buf.getvalue()
+    return result

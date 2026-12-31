@@ -20,6 +20,7 @@ struct OCR {
         var proposal = 0
         var letters = [Float]()
         var uncertainty: Float = 0
+        var revised = false, weakDigit = false
     }
 
     private struct Metadata: Decodable {
@@ -48,6 +49,7 @@ struct OCR {
     private static let bandHeight = 384
     var receipt = false
     private var thermal = true
+    private var corrected = false
     var uprightOnly = false // Skip angled detection on automatic receipts and aligned pages.
     private var grayPage: (CGImage, [UInt8])?
     var field = false
@@ -191,7 +193,8 @@ struct OCR {
                                           space: rgb ? CGColorSpaceCreateDeviceRGB() : CGColorSpaceCreateDeviceGray(),
                                           bitmapInfo: (rgb ? CGImageAlphaInfo.noneSkipLast : .none).rawValue)
             else { throw Failure.image }
-            context.interpolationQuality = sample ? .none : .high
+            let thumbnail = finePrint && width == 128 && height == 128 && image.height >= 1152
+            context.interpolationQuality = sample ? .none : thumbnail ? .medium : .high
             context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
         }
         return plane
@@ -336,6 +339,116 @@ struct OCR {
                        decode: nil, shouldInterpolate: false, intent: .defaultIntent)
     }
 
+    // Estimate a sheet boundary before choosing the print scale. A bright interior
+    // stroke is a poor edge unless the same step continues across most of a side.
+    private func paperView(_ page: CGImage, _ gray: [UInt8]) -> CGImage? {
+        let w = page.width, h = page.height, n = 128
+        guard h * 4 >= w * 5, w >= 220, h >= 600, h <= 6 * w else { return nil }
+        let corner = Int(min(gray[0], gray[n - 1], gray[gray.count - n], gray[gray.count - 1]))
+        guard corner < 232 else { return nil }
+        let center = Int(gray[(n * n + n) / 2])
+        let a = center < 147 && corner > center + 22 ? gray.map { 255 - $0 } : gray
+        // Search inward from each edge. Fit a line through the strongest
+        // transitions, then refine it with just the points that agree.
+        func edge(_ start: Int, _ step: Int, _ row: Int) -> Vec? {
+            var points = [Vec]()
+            for i in stride(from: 7, to: n - 7, by: 2) {
+                let base = start + i * row
+                func level(_ x: Int) -> Int {
+                    let k = base + step * x
+                    return Int(a[k]) + Int(a[k - row]) + Int(a[k + row])
+                }
+                var best = 0, pos = 0
+                for j in 2 ..< 54 {
+                    let inside = level(j) + level(j + 1)
+                    if inside < 610 { continue }
+                    let delta = inside - level(j - 1) - level(j - 2)
+                    let v = min(delta, 444) * (103 - j)
+                    if v > best { pos = j; best = v }
+                }
+                if best > 8300 { points.append(Vec(Double(i) + 0.5, Double(pos))) }
+            }
+            guard points.count >= 15 else { return nil }
+            var matches = 0, m = 0.0, c = 0.0
+            let count = points.count
+            for i in stride(from: 0, to: count / 2, by: 2) {
+                let d = points[i + count / 2] - points[i]
+                let slope = d.y / d.x, intercept = points[i].y - slope * points[i].x
+                let votes = points.count { abs($0.y - $0.x * slope - intercept) < 1.85 }
+                if votes > matches { matches = votes; m = slope; c = intercept }
+            }
+            guard matches >= 14 else { return nil }
+            var x = 0.0, y = 0.0, xx = 0.0, xy = 0.0
+            for p in points where abs(p.y - p.x * m - c) < 1.85 {
+                x += p.x; y += p.y; xx += p.x * p.x; xy += p.x * p.y
+            }
+            let k = Double(matches)
+            m = (xy * k - x * y) / (xx * k - x * x)
+            c = (y - m * x) / (k * Double(n))
+            return abs(m) < 0.58 ? Vec(m, c) : nil
+        }
+        guard let l = edge(0, 1, n), let r = edge(n - 1, -1, n),
+              let t = edge(0, n, 1), let b = edge(n * (n - 1), -n, 1) else { return nil }
+        guard max(abs(t.x), abs(b.x), abs(l.x), abs(r.x)) > 0.043 else { return nil }
+        func cross(_ side: Vec, _ line: Vec) -> Vec {
+            let x = (side.y + side.x * line.y) / (1 - side.x * line.x)
+            return Vec(x, line.y + line.x * x)
+        }
+        let right = Vec(0, 1) - r, bottom = Vec(0, 1) - b
+        let quad = [cross(l, t), cross(right, t), cross(right, bottom), cross(l, bottom)]
+        guard quad.allSatisfy({ max(abs($0.x - 0.5), abs($0.y - 0.5)) <= 0.51 }) else { return nil }
+        let q = quad.map { $0 * Vec(Double(w), Double(h)) }
+        let sides = (0 ..< 4).map { length(q[$0] - q[($0 + 1) % 4]) }
+        guard min(sides[0], sides[2]) > 0.30 * Double(w), min(sides[1], sides[3]) > 0.45 * Double(h) else { return nil }
+        // Reject lines printed inside the sheet. All four edges must separate
+        // a light page from darker surroundings over most of their length.
+        func level(_ p: Vec) -> Int {
+            Int(a[min(n - 1, max(0, Int(p.y))) * n + min(n - 1, max(0, Int(p.x)))])
+        }
+        for i in quad.indices {
+            let from = quad[i] * Double(n), d = quad[(i + 1) % 4] * Double(n) - from
+            let normal = normalize(Vec(-d.y, d.x))
+            var support = 0
+            for j in 2 ... 22 {
+                let p = from + d * (Double(j) / 24)
+                let inside = level(p + normal * 2) + level(p + normal * 4)
+                let near = level(p - normal * 2) + level(p - normal * 4)
+                let far = level(p - normal * 7) + level(p - normal * 10)
+                if inside > max(208, near + 48, far + 32) { support += 1 }
+            }
+            if support < 13 { return nil }
+        }
+        // Preserve the proportions of a narrow roll. The warp uses a bottom-left origin.
+        let ratio = sqrt(sides[0] * sides[2] / (sides[1] * sides[3]))
+        let height = min(1664, h, Int((Double(w) / ratio).rounded()))
+        let width = min(w, Int((Double(height) * ratio).rounded()))
+        guard height * 5 >= width * 6 else { return nil }
+        var src = q.map { (Float($0.x), Float(h) - Float($0.y)) }
+        // Near a photo boundary there is little background to separate a rule from the end of the roll.
+        let pad = Float(height) / 32
+        let head = Float(height) - (min(quad[0].y, quad[1].y) < 0.05 ? pad : 0)
+        let foot = max(quad[2].y, quad[3].y) > 0.95 ? pad : 0
+        var dst: [(Float, Float)] = [(0, head), (Float(width), head), (Float(width), foot), (0, foot)]
+        var matrix = vImage_PerpsectiveTransform()
+        guard vImageGetPerspectiveWarp(&src, &dst, &matrix, 0) == 0 else { return nil }
+        guard let space = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
+        func surface(_ cols: Int, _ rows: Int) -> CGContext? {
+            CGContext(data: nil, width: cols, height: rows, bitsPerComponent: 8, bytesPerRow: 4 * cols,
+                      space: space, bitmapInfo: CGImageAlphaInfo.noneSkipFirst.rawValue)
+        }
+        guard let input = surface(w, h), let output = surface(width, height),
+              let data = input.data, let pixels = output.data else { return nil }
+        input.draw(page, in: CGRect(x: 0, y: 0, width: w, height: h))
+        var source = vImage_Buffer(data: data, height: UInt(h), width: UInt(w), rowBytes: input.bytesPerRow)
+        var target = vImage_Buffer(data: pixels, height: UInt(height), width: UInt(width), rowBytes: output.bytesPerRow)
+        let status = withExtendedLifetime((input, output)) {
+            var white = [UInt8](repeating: 255, count: 4)
+            return vImagePerspectiveWarp_ARGB8888(&source, &target, nil, &matrix, Int32(kvImageInterpolationLinear),
+                                                   &white, vImage_Flags(kvImageBackgroundColorFill))
+        }
+        return status == kvImageNoError ? output.makeImage() : nil
+    }
+
     // Vision supplies the four paper edges only. All text is read by HolOCRon.
     private static let ci = CIContext(options: [.cacheIntermediates: false])
     private func perspective(_ image: CGImage) -> ((CGImage) -> CGImage?)? {
@@ -384,10 +497,17 @@ struct OCR {
     }
 
     // Choose the receipt detector scale, row order and thermal reader together.
-    mutating func slip(_ page: CGImage, trim: Bool) async throws -> CGImage? {
+    mutating func slip(_ page: inout CGImage, trim: Bool) async throws -> CGImage? {
         guard let router, page.height >= page.width else { return nil }
+        var gray = try pixels(page, width: 128, height: 128)
+        if trim && finePrint && !receipt, let sheet = paperView(page, gray) {
+            corrected = true
+            page = sheet
+            uprightOnly = true
+            grayPage = (sheet, try pixels(sheet, width: sheet.width, height: sheet.height))
+            gray = try pixels(sheet, width: 128, height: 128)
+        }
         var image = page
-        var gray = try pixels(image, width: 128, height: 128)
         // A scanner can put a small slip on a much larger white sheet.
         var l = 128, t = 128, r = 0, b = 0
         for i in gray.indices where trim && gray[i] < 238 {
@@ -442,7 +562,7 @@ struct OCR {
             if y - before > 3 * 112 { rows += 1 }
         }
         let form = finePrint && !large && paper > 240 && rows > 24 && y > x
-        uprightOnly = form || (rows > 40 && 2 * y > (large ? 5 : 4) * x && !margin(0, 1) && !margin(127, -1))
+        uprightOnly = corrected || form || (rows > 40 && 2 * y > (large ? 5 : 4) * x && !margin(0, 1) && !margin(127, -1))
         return nil
     }
 
@@ -688,12 +808,14 @@ struct OCR {
         let a = try pixels(guide, width: w, height: h)
         let corners = [a[0], a[w - 1], a[a.count - w], a[a.count - 1]]
         // Keep the original tilt-only preprocessing for format 2 checkpoints.
-        if !field, (!uprightOnly || image.width < 768 || (!receipt && image.height >= image.width)), direction != nil,
+        if !corrected, !field, direction != nil, !finePrint || image.height * 4 < image.width * 5,
+           !uprightOnly || image.width < 768 || (!receipt && image.height >= image.width),
            corners.filter({ $0 < 235 }).count >= 3, let warp = perspective(guide),
            let page = warp(image), let input = image === guide ? page : warp(guide) {
             return (page, input)
         }
         let ratio = Double(image.width) * Double(h) / Double(image.height * w)
+        let edges = (w ..< (h - 1) * w).map { abs(Int(a[$0 - w]) - Int(a[$0 + w])) }
         @Sendable func score(_ k: Int) -> Double {
             let slope = Double(k) * Double.pi / 1440 * ratio
             let offsets = (0 ..< w).map { Int((slope * Double($0 - w / 2)).rounded()) }
@@ -703,7 +825,7 @@ struct OCR {
                 for x in 2 ..< w - 2 {
                     let r = y + offsets[x]
                     if r < 1 || r >= h - 1 { continue }
-                    let edge = abs(Int(a[(r - 1) * w + x]) - Int(a[(r + 1) * w + x]))
+                    let edge = edges[(r - 1) * w + x]
                     if x < w / 2 { left += edge } else { right += edge }
                 }
                 energy += Double(left * left + right * right)
@@ -715,22 +837,30 @@ struct OCR {
         guard let best = scores.indices.max(by: { scores[$0] < scores[$1] }),
               scores[best] > scores[angles.count / 2] * (field ? 1.05 : 1.015) else { return (image, guide) }
         let angle = angles[best]
+        let slip = receipt && uprightOnly && finePrint
+        if slip && abs(angle) <= 3 { return (image, guide) }
         let width = image.width, height = image.height
         func rotate(_ source: CGImage, color: Bool = false) throws -> CGImage {
+            let rgb = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
             guard let ctx = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
-                                      space: color ? CGColorSpaceCreateDeviceRGB() : CGColorSpaceCreateDeviceGray(),
-                                      bitmapInfo: color ? CGImageAlphaInfo.noneSkipLast.rawValue : 0)
+                                      space: color ? rgb : CGColorSpaceCreateDeviceGray(),
+                                      bitmapInfo: color ? CGImageAlphaInfo.noneSkipFirst.rawValue : 0)
             else { throw Failure.image }
             let rect = CGRect(x: 0, y: 0, width: width, height: height)
             ctx.setFillColor(gray: 1, alpha: 1); ctx.fill(rect)
             ctx.translateBy(x: rect.midX, y: rect.midY)
             ctx.rotate(by: CGFloat(angle) * .pi / 1440)
-            ctx.interpolationQuality = .high
+            ctx.interpolationQuality = color && slip ? .low : .high
             ctx.draw(source, in: rect.offsetBy(dx: -rect.midX, dy: -rect.midY))
             guard let result = ctx.makeImage() else { throw Failure.image }
             return result
         }
         let page = try rotate(image, color: image.colorSpace?.model == .rgb)
+        // The aligned colour frame already contains the rotated receipt. Reuse its luminance.
+        if slip && image === guide {
+            grayPage = (page, try pixels(page, width: width, height: height))
+            return (page, page)
+        }
         if !receipt, image === guide, let (source, gray) = grayPage, source === image,
            let rotated = process(gray, width, width, height, {
                vImageRotate_Planar8(&$0, &$1, nil, Float(angle) * .pi / 1440, 255, vImage_Flags(kvImageBackgroundColorFill))
@@ -802,7 +932,7 @@ struct OCR {
         let rows = Int(crop?.height ?? CGFloat(image.height))
         let scale = Double(edge) / Double(max(cols, rows))
         // Preserve the vertical pitch of fine print while reducing horizontal work.
-        let narrow = uprightOnly && !receipt && image.height <= 1152 && !codesOnly
+        let narrow = uprightOnly && !receipt && (corrected || image.height <= 1152) && !codesOnly
         let w = max(1, Int((Double(cols) * scale * (narrow ? 0.85 : 1)).rounded()))
         let h = crop == nil ? max(1, Int((Double(rows) * scale).rounded())) : 432
         // The upright function can process a whole sheet in one call. Pad with
@@ -1007,7 +1137,8 @@ struct OCR {
             else { edge = 400 }
         } else if receipt {
             edge = min(1152, max(clear ? 640 : 704, 448 * max(image.width, image.height) / min(image.width, image.height)))
-        } else if uprightOnly { edge = image.width > image.height ? 864 : image.height > 1152 ? 768 : finePrint ? 1152 : 1088 }
+        } else if corrected { edge = 1152 }
+        else if uprightOnly { edge = image.width > image.height ? 864 : image.height > 1152 ? 768 : finePrint ? 1152 : 1088 }
         else if sparse { edge = 1152 }
         else if textured { edge = min(1280, max(960, image.width, image.height)) }
         else if street && image.width > image.height { edge = min(1152, max(768, image.width)) }
@@ -1569,35 +1700,56 @@ struct OCR {
             self.h = Int(bounds.height)
         }
 
-        // Both readers sample the same ink rectangle, with paper beyond its edges.
-        @inline(__always) func sample(_ fx: Double, _ fy: Double, flip: Int = 0) -> Float {
-            let x = Int(floor(fx)), y = Int(floor(fy))
-            let u = Float(fx - Double(x)), v = Float(fy - Double(y))
-            func pixel(_ i: Int, _ j: Int) -> Float {
-                guard i >= 0, i < w, j >= 0, j < h else { return 0 }
-                let col = flip & 1 == 0 ? i : w - i - 1
-                let row = flip & 2 == 0 ? j : h - j - 1
-                return Float(data[offset + row * pitch + col])
-            }
-            let a = pixel(x, y) * (1 - u) + pixel(x + 1, y) * u
-            let b = pixel(x, y + 1) * (1 - u) + pixel(x + 1, y + 1) * u
-            return (1 - v) * a + v * b
+        // A tap outside the ink box has zero weight. Reuse each horizontal pair on all 32 rows.
+        private typealias Pair = (Int, Int, Float, Float)
+        private func blend(_ x: Double, _ n: Int, _ mirror: Bool) -> Pair {
+            let i = Int(floor(x)), t = Float(x - Double(i))
+            let a = mirror ? n - 1 - i : i, b = mirror ? a - 1 : a + 1
+            let l = min(n - 1, max(0, a)), r = min(n - 1, max(0, b))
+            return (l, r, a == l ? 1 - t : 0, b == r ? t : 0)
+        }
+
+        @inline(__always) private func pixel(_ x: Pair, _ y: Pair) -> Float {
+            let (l, r, u, s) = x, (top, bottom, v, t) = y
+            let a = offset + top * pitch, b = offset + bottom * pitch
+            let p = Float(data[a + l]) * u + Float(data[a + r]) * s
+            let q = Float(data[b + l]) * u + Float(data[b + r]) * s
+            return v * p + t * q
+        }
+
+        func sample(_ x: Double, _ y: Double) -> Float {
+            w > 0 && h > 0 ? pixel(blend(x, w, false), blend(y, h, false)) : 0
         }
 
         func fields(_ box: CGRect, _ frame: CGRect) -> [Strip] {
             [0.81, 0.74, 0.69].map { fit(local: box, frame: frame, transform: .identity, occupancy: $0) }
         }
 
-        func fit(local: CGRect, frame: CGRect, transform: CGAffineTransform, flip: Int = 0, occupancy: Double = 0.86) -> Strip {
+        func fit(local: CGRect, frame: CGRect, transform: CGAffineTransform, flip: Int = 0, occupancy: Double = 0.86,
+                 ratio: Double = 1, smooth: Bool = false) -> Strip {
             let scale = 32 * occupancy / bounds.height
-            let width = min(4096, max(4, Int((scale * bounds.width).rounded())))
+            let width = min(4096, max(4, Int((scale * bounds.width * ratio).rounded())))
             let pitch = (width + 11) / 4 * 4
             var result = [Float](repeating: 1, count: 32 * pitch)
+            let columns = (0 ..< pitch).map { i in
+                blend((Double(i) - 3.5) * bounds.width / Double(width) - 0.5, w, flip & 1 != 0)
+            }
             for j in 0 ..< 32 {
                 let y = (Double(j) - 15.5) / scale + (bounds.height - 1) / 2
-                for i in 0 ..< pitch {
-                    let x = (Double(i) - 3.5) * bounds.width / Double(width) - 0.5
-                    result[j * pitch + i] = 1 - sample(x, y, flip: flip) / 127.5
+                let row = blend(y, h, flip & 2 != 0)
+                if row.2 == 0 && row.3 == 0 { continue }
+                for i in columns.indices {
+                    result[j * pitch + i] = 1 - pixel(columns[i], row) / 127.5
+                }
+            }
+            if smooth {
+                // Suppress the pin grid on one alternate view.
+                var a = result
+                for i in 1 ..< result.count - 1 {
+                    a[i] += 0.25 * (result[i - 1] + result[i + 1] - 2 * result[i])
+                }
+                for i in pitch ..< result.count - pitch {
+                    result[i] = a[i] + 0.25 * (a[i - pitch] + a[i + pitch] - 2 * a[i])
                 }
             }
             return Strip(local: local, transform: transform, pixels: result, ink: frame, width: width)
@@ -1648,18 +1800,20 @@ struct OCR {
         let space = measure || (printed && receipt && thermal) ? alphabet.firstIndex(of: " ").map { $0 + 1 } : nil
         let results = try await Self.concurrent(batches, limit: short == nil ? 4 : 6) { [self] batch, pitch in
             let lengths = batch.map { Int32(crops[$0].pixels.count / 128) }
-            var buffer = [Float](repeating: 1, count: batch.count * 32 * pitch)
-            for (j, id) in batch.enumerated() {
-                let crop = crops[id].pixels, w = crop.count / 32
-                for y in 0 ..< 32 {
-                    let start = (j * 32 + y) * pitch
-                    buffer.replaceSubrange(start ..< start + w, with: crop[y * w ..< (y + 1) * w])
+            let images = try MLMultiArray(shape: [batch.count, 1, 32, pitch].map(NSNumber.init(value:)), dataType: .float32)
+            try images.withUnsafeMutableBytes { raw, strides in
+                guard strides[3] == 1 else { throw Failure.model }
+                let dst = raw.bindMemory(to: Float.self)
+                for (j, id) in batch.enumerated() {
+                    let crop = crops[id].pixels, w = crop.count / 32
+                    for y in 0 ..< 32 {
+                        let start = j * strides[0] + y * strides[2]
+                        _ = dst[start ..< start + w].update(from: crop[y * w ..< (y + 1) * w])
+                        for x in w ..< pitch { dst[start + x] = 1 }
+                    }
                 }
             }
-            var input = try [
-                "images": tensor(buffer, [batch.count, 1, 32, pitch]),
-                "lengths": tensor(lengths, [batch.count]),
-            ]
+            var input = try ["images": images, "lengths": tensor(lengths, [batch.count])]
             if short == nil, scenes {
                 let key: Float = glyph && hasKeys ? (crops.count == 1 ? -0.7 : -0.62) : 0
                 let ink: Float = printed ? (receipt ? 0.6 : 0.48) : receipt ? 1 : 0
@@ -1674,13 +1828,14 @@ struct OCR {
                 batch.enumerated().compactMap { j, id -> (Int, Line)? in
                     let strip = crops[id]
                     var last = 0, text = "", confidence: Float = 0, spaces = [Int]()
-                    var letters = [Float](), uncertainty: Float = 0
+                    var letters = [Float](), uncertainty: Float = 0, weak = false
                     for t in 0 ..< Int(lengths[j]) {
                         let base = (t * batch.count + j) * classes
                         // A blank above 90% cannot lose to another class.
                         if logits[base] > -0.1 { last = 0; continue }
-                        var k = 1
-                        for c in 2 ..< classes where logits[base + c] > logits[base + k] { k = c }
+                        var winner: vDSP_Length = 0, value: Float = 0
+                        vDSP_maxvi(logits.baseAddress! + base + 1, 1, &value, &winner, vDSP_Length(classes - 1))
+                        var k = Int(winner) + 1
                         if let space, logits[base + space] + 0.8 > max(logits[base + k], logits[base] - blank) {
                             k = space
                         } else if logits[base] - blank >= logits[base + k] { k = 0 }
@@ -1690,6 +1845,7 @@ struct OCR {
                             if alphabet[k - 1] == " " { spaces.append(4 * t + 2) }
                             let p = exp(logits[base + k])
                             confidence += p
+                            if receipt && p < 0.90 && alphabet[k - 1].isNumber { weak = true }
                             if measure {
                                 uncertainty -= max(-5, logits[base + k])
                                 if alphabet[k - 1] != " " { letters.append(p) }
@@ -1701,7 +1857,7 @@ struct OCR {
                     let n = Float(text.count)
                     return (id, Line(local: strip.local, transform: strip.transform, confidence: confidence / n,
                                      text: text, words: strip.words(text, spaces: spaces),
-                                     letters: letters, uncertainty: uncertainty / n))
+                                     letters: letters, uncertainty: uncertainty / n, weakDigit: weak))
                 }
             }
         }
@@ -1841,20 +1997,62 @@ struct OCR {
 
     private func upright(_ boxes: [CGRect], _ page: [UInt8], _ width: Int) async throws -> [Line] {
         let height = page.count / width
-        let printed = finePrint && !field && (receipt || (width < height && height <= 1152 && boxes.count >= 8))
-        let scale = field || (uprightOnly && !receipt && height > 1152) ? 0.81 : 0.86
+        let printed = finePrint && !field && (receipt || corrected || (width < height && height <= 1152 && boxes.count >= 8))
+        let scale = field || (uprightOnly && !receipt && height > 1152 && !corrected) ? 0.81 : 0.86
         let inverted = receipt || uprightOnly ? try await upsideDown(boxes, page, width) : false
-        let crops = try await Self.concurrent(boxes) { box in
+        let strips = try await Self.concurrent(boxes) { box -> (Strip, Ink?) in
             guard let (ink, tight) = crop(box, page, width, printed: printed) else {
-                return Strip(local: box, transform: .identity, pixels: [Float](repeating: 1, count: 384), ink: box, width: 4)
+                return (Strip(local: box, transform: .identity, pixels: [Float](repeating: 1, count: 384), ink: box, width: 4), nil)
             }
-            if inverted {
-                let turn = CGAffineTransform(a: -1, b: 0, c: 0, d: -1, tx: 2 * box.midX, ty: 2 * box.midY)
-                return ink.fit(local: box, frame: tight.applying(turn), transform: turn, flip: 3, occupancy: scale)
-            }
-            return ink.fit(local: box, frame: tight, transform: .identity, occupancy: scale)
+            let turn = inverted ? CGAffineTransform(a: -1, b: 0, c: 0, d: -1, tx: 2 * box.midX, ty: 2 * box.midY) : .identity
+            let strip = ink.fit(local: box, frame: tight.applying(turn), transform: turn, flip: inverted ? 3 : 0, occupancy: scale)
+            return (strip, printed ? ink : nil)
         }
-        return try await read(crops, printed: printed).compactMap { $0 }.filter { $0.confidence >= 0.7 }
+        let crops = strips.map { $0.0 }
+        var lines = try await read(crops, printed: printed)
+        if printed {
+            let ids = lines.indices.filter { i in
+                guard let line = lines[i] else { return false }
+                return line.confidence > 0.44 && line.confidence < (receipt ? 0.92 : 0.945)
+            }
+            if (1 ... 160).contains(ids.count), ids.reduce(0, { $0 + crops[$1].width }) <= 17000 {
+                let more = try await Self.concurrent(ids) { i -> [Strip] in
+                    let c = crops[i], box = c.local, flip = inverted ? 3 : 0
+                    guard let ink = strips[i].1 else { return [c] }
+                    func fit(_ scale: Double, _ ratio: Double) -> Strip {
+                        ink.fit(local: box, frame: c.ink, transform: c.transform, flip: flip,
+                                occupancy: scale, ratio: ratio, smooth: receipt && ratio > 1)
+                    }
+                    if receipt {
+                        return thermal && !corrected ? [fit(0.79, 0.99), fit(0.86, 1.20)] : [fit(0.82, 1.15)]
+                    }
+                    // A nearby rule or the tail of an adjacent line can shrink the type in a short field.
+                    let first = fit(0.79, 0.99)
+                    guard !corrected, box.height > 4,
+                          let (cut, b) = crop(box.insetBy(dx: 0, dy: box.height > 17 ? 2 : 1), page, width, printed: true)
+                    else { return [first] }
+                    let alt = cut.fit(local: box, frame: b.applying(c.transform), transform: c.transform, flip: flip, occupancy: 0.79)
+                    return first.pixels == alt.pixels ? [first] : [first, alt]
+                }
+                let extra = try await read(more.flatMap { $0 }, printed: true)
+                var cursor = 0
+                for (j, i) in ids.enumerated() {
+                    let end = cursor + more[j].count
+                    let group = ([lines[i]] + extra[cursor ..< end]).compactMap { $0 }
+                    cursor = end
+                    guard let prior = lines[i] else { continue }
+                    func rank(_ line: Line) -> Float {
+                        let votes = group.count { $0.text == line.text }
+                        return line.confidence + 0.043 * Float(votes) + (line.text == prior.text ? 0.009 : 0)
+                    }
+                    guard var pick = group.max(by: { rank($0) < rank($1) }), pick.confidence >= 0.74,
+                          pick.text != prior.text || prior.confidence < 0.7 else { continue }
+                    pick.revised = true
+                    lines[i] = pick
+                }
+            }
+        }
+        return lines.compactMap { $0 }.filter { $0.confidence >= 0.7 }
     }
 
     private func transcribe(_ image: CGImage, _ page: [UInt8], _ boxes: [CGRect], _ regions: [Region]) async throws

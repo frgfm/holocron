@@ -22,6 +22,7 @@ from references.recognition.orientation import axes, rectified_strips
 from references.recognition.runtime import fit, ink, sign_ink
 from synthetic.imaging import jpeg, resize, warp
 
+from .capture import pin_grid
 from .layout import TYPE_FONTS, _amount, _paragraph
 from .raster import native_strips
 from .receipts import receipt_text, register_field, thermal
@@ -269,23 +270,33 @@ def _printed(a, text, rng, till):
     # Quantize the print grid first. A scanner samples the already damaged ink.
     h, w = a.shape
     if till:
-        rows = rng.randint(11, 24)
-        cols = max(4 * len(text), round(w * rows / h * rng.uniform(0.6, 1.05)))
-        a = thermal(resize(a, (cols, rows), threads=1), rng)
-        pitch = rng.uniform(1, 2)
-        image = Image.fromarray(a).resize((round(cols * pitch), round(rows * pitch)), Image.Resampling.NEAREST)
-        a = _blur(np.asarray(image), pitch * rng.uniform(0.3, 0.7))
+        rows = rng.randint(10, 25)
+        cols = max(3 * len(text), round(w * rows / h * rng.triangular(0.5, 1, 0.72)))
+        a = resize(a, (cols, rows), threads=1)
+        pitch = rng.triangular(0.86, 2.85, 1.5)
+        size = round(cols * pitch), round(rows * pitch)
+        image = Image.fromarray(255 - thermal(a, rng))
+        pins = pitch > 1.5 and rng.random() < 0.6
+        image = pin_grid(image, size, pitch, rng) if pins else image.resize(size, Image.Resampling.BILINEAR)
+        a = _blur(255 - np.asarray(image), pitch * rng.uniform(0.15, 0.48))
     else:
-        a = _blur(a, rng.uniform(0.2, 0.75))
+        a = _blur(a, rng.uniform(0.16, 0.65))
         noise = np.random.default_rng(rng.getrandbits(64))
         cutoff = rng.randint(68, 155)
-        a = (a > noise.integers(cutoff - 30, cutoff + 31, a.shape, dtype=np.uint8)).astype(np.uint8) * 255
-        if rng.random() < 0.24:
-            a = np.pad(a, ((0, rng.randint(1, 6)), (0, 0)))
-            a[-rng.randint(1, 3) :] = rng.randrange(142, 256)
-        rows = rng.randint(8, 15)
-        cols = max(4 * len(text), round(w * rows / h * rng.uniform(0.86, 1.2)))
-        a = np.asarray(Image.fromarray(a).resize((cols, round(len(a) * rows / h)), Image.Resampling.BICUBIC))
+        cut = noise.integers(cutoff - 26, cutoff + 27, a.shape, dtype=np.int16)
+        cut += noise.integers(-24, 25, w, dtype=np.int16)
+        inked = np.zeros((h + 8, w + 8), np.uint8)
+        inked[4:-4, 4:-4] = np.uint8(a > cut) * 255
+        a = inked
+        # A rule or cell edge may touch the type before the copier reduces it.
+        if rng.random() < 0.36:
+            y = rng.choice((1, h + rng.randint(2, 6)))
+            a[y : y + rng.randint(1, 3), : rng.randint(w // 2, w + 8)] = 255
+        if rng.random() < 0.12:
+            a[:, rng.choice((1, -2))] = 255
+        scale = rng.triangular(5.5, 14, 8.5) / h
+        size = max(1, round((w + 8) * scale * rng.uniform(0.96, 1.2))), round((h + 8) * scale)
+        a = np.asarray(Image.fromarray(a).resize(size))
     return strip_tensor(ink(255 - a, scan=True), rng if rng.random() < 0.35 else None, 0.34, text)[0]
 
 
@@ -304,7 +315,7 @@ def _press(fonts, typed, prose, rng):
         ]
         if rng.random() < (0.7 if till else 0.4):
             texts = [t.upper() for t in texts]
-        tracking = rng.uniform(0, 0.08 if till else 0.04) * size
+        tracking = rng.uniform(-0.02, 0.05 if till else 0.04) * size
         for ((w, h), data, _), t in zip(native_strips(face, size, weight, tracking, texts), texts, strict=True):
             yield _printed(np.frombuffer(data, np.uint8).reshape(h, w), t, rng, till), t
 

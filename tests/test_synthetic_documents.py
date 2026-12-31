@@ -20,7 +20,8 @@ from references.recognition.synth_ocr import training_records
 from synthetic.documents import __main__ as exporter
 from synthetic.documents import lines, receipt_layouts
 from synthetic.documents.audit import audit, check_geometry, check_text
-from synthetic.documents.capture import annotations, capture
+from synthetic.documents.backdrops import read_scenes
+from synthetic.documents.capture import annotations, capture, project_capture
 from synthetic.documents.corpus import Corpus, document
 from synthetic.documents.engine import CAPTURES, variants
 from synthetic.documents.layout import CAMERA_LAYOUTS, PRINT_LAYOUTS, Face, Plan, Slot
@@ -38,12 +39,20 @@ def records():
 @pytest.mark.parametrize("layout", [*PRINT_LAYOUTS, "receipt", "register"])
 def test_projection_and_supervision(records, layout):
     text = None
-    mode = {"form": "fax", "receipt": "thermal"}.get(layout, "photo")
+    modes = {"form": ("fax", "archive"), "receipt": ("thermal", "archive"), "register": ("photo", "archive")}
     for image, row in variants(
-        records, 86, 1, languages=["fr"], layouts=[layout], captures=("clean", mode), detail="character"
+        records,
+        86,
+        1,
+        languages=["fr"],
+        layouts=[layout],
+        captures=("clean", *modes.get(layout, ("photo",))),
+        detail="character",
     ):
         check_geometry(row)
         check_text(row, "character")
+        if row["capture"] == "archive":
+            assert image.mode == ("L" if layout == "form" else "RGB")
         page = document(image, row)
         assert len(page.lines) > 12
         quad = page.quads[0]
@@ -62,7 +71,7 @@ def test_projection_and_supervision(records, layout):
                 assert item["colspan"] >= 1
                 assert len(item["cell_quad"]) == 4
             if row["capture"] == "clean":
-                np.testing.assert_array_equal(rectified_strip(image, quad), image.crop(item["source_box"]))
+                np.testing.assert_array_equal(rectified_strip(image, quad), image.crop(item["source_box"]).convert("L"))
         if layout in {"directory", "columns"}:
             assert any(a.box[1] > b.box[1] + image.height / 2 for a, b in zip(page.lines, page.lines[1:], strict=False))
     row["lines"][0]["quad"][0][0] += 3
@@ -192,7 +201,8 @@ def test_pipeline_and_holdout_guards(records, tmp_path, monkeypatch):
     viewer = build_review(held, limit=1).read_text()
     assert "<!-- ROWS -->" not in viewer
     assert "invoice-pillow-clean.png" in viewer
-    assert "invoice-pillow-photo.png" not in viewer
+    assert "invoice-pillow-photo.jpg" not in viewer
+    assert "invoice-pillow-photo.jpg" in build_review(held).read_text()
     page = next(corpus.windows(random.Random(8), size=1))[0]  # noqa: S311
     assert page.quads
     assert [line.role for line in page.lines[:3]] == ["header", "header", "title"]
@@ -449,6 +459,52 @@ def _export_with_retry(checkpoint, bundle, monkeypatch):
     return CompactOCR(bundle)
 
 
+def test_projected_surfaces(records, tmp_path):
+    image = tmp_path / "window.png"
+    Image.new("RGB", (512, 320), (19, 58, 87)).save(image)
+    path = tmp_path / "scenes.jsonl"
+    panel = [40, 75, 480, 22, 476, 124, 32, 214]
+    row = {"image": image.name, "kind": "signs", "panels": [panel], "split": "train"}
+    path.write_text(json.dumps(row))
+    options = {
+        "layouts": ["signs"],
+        "renderers": ["rust"],
+        "captures": ["clean", "camera"],
+        "detail": "character",
+        "backdrops": read_scenes(path),
+    }
+    for (im, a), (repeat, b) in zip(
+        variants(records, 19, 1, threads=1, **options), variants(records, 19, 1, threads=3, **options), strict=True
+    ):
+        check_geometry(a)
+        check_text(a, "character")
+        assert im.mode == "RGB"
+        assert a == b
+        assert im.tobytes() == repeat.tobytes()
+        assert document(im, a).image.mode == "L"
+        for line in a["lines"]:
+            assert np.ptp(np.asarray(rectified_strip(im, line["quad"]))) > 40
+    path.write_text(json.dumps(row) + "\n" + json.dumps({**row, "split": "held"}))
+    with pytest.raises(ValueError, match="both splits"):
+        read_scenes(path)
+    path.write_text(json.dumps({**row, "panels": [panel[2:4] + panel[:2] + panel[6:] + panel[4:6]]}))
+    with pytest.raises(ValueError, match="clockwise"):
+        read_scenes(path)
+
+
+def test_paper_curl_moves_ink_and_labels_together():
+    page = Image.new("L", (420, 620), 255)
+    centers = [(72, 113), (180, 340), (339, 513)]
+    for x, y in centers:
+        ImageDraw.Draw(page).ellipse((x - 5, y - 5, x + 5, y + 5), fill=0)
+    im, matrix, settings = capture(page, "thermal", 41, layout="receipt")
+    gray = np.asarray(im.convert("L"))
+    for x, y in project_capture(matrix, centers, settings["curl"], page.size):
+        left, top = round(x) - 12, round(y) - 12
+        j, i = np.nonzero(gray[top : top + 24, left : left + 24] < 100)
+        np.testing.assert_allclose([i.mean() + left, j.mean() + top], [x, y], atol=1.5)
+
+
 def test_fax_preserves_faded_register_ink():
     page = Image.new("L", (64, 32), 126)
     ImageDraw.Draw(page).rectangle((12, 8, 48, 23), fill=42)
@@ -526,7 +582,7 @@ def test_invoice_amounts_and_coordinates(records, language):
 def test_capture_balancing_and_paired_seeds(records):
     samples = variants(records, 0, 4, languages=("fr",), layouts=("invoice",), detail="line")
     assert [row["capture"] for _, row in samples] == list(CAPTURES)
-    for layout in ("invoice", "signs", *CAMERA_LAYOUTS):
+    for layout in ("invoice", "signs", "receipt", "form", "register", *CAMERA_LAYOUTS):
         pair = ("scan", "photo") if layout == "invoice" else ("clean", "camera")
         (_, a), (_, b) = variants(
             records, 27, 1, layouts=[layout], renderers=["rust"], captures=pair, detail="character"
@@ -534,6 +590,9 @@ def test_capture_balancing_and_paired_seeds(records):
         assert a["text"] == b["text"]
         assert a["lines"][0]["source_box"] == b["lines"][0]["source_box"]
         assert a["lines"][0]["quad"] != b["lines"][0]["quad"]
+        if layout == "receipt":
+            assert 4 * b["width"] == 3 * b["height"]
+            assert b["height"] == round(a["height"] * b["acquisition"]["scale"])
         check_geometry(b)
         check_text(b, "character")
 

@@ -33,11 +33,13 @@ Copy stays local. **Page options → Copy across devices** shares only text via 
 
 The reader checks for faint or reversed print. If grayscale loses contrast, it can use a single color channel. The app adjusts only the copy it reads.
 
+For a tilted sheet, keep all four edges visible against a contrasting surface. On still photos, the reader checks the paper outline before choosing the text scale. It can reread uncertain lines at a different size. Live keeps the original framing.
+
 ### Check a receipt
 
 Try **Holocron → Try a receipt**. The **Receipt** tab appears when the reader recognizes a slip or finds a date and a labeled amount. Tap a field to edit it or its image to see the source line. Confirm flagged digits and check the final total. **Copy expense** copies the merchant, date and total as a tab-separated row.
 
-With an [automatic receipt model](../../references/recognition/COMPACT.md#automatic-receipts), the reader corrects thermal print and groups prices with items. If the tab is missing, choose **Page options → Extract expense**. If the reader misses other text around a receipt or keypad, **Read full page** skips both shortcuts. Stills can trim white margins. Live keeps the frame aligned with the preview.
+With an [automatic receipt model](../../references/recognition/COMPACT.md#automatic-receipts), the reader corrects thermal print and groups prices with items. Check any date or total that changed on a second reading. One uncertain digit can flag an amount for review. If the tab is missing, choose **Page options → Extract expense**. If the reader misses other text around a receipt or keypad, **Read full page** skips both shortcuts.
 
 ### Barcodes and QR codes
 

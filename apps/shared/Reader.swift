@@ -112,7 +112,7 @@ actor Reader {
         try Task.checkCancellation()
         let start = CACurrentMediaTime()
         var image = image
-        if !field, receipt != false, let slip = try await engine.slip(image, trim: straighten) {
+        if !field, receipt != false, let slip = try await engine.slip(&image, trim: straighten) {
             image = slip
             engine.receipt = true
             engine.uprightOnly = receipt == nil

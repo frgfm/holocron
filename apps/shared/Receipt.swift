@@ -72,6 +72,7 @@ struct Receipt: Equatable {
                     let value = whole ? raw : raw.replacing("O", with: "0").replacing(" ", with: "")
                     let check = whole || unitsOnly || raw.contains("O") || raw.dropLast(3).contains(" ")
                         || lines[i].confidence < (upper[i].contains(Self.payable) ? 0.9 : 0.95) || lines[j].confidence < 0.95
+                        || lines[i].revised || lines[j].revised || lines[j].weakDigit
                     prices.append(Field(line: j, value: value, inferred: check))
                 }
             }
@@ -85,7 +86,7 @@ struct Receipt: Equatable {
             let s = upper[i]
             if issued == nil, !s.contains(Self.nonDate),
                let (date, monthFirst) = s.matches(of: Self.calendarDate).lazy.compactMap({ Self.issueDate($0.1) }).first {
-                let check = monthFirst || !s.contains(date) || lines[i].confidence < 0.9
+                let check = monthFirst || !s.contains(date) || lines[i].confidence < 0.9 || lines[i].revised
                 let field = Field(line: i, value: date, inferred: check)
                 if !monthFirst { issued = field }
                 else if alternate == nil { alternate = field }
