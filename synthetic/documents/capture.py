@@ -81,8 +81,8 @@ def _photo(image, layout, mode, rng, framing, desk, display, threads):
     thermal = mode == "thermal"
     if thermal:
         scale = rng.uniform(1.12, 2.1)
-        if image.mode != "L":
-            image = image.convert("L")
+    if (thermal or receipt) and image.mode != "L":
+        image = image.convert("L")
     scale = min(scale, 2560 / max(w, h))
     size = np.maximum(1, np.rint(np.array([w, h]) * scale)).astype(int)
     if mode == "camera" and (receipt or layout == "form") and rng.random() < 0.65:
@@ -93,6 +93,8 @@ def _photo(image, layout, mode, rng, framing, desk, display, threads):
     src = np.array(_corners((0, 0, w, h)), float)
     glass = None
     if display is not None:
+        if desk is None:
+            raise ValueError("a display needs a backdrop")
         # Move the screen contents and reflections through the same change of viewpoint.
         frame = np.array(_corners((0, 0, *desk.size)), float)
         size = np.rint(np.array(desk.size) * min(scale * w / desk.width, 2560 / max(desk.size))).astype(int)

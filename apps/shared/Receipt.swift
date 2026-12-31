@@ -86,7 +86,7 @@ struct Receipt: Equatable {
             let s = upper[i]
             if issued == nil, !s.contains(Self.nonDate),
                let (date, monthFirst) = s.matches(of: Self.calendarDate).lazy.compactMap({ Self.issueDate($0.1) }).first {
-                let check = monthFirst || !s.contains(date) || lines[i].confidence < 0.9 || lines[i].revised
+                let check = monthFirst || !s.contains(date) || lines[i].confidence < 0.9 || lines[i].revised || lines[i].weakDigit
                 let field = Field(line: i, value: date, inferred: check)
                 if !monthFirst { issued = field }
                 else if alternate == nil { alternate = field }

@@ -492,12 +492,13 @@ def test_projected_surfaces(records, tmp_path):
         read_scenes(path)
 
 
-def test_paper_curl_moves_ink_and_labels_together():
+@pytest.mark.parametrize("mode", ["camera", "thermal"])
+def test_paper_curl_moves_ink_and_labels_together(mode):
     page = Image.new("L", (420, 620), 255)
     centers = [(72, 113), (180, 340), (339, 513)]
     for x, y in centers:
         ImageDraw.Draw(page).ellipse((x - 5, y - 5, x + 5, y + 5), fill=0)
-    im, matrix, settings = capture(page, "thermal", 41, layout="receipt")
+    im, matrix, settings = capture(page.convert("RGB"), mode, 41, layout="receipt")
     gray = np.asarray(im.convert("L"))
     for x, y in project_capture(matrix, centers, settings["curl"], page.size):
         left, top = round(x) - 12, round(y) - 12

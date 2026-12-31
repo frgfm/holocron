@@ -21,7 +21,7 @@ struct MixedPageTest {
         precondition(expense.date.value == "26/07/19" && expense.amount.value == "128,06")
         var flagged = scan.lines
         flagged[expense.amount.line!].weakDigit = true
-        flagged[expense.date.line!].revised = true
+        flagged[expense.date.line!].weakDigit = true
         let checked = Receipt(flagged)
         precondition(checked.amount.inferred && checked.date.inferred && checked.row.isEmpty)
         expense.amount.inferred = true

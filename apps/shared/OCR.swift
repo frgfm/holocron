@@ -47,9 +47,9 @@ struct OCR {
 
     private static let edge = 1536
     private static let bandHeight = 384
-    var receipt = false
+    var receipt = false, live = false
     private var thermal = true
-    private var corrected = false
+    private var checkedPaper = false, corrected = false
     var uprightOnly = false // Skip angled detection on automatic receipts and aligned pages.
     private var grayPage: (CGImage, [UInt8])?
     var field = false
@@ -341,9 +341,10 @@ struct OCR {
 
     // Estimate a sheet boundary before choosing the print scale. A bright interior
     // stroke is a poor edge unless the same step continues across most of a side.
-    private func paperView(_ page: CGImage, _ gray: [UInt8]) -> CGImage? {
+    private mutating func paperView(_ page: CGImage, _ gray: [UInt8]) -> CGImage? {
         let w = page.width, h = page.height, n = 128
         guard h * 4 >= w * 5, w >= 220, h >= 600, h <= 6 * w else { return nil }
+        checkedPaper = true
         let corner = Int(min(gray[0], gray[n - 1], gray[gray.count - n], gray[gray.count - 1]))
         guard corner < 232 else { return nil }
         let center = Int(gray[(n * n + n) / 2])
@@ -808,7 +809,7 @@ struct OCR {
         let a = try pixels(guide, width: w, height: h)
         let corners = [a[0], a[w - 1], a[a.count - w], a[a.count - 1]]
         // Keep the original tilt-only preprocessing for format 2 checkpoints.
-        if !corrected, !field, direction != nil, !finePrint || image.height * 4 < image.width * 5,
+        if !checkedPaper, !field, direction != nil,
            !uprightOnly || image.width < 768 || (!receipt && image.height >= image.width),
            corners.filter({ $0 < 235 }).count >= 3, let warp = perspective(guide),
            let page = warp(image), let input = image === guide ? page : warp(guide) {
@@ -1845,7 +1846,7 @@ struct OCR {
                             if alphabet[k - 1] == " " { spaces.append(4 * t + 2) }
                             let p = exp(logits[base + k])
                             confidence += p
-                            if receipt && p < 0.90 && alphabet[k - 1].isNumber { weak = true }
+                            if p < 0.90 && alphabet[k - 1].isNumber { weak = true }
                             if measure {
                                 uncertainty -= max(-5, logits[base + k])
                                 if alphabet[k - 1] != " " { letters.append(p) }
@@ -2000,17 +2001,18 @@ struct OCR {
         let printed = finePrint && !field && (receipt || corrected || (width < height && height <= 1152 && boxes.count >= 8))
         let scale = field || (uprightOnly && !receipt && height > 1152 && !corrected) ? 0.81 : 0.86
         let inverted = receipt || uprightOnly ? try await upsideDown(boxes, page, width) : false
+        let retry = printed && !live
         let strips = try await Self.concurrent(boxes) { box -> (Strip, Ink?) in
             guard let (ink, tight) = crop(box, page, width, printed: printed) else {
                 return (Strip(local: box, transform: .identity, pixels: [Float](repeating: 1, count: 384), ink: box, width: 4), nil)
             }
             let turn = inverted ? CGAffineTransform(a: -1, b: 0, c: 0, d: -1, tx: 2 * box.midX, ty: 2 * box.midY) : .identity
             let strip = ink.fit(local: box, frame: tight.applying(turn), transform: turn, flip: inverted ? 3 : 0, occupancy: scale)
-            return (strip, printed ? ink : nil)
+            return (strip, retry ? ink : nil)
         }
         let crops = strips.map { $0.0 }
         var lines = try await read(crops, printed: printed)
-        if printed {
+        if retry {
             let ids = lines.indices.filter { i in
                 guard let line = lines[i] else { return false }
                 return line.confidence > 0.44 && line.confidence < (receipt ? 0.92 : 0.945)

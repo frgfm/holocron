@@ -51,9 +51,13 @@ def get_parser():
 
 
 def _write(image, row, images, split, file):
-    data = image.info.get("camera_jpeg")
-    name = row["page_id"] + (".jpg" if data else ".png")
-    if data is None:
+    # Only an unmodified, still encoded camera frame can reuse the original bytes.
+    stream = getattr(image, "fp", None)
+    if image.format == "JPEG" and image.mode == "RGB" and isinstance(stream, io.BytesIO):
+        data = stream.getvalue()
+        name = row["page_id"] + ".jpg"
+    else:
+        name = row["page_id"] + ".png"
         buffer = io.BytesIO()
         image.save(buffer, format="PNG", compress_level=2)
         data = buffer.getvalue()

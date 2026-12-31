@@ -70,8 +70,4 @@ def jpeg(image, quality):
     buf = io.BytesIO()
     source = image if isinstance(image, Image.Image) else Image.fromarray(image)
     source.save(buf, format="JPEG", quality=quality)
-    # Camera exports can write this exact stream without decoding and recompressing it.
-    result = Image.open(buf)
-    if result.mode == "RGB":
-        result.info["camera_jpeg"] = buf.getvalue()
-    return result
+    return Image.open(buf)

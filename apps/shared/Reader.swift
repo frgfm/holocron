@@ -109,6 +109,7 @@ actor Reader {
         var engine = try await models()
         engine.receipt = receipt == true
         engine.field = field
+        engine.live = !straighten
         try Task.checkCancellation()
         let start = CACurrentMediaTime()
         var image = image
