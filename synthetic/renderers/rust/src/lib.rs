@@ -70,7 +70,8 @@ mod holocron_print {
         word_space: f32,
     ) -> PyResult<Vec<Strip>> {
         let font = typeface(data, size)?;
-        if !(0.0..=32.0).contains(&tracking) || !(0.0..=64.0).contains(&word_space) {
+        if !(-0.08 * size as f32..=32.0).contains(&tracking) || !(0.0..=64.0).contains(&word_space)
+        {
             return Err(PyValueError::new_err("invalid spacing"));
         }
         py.detach(|| {
@@ -119,15 +120,28 @@ mod holocron_print {
                         placed.push((key, x.div_euclid(4), -g.y.round() as i32));
                         pen += g.advance;
                     }
-                    // A ligature may cover several code points; its internal
-                    // boundaries are typographic estimates, not ink masks.
                     let source = &text[cluster.source.to_range()];
                     let n = source.chars().count();
                     if source == " " {
                         pen += word_space;
                     }
-                    pen += tracking * n as f32;
-                    edges.extend((1..=n).map(|i| start + (pen - start) * i as f32 / n as f32));
+                    // Extreme kerning can erase a narrow glyph's whole advance.
+                    let mut end = pen + tracking * n as f32;
+                    if end <= start {
+                        let metrics = font.glyph_metrics(&[]).scale(size as f32);
+                        let width: f32 = cluster
+                            .glyphs
+                            .iter()
+                            .map(|g| metrics.advance_width(g.id))
+                            .sum();
+                        pen = start + width.max(1.0);
+                        end = pen;
+                    }
+                    // Positive tracking follows the ligature's estimated internal edges.
+                    let span = pen.min(end) - start;
+                    edges.extend((1..n).map(|i| start + span * i as f32 / n as f32));
+                    edges.push(end);
+                    pen = end;
                 });
                 let (mut l, mut t, mut r, mut b) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
                 for (key, x, y) in &mut placed {

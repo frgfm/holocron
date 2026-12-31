@@ -219,15 +219,25 @@ def paint(plan, renderer="pillow", session=None, *, advances=True):
         # Simulate the shadow or outline of raised lettering.
         if plan.layout == "signs":
             rng = random.Random((x << 24) + (y << 12) + width)  # noqa: S311
-            if rng.random() < 0.46:
-                dx, dy = rng.randint(-3, 4), rng.randint(1, 4)
-                image.paste(rng.randrange(256), (x + dx, y + dy), mask=mask)
-            if rng.random() < 0.23:
+            if rng.random() < 0.28:
+                depth = rng.randint(1, max(2, height // 7))
+                slope, shade = rng.uniform(-1, 1), rng.randrange(256)
+                for step in range(depth, 0, -1):
+                    image.paste(shade, (x + round(step * slope), y + step), mask=mask)
+            elif height > 20 and rng.random() < 0.18:
+                halo = mask.filter(ImageFilter.GaussianBlur(height * 0.09))
+                image.paste(slot.ink, box, mask=halo)
+            if rng.random() < 0.13:
                 image.paste(255 - slot.ink, box, mask=mask.filter(ImageFilter.MaxFilter(3)))
-            if rng.random() < 0.21:
-                # Close thin gaps between backlit letters.
-                mask = Image.blend(mask, mask.filter(ImageFilter.MaxFilter(3)), rng.uniform(0.3, 1))
+            if rng.random() < 0.54:
+                # Vary stroke thickness in the mask so both ink polarities stay balanced.
+                spread = ImageFilter.MaxFilter if rng.random() < 0.14 else ImageFilter.MinFilter
+                mask = Image.blend(mask, mask.filter(spread(3)), rng.uniform(0.3, 0.65))
         image.paste(slot.ink, box, mask=mask)
+        if plan.layout == "signs" and width > 2 * height and rng.random() < 0.16:
+            # Poles and window dividers can hide part of an edge character.
+            edge = rng.choice((x, box[2])) + rng.randint(-height // 5, height // 5)
+            draw.line((edge, y - height, edge, box[3] + height), rng.randrange(256), max(1, height // 10))
         quad = _corners(box)
         if slot.angle or slot.mirrored:
             # Keep corners in reading order, including the half-pixel translation

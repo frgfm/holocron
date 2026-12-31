@@ -4,8 +4,12 @@ set -eu
 
 src=${HOLOCRON_MODELS:-}
 if [ -z "$src" ]; then
-    revision=5de18e45b3efda33905d4968006fc8932d05c086
-    sha=8384102a861e5bccc5c894f1d417fd06ee9a9b424a0ca86e5332cb581a2a151f
+    revision=76afb28ee0de3887dc89ad1631df3c6e8db4f651
+    archive=coreml
+    sha=a6b69f244abd69bcadac58e7e26670ec8decbbc6482df1c69ee29d05c89eadb9
+    case ${IPHONEOS_DEPLOYMENT_TARGET:-18} in
+        17|17.*) archive=coreml17; sha=a30e4896aaf753f80ca8938373782e607404dc49a26902d4fe7dede0cc6588e7 ;;
+    esac
     cache="$HOME/Library/Caches/holocron"
     mkdir -p "$cache"
     src=$(mktemp -d "$cache/build.XXXXXX")
@@ -15,7 +19,7 @@ if [ -z "$src" ]; then
     if ! ln "$cache/ocr.zip" "$zip" 2>/dev/null || ! echo "$sha  $zip" | shasum -a 256 -cs; then
         zip="$src/new.zip"
         curl -qfsSL --retry 2 --max-time 60 \
-            "https://huggingface.co/frgfm/holocron-ocr/resolve/$revision/print/coreml.zip" -o "$zip"
+            "https://huggingface.co/frgfm/holocron-ocr/resolve/$revision/mobile/$archive.zip" -o "$zip"
         echo "$sha  $zip" | shasum -a 256 -c
     fi
     unzip -q "$zip" -d "$src"
@@ -27,8 +31,8 @@ for model in "$src"/*.mlpackage; do
     xcrun coremlcompiler compile "$model" "$1"
 done
 cp "$src/ocr.json" "$1/"
-if [ -f "$src/street.words" ]; then
-    cp "$src/street.words" "$1/"
-elif [ -f "$1/street.words" ]; then
-    rm "$1/street.words"
-fi
+rm -f "$1/street.words"
+# Incremental builds can switch from the iOS 18 export to the CPU export.
+for name in camera paper; do
+    if [ ! -d "$src/$name.mlpackage" ] && [ -d "$1/$name.mlmodelc" ]; then rm -r "$1/$name.mlmodelc"; fi
+done

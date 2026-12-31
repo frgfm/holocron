@@ -1,12 +1,12 @@
 # Holocron for iPhone
 
-Scan printed English and French offline on iOS 17 or newer. Use the bundled model or
+Scan printed English and French offline on iPhone. Use the bundled model or
 [train a reader for your own documents](../../references/recognition/COMPACT.md#train-an-invoice-reader-for-iphone)
 and bundle it with the same SwiftUI app. The app has no server, API key, Python runtime or third-party Swift dependencies.
 
 ## Run the app
 
-All checkouts share one [Core ML archive](https://huggingface.co/frgfm/holocron-ocr/tree/main/print) per Mac user at `~/Library/Caches/holocron/ocr.zip`. The [build script](../shared/models.sh) checks SHA-256 and downloads the pinned version only on a cache miss. Switching versions replaces the archive after verification. Rebuilds of the cached version and all scans work offline.
+The [build script](../shared/models.sh) verifies the pinned [Core ML archive](https://huggingface.co/frgfm/holocron-ocr/tree/main/mobile) with SHA-256. All checkouts share one file at `~/Library/Caches/holocron/ocr.zip`. Switching versions replaces it. Cached builds and scans work offline.
 
 On a Mac with Xcode and XcodeGen, run these commands from the repository root.
 
@@ -53,7 +53,7 @@ Word positions are estimates. The reader locates spaces as it decodes each line,
 
 Live accepts at most five frames per second, skipping frames while the model is busy. It uses up to 1,920 pixels on the long side and skips tilt correction to keep highlights aligned with the preview. Hold the phone steady and level. The timer includes page correction, OCR and code localization. It excludes capture, image decoding, model loading, display and optional code reading. Check names, amounts, accents and punctuation against the original.
 
-The default model uses the CPU. With a sign checkpoint, `export_coreml --ios18` also builds a camera graph for common frame sizes and lets Core ML use the Neural Engine for detection. This option requires iOS 18 or later. First use can take several seconds while Core ML prepares the model.
+The default iOS 18 build lets Core ML use the Neural Engine for camera and upright page detection. Initial setup can take several seconds. For iOS 17, set the deployment target to `17.0` in `project.yml` before generating the project. Xcode selects the CPU export of the same model.
 
 In the simulator, a sample receipt stands in for the camera. Tap the viewfinder to change the simulated frame. Live reads that frame once. Photos works as on the phone. Continuous capture, focus, the flashlight and the document scanner require a physical device.
 
@@ -67,7 +67,7 @@ uv sync --locked --group ocr --extra coreml --inexact
   checkpoints/ocr/mixed/model/ocr.pth checkpoints/ocr/mixed/coreml
 ```
 
-The default model supports crops and [thermal receipts](../../references/recognition/COMPACT.md#thermal-receipts). [Format 6](../../references/recognition/COMPACT.md#fields-and-plates) adds graphics and single-row plates. Clean the build folder when switching formats.
+Add `--ios18` for accelerated sign checkpoints. Clean the build folder when switching formats.
 
 ## Model interface
 
@@ -85,7 +85,7 @@ Only checkpoints with separately calibrated direction scores (`scored`) filter s
 | layout | `lines` [N,10], 1–512 lines, normalized boxes and six text statistics | `roles` [N,5] and `scores` [N,N] |
 | router (optional) | `images` [1,1,128,128] grayscale from 0 to 1, `aspect` [1] natural log of height over width | Positive `score` [1] selects the receipt reader |
 
-Format 6 appends graphics and plates to `codes`. Its three `profile` flags select receipt, field or plate corrections. Zeros read ordinary print.
+Format 6 appends graphics and plates to `codes`. The three `profile` values set the strengths of print, field and plate corrections. Zeros read ordinary print.
 
 [Sign models](../../references/recognition/COMPACT.md#screens-and-signs) use `[0,3.55,0]` for multiscale photos and `[0,4,0]` for other sign crops. With `keys` enabled, a negative third value selects isolated characters. Detector input `skip` (Float32 [1]) selects all maps at 0, rotated text and codes at 1, upright text and codes at −1, and codes alone at 2.
 

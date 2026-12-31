@@ -15,6 +15,7 @@ from PIL import Image
 
 from holocron.trainer import resolve_device
 from references.classification._fonts import _sha256
+from references.recognition._training import TrainingStep, add_options, merge_fonts
 from references.recognition.page_detection import ReceiptRouter
 from synthetic.documents.corpus import Corpus
 
@@ -26,13 +27,13 @@ def _examples(corpora):
             yield np.asarray(thumb), page.image.size, page.layout in {"receipt", "register"}
 
 
-def _fit(images, sizes, labels, device, steps, seed):
+def _fit(images, sizes, labels, device, steps, seed, *, amp=True):
     if not labels.any() or labels.all():
         raise ValueError("include receipts and non-receipt pages")
     torch.manual_seed(seed)
-    model = ReceiptRouter().to(device)
-    opt = torch.optim.AdamW(model.parameters(), lr=0.019, weight_decay=0.002, fused=device.type == "cuda")
-    schedule = torch.optim.lr_scheduler.CosineAnnealingLR(opt, steps, eta_min=0.001)
+    model = ReceiptRouter().to(device, memory_format=torch.channels_last)
+    update = TrainingStep(model, 0.019, amp=amp, weight_decay=0.002)
+    schedule = torch.optim.lr_scheduler.CosineAnnealingLR(update.optimizer, steps, eta_min=0.001)
     # Keep one small thumbnail per page. Convert to float a chunk at a time.
     x = torch.empty((len(images), 1, 128, 128), device=device)
     for dest, src in zip(x.split(128), torch.from_numpy(images[:, None]).split(128), strict=True):
@@ -49,14 +50,12 @@ def _fit(images, sizes, labels, device, steps, seed):
         patch = patch * (0.77 + 0.39 * gain) + 0.23 * (bias - 0.5) + torch.randn_like(patch) * 0.022 * noise
         patch = torch.where(mirror < 0.38, patch.flip(3), patch)
         patch = torch.where(flip < 0.25, patch.flip(2), patch)
-        scores = model(patch.clamp(0, 1), aspect[ids] + 0.065 * (jitter.flatten() - 0.5))
-        loss = F.binary_cross_entropy_with_logits(scores, y[ids], weight=torch.where(y[ids] == 1, 1.0, 2.26))
-        opt.zero_grad(set_to_none=True)
-        loss.backward()
-        opt.step()
-        schedule.step()
-    if not torch.isfinite(loss):
-        raise ValueError("nonfinite router loss")
+        with update.forward():
+            scores = model(patch.clamp(0, 1), aspect[ids] + 0.065 * (jitter.flatten() - 0.5))
+            loss = F.binary_cross_entropy_with_logits(scores, y[ids], weight=torch.where(y[ids] == 1, 1.0, 2.26))
+        _, applied = update.backward(loss, clip=None)
+        if applied:
+            schedule.step()
     return model.cpu().eval()
 
 
@@ -81,10 +80,10 @@ def _attach(checkpoint, router):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    add_options(parser)
     parser.add_argument("checkpoint", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--pages", nargs="+", required=True, type=Path)
-    parser.add_argument("--device", default="auto")
     parser.add_argument("--steps", type=int, default=4500)
     parser.add_argument("--seed", type=int, default=9742)
     args = parser.parse_args()
@@ -94,22 +93,21 @@ if __name__ == "__main__":
         parser.error("choose a new output file")
     base = torch.load(args.checkpoint, weights_only=True, map_location="cpu")
     corpora = [Corpus(path) for path in args.pages]
-    held = set(base["held_out"]).union(*(c.recipe["configuration"]["held_out"] for c in corpora))
-    if any(f["family"] in held for group in (base, *(c.recipe for c in corpora)) for f in group["fonts"]):
-        parser.error("a training font belongs to the held-out split")
+    merge_fonts(base, *corpora)
     pages = np.fromiter(
         _examples(corpora),
         [("images", "u1", (256, 256)), ("sizes", "i4", 2), ("labels", "?")],
         count=sum(len(c.offsets) for c in corpora),
     )
-    router = _fit(pages["images"], pages["sizes"], pages["labels"], resolve_device(args.device), args.steps, args.seed)
+    device = resolve_device(args.device)
+    router = _fit(pages["images"], pages["sizes"], pages["labels"], device, args.steps, args.seed, amp=args.amp)
     _attach(base, router)
-    base["held_out"] = sorted(held)
     base["external_groups"] = sorted(set(base["external_groups"]).union(*(c.sources for c in corpora)))
     base["router_training"] = {
         "checkpoint": _sha256(args.checkpoint),
         "seed": args.seed,
         "steps": args.steps,
+        "amp": args.amp,
         "sources": [c.recipe["pages_sha256"] for c in corpora],
     }
     args.output.parent.mkdir(exist_ok=True, parents=True)

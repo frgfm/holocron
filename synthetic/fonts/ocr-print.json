@@ -7,6 +7,15 @@
     }
   },
   "fonts": [
+    {"family": "Courier Prime", "style": "normal", "filename": "CourierPrime-Regular.ttf",
+     "source": "google-fonts", "path": "ofl/courierprime/CourierPrime-Regular.ttf",
+     "sha256": "72f793376f8e2841656bf21d77a5de010f2929bd6956a22ee848ad0c7eb978af", "license": "OFL-1.1"},
+    {"family": "Courier Prime", "style": "bold", "filename": "CourierPrime-Bold.ttf",
+     "source": "google-fonts", "path": "ofl/courierprime/CourierPrime-Bold.ttf",
+     "sha256": "ff1f38786c849d1c41fa8e447960abdb2bd75fdfb0cfcdeb524fad65a5af3638", "license": "OFL-1.1"},
+    {"family": "Cutive Mono", "style": "normal", "filename": "CutiveMono-Regular.ttf",
+     "source": "google-fonts", "path": "ofl/cutivemono/CutiveMono-Regular.ttf",
+     "sha256": "96a36a00079058684982f61ee334323f8b501d7b68dcecd6049a4f9177e3a62c", "license": "OFL-1.1"},
     {"family": "Montserrat", "style": "Variable", "filename": "Montserrat.ttf",
      "source": "google-fonts", "path": "ofl/montserrat/Montserrat[wght].ttf",
      "sha256": "0f7b311b2f3279e4eef9b2f968bcdbab6e28f4daeb1f049f4f278a902bcd82f7", "license": "OFL-1.1"},

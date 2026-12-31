@@ -66,7 +66,7 @@ With format 4 or later, the CPU runner returns each type and its four corners wi
 On iPhone, tap **Read code** to ask Apple Vision to decode a selected crop.
 The [receipt profile](https://github.com/frgfm/holocron/blob/main/references/recognition/COMPACT.md#thermal-receipts) lets you check a merchant, date and total against the original image.
 The [CPU example](https://github.com/frgfm/holocron/blob/main/references/recognition/COMPACT.md#read-a-page)
-uses the matching [HolOCRon weights](https://huggingface.co/frgfm/holocron-ocr/tree/main/print) and ONNX Runtime
+uses the matching [HolOCRon weights](https://huggingface.co/frgfm/holocron-ocr/tree/main/mobile) and ONNX Runtime
 to produce Markdown and JSON with text, line boxes and table coordinates.
 
 On 58 held-out synthetic pages, the original upright 8-bit ONNX model had a character error rate

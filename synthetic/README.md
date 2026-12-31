@@ -6,7 +6,7 @@ Run the generator from the repository root with `python -m synthetic.documents`.
 
 ## First batch
 
-Install stable Rust and uv. From the repository root, prepare the [font manifest](fonts/ocr-print.json) once. It pins 89 files from 62 families, with source revisions, checksums and license identifiers. No document, image or text corpus is downloaded. Rendering runs offline.
+Install stable Rust and uv. From the repository root, prepare the [font manifest](fonts/ocr-print.json) once. It pins the files, source revisions, checksums and licenses. No document, image or text corpus is downloaded. Rendering runs offline.
 
 ```sh
 uv sync --locked --only-group synthetic
@@ -45,7 +45,7 @@ Add `--layouts labels margin dispatch plates` to the [generation command](#fast-
 
 [Field training](../references/recognition/COMPACT.md#fields-and-plates) uses `screen`, text-free `graphics`, `equipment` labels and `vehicle` plates.
 
-Use `panel` for one or two columns or `--layouts signs --captures photo` for [signs](../references/recognition/COMPACT.md#screens-and-signs). Each row restarts `column` at zero. `--sign-words en.txt fr.txt` stores both UTF-8 lists in the recipe, common words first.
+Use `panel` for one or two columns. [Street signs](../references/recognition/COMPACT.md#screens-and-signs) mix prices, IDs and random letters without a dictionary. Some pairs differ by one character, often at an edge. Close-ups keep all labeled corners in view. Each row restarts `column` at zero.
 
 Use `--layouts keyboard controls monitor package signs --captures clean camera` for paired views with glare, blur, perspective and display interference. Icons and logos have boxes but no transcript.
 
@@ -53,7 +53,9 @@ Only `dispatch` needs the optional ZXing-C++ encoder (`uv sync --locked --only-g
 
 For [code localization training](../references/recognition/COMPACT.md#mixed-directions), the trainer streams rotated and reflected crops, including Code 39, Code 128, EAN-8, EAN-13 and QR symbols. It records the target area before it erases bars or finder patterns. Text, charts and ruled tables teach the detector what to ignore. ZXing-C++ generates the symbols. The loss uses only their location and type.
 
-## Receipts
+## Forms and receipts
+
+Use `--layouts form --captures clean fax` for paired copies of a ruled form. The renderer varies the type, spacing, checkboxes and filled fields. The fax simulation thresholds the ink before reducing the resolution. Use `--layouts receipt register --captures clean thermal` to simulate scanning individual printer dots. Both captures transform the labels with the image. Keep every view of one source in the same split.
 
 Use `--layouts receipt` for English and French thermal receipts. Each page records `fields.company`, `fields.date` and `fields.total` with matching line `kind` tags. Prices mix whole units, tenths and smaller increments. The generator calculates discounts, tax and change in integer cents. Some cash slips show a pre-rounding total, an adjustment and a final amount rounded to five cents. Only the final amount gets the `total` tag. See the [training recipe](../references/recognition/COMPACT.md#thermal-receipts).
 

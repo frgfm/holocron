@@ -19,37 +19,21 @@ from torch.utils.data import DataLoader
 from holocron.models.recognition import CharacterClassifier, CTCRecognizer
 from holocron.trainer import resolve_device
 from holocron.utils import CTCCodec
-from references.classification.train_characters import _sha256, resolve_font_records
+from references.classification._fonts import _sha256, resolve_font_records
+from references.recognition._training import TrainingStep, add_options, ctc_loss
 from references.recognition.data import (
     ALPHABET,
     SyntheticTextDataset,
     collate_lines,
     inspect_fonts,
-    required_frames,
     split_fonts,
 )
 from references.recognition.evaluate import evaluate_characters, evaluate_lines
 
 
-def ctc_loss(probabilities, lengths, texts, codec):
-    targets = [codec.encode(text) for text in texts]
-    required = [required_frames(text) for text in texts]
-    if any(need > length for need, length in zip(required, lengths.tolist(), strict=True)):
-        raise ValueError("rendered width is too short for CTC including repeated characters")
-    # MPS has no CTC loss kernel; the differentiable transfer retains MPS model gradients.
-    if probabilities.device.type == "mps":
-        probabilities = probabilities.cpu()
-    return nn.functional.ctc_loss(
-        probabilities,
-        torch.cat(targets).to(probabilities.device),
-        lengths,
-        torch.tensor([len(target) for target in targets]),
-        blank=0,
-    )
-
-
 def get_parser():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.ArgumentDefaultsHelpFormatter)
+    add_options(parser)
     parser.add_argument("--task", choices=["characters", "lines"], default="lines")
     parser.add_argument("--font-dir", type=Path, required=True)
     parser.add_argument("--manifest", type=Path)
@@ -69,7 +53,6 @@ def get_parser():
     parser.add_argument("--workers", type=int, default=2)
     parser.add_argument("--threads", type=int, default=4)
     parser.add_argument("--seed", type=int, default=0)
-    parser.add_argument("--device", default="cpu", help="cpu, cuda, cuda:N, mps, or auto")
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument(
         "--init", type=Path, help="weights-only warm start; character checkpoints transfer the backbone"
@@ -122,6 +105,7 @@ def main(args):
         max_length=args.max_length,
         deskew=args.deskew,
     )
+    cuda = args.device.startswith("cuda")
     val_loader = DataLoader(val_set, batch_size=args.batch_size, collate_fn=collate_lines)
     model = (
         CharacterClassifier(len(codec.alphabet)) if args.task == "characters" else CTCRecognizer(len(codec.alphabet))
@@ -153,27 +137,29 @@ def main(args):
             raise ValueError("only character-to-line or same-task initialization is supported")
         initialized_from = {"sha256": _sha256(args.init), "task": initial["task"], "epoch": initial["epoch"]}
     model = model.to(args.device)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
+    update = TrainingStep(model, args.lr, amp=args.amp, weight_decay=1e-4)
+    optimizer = update.optimizer
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, args.epochs, eta_min=args.lr * 0.1)
     start, best, history = 0, float("inf"), []
     if args.resume is not None:
         last = torch.load(args.resume, map_location="cpu", weights_only=True)
         ignored = {"output_dir", "resume", "init", "workers", "threads", "device", "stop_after_epochs"}
+        previous = {"deskew": False, "amp": args.amp and not cuda, **last["configuration"]}
         if (
-            any(
-                last["configuration"].get(key, False if key == "deskew" else None) != value
-                for key, value in configuration.items()
-                if key not in ignored
-            )
+            any(previous.get(k) != v for k, v in configuration.items() if k not in ignored)
             or last["fonts"] != fonts
             or last["held_out_fonts"] != held_fonts
         ):
             raise ValueError("resume training configuration or font checksums changed")
         model.load_state_dict(last["model"])
+        for group in last["optimizer"]["param_groups"]:
+            group["fused"] = cuda
         optimizer.load_state_dict(last["optimizer"])
         scheduler.load_state_dict(last["scheduler"])
+        if update.scaler.is_enabled() and last.get("scaler"):
+            update.scaler.load_state_dict(last["scaler"])
         torch.set_rng_state(last["rng"])
-        if str(args.device).startswith("cuda"):
+        if cuda and last["cuda_rng"]:
             torch.cuda.set_rng_state_all(last["cuda_rng"])
         elif args.device == "mps" and last.get("mps_rng") is not None:
             torch.mps.set_rng_state(last["mps_rng"])
@@ -193,6 +179,7 @@ def main(args):
             "torch": str(torch.__version__),
             "python": platform.python_version(),
             "device": args.device,
+            "precision": str(update.dtype),
             "threads": args.threads,
         },
     }
@@ -200,30 +187,33 @@ def main(args):
     for epoch in range(start, args.stop_after_epochs or args.epochs):
         started = time.perf_counter()
         train_set.epoch = epoch
+        if cuda and args.task == "lines":
+            # cuDNN caches GRU dropout state outside the saved generator state.
+            with torch.cuda.device(args.device):
+                torch.cuda.manual_seed(args.seed + epoch)
         loader = DataLoader(
             train_set,
             batch_size=args.batch_size,
             shuffle=True,
             num_workers=args.workers,
+            pin_memory=cuda,
             collate_fn=collate_lines,
             generator=torch.Generator().manual_seed(args.seed + epoch),
         )
         model.train()
         total_loss = 0.0
+        updates = 0
         for images, lengths, texts in loader:
-            optimizer.zero_grad(set_to_none=True)
-            outputs = model(images.to(args.device), lengths)
-            if args.task == "characters":
-                targets = torch.tensor([codec.indices[text] - 1 for text in texts], device=args.device)
-                loss = nn.functional.cross_entropy(outputs, targets)
-            else:
-                loss = ctc_loss(outputs, lengths, texts, codec)
-            if not torch.isfinite(loss):
-                raise FloatingPointError("non-finite training loss; CTC samples are not silently dropped")
-            loss.backward()
-            nn.utils.clip_grad_norm_(model.parameters(), 5.0)
-            optimizer.step()
-            total_loss += loss.item() * len(texts)
+            with update.forward():
+                outputs = model(images.to(args.device, non_blocking=True), lengths)
+                if args.task == "characters":
+                    targets = torch.tensor([codec.indices[text] - 1 for text in texts], device=args.device)
+                    loss = nn.functional.cross_entropy(outputs, targets)
+                else:
+                    loss = ctc_loss(outputs, lengths, texts, codec)
+            value, applied = update.backward(loss)
+            total_loss += value * len(texts)
+            updates += applied
         evaluate = evaluate_characters if args.task == "characters" else evaluate_lines
         metrics = evaluate(model, codec, val_loader, args.device)
         summary = {
@@ -236,7 +226,8 @@ def main(args):
         }
         history.append(summary)
         print(json.dumps(summary), flush=True)
-        scheduler.step()
+        if updates:
+            scheduler.step()
         improved = metrics["cer"] < best
         best = min(best, metrics["cer"])
         checkpoint = {
@@ -246,8 +237,9 @@ def main(args):
             "best_cer": best,
             "optimizer": optimizer.state_dict(),
             "scheduler": scheduler.state_dict(),
+            "scaler": update.scaler.state_dict(),
             "rng": torch.get_rng_state(),
-            "cuda_rng": torch.cuda.get_rng_state_all() if str(args.device).startswith("cuda") else [],
+            "cuda_rng": torch.cuda.get_rng_state_all() if cuda else [],
             "mps_rng": torch.mps.get_rng_state() if args.device == "mps" else None,
             "history": history,
         }

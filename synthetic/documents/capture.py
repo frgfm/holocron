@@ -6,6 +6,7 @@
 """Apply a single acquisition transform to page pixels and all levels of supervision."""
 
 import re
+from statistics import NormalDist
 
 import holocron_print as native
 import numpy as np
@@ -14,17 +15,49 @@ from PIL import Image, ImageOps
 from synthetic.imaging import inverse, jpeg, perspective, project, resize, rotation
 
 CAPTURES = ("clean", "scan", "copy", "photo")
-MODES = (*CAPTURES, "camera")
+MODES = (*CAPTURES, "camera", "fax", "thermal")
+_GRAIN = np.asarray(NormalDist().quantiles(512)[::2], np.float32)
 _ROLES = {"running_head": "header", "title": "title", "footer": "footer"}
 
 
-def capture(image, mode, seed, *, threads=4, layout="", extend=False):
+def capture(image, mode, seed, *, threads=4, layout="", extend=False, framing=()):
     if mode not in MODES:
         raise ValueError(f"unknown capture {mode}")
     if mode == "clean":
         return image, np.eye(3), {}
     rng = np.random.default_rng(seed)
     width, height = image.size
+    if mode == "fax":
+        # A fax samples a binary print grid before the page is reduced to screen size.
+        if layout == "register":
+            # Faded ink and paper can both fall on the same side of the threshold.
+            image = ImageOps.autocontrast(image)
+        threshold = int(rng.integers(152 if layout == "register" else 112, 193))
+        blur = rng.uniform(0.35, 0.9)
+        gray = native.blur(image.tobytes(), image.size, blur, 2, threads)
+        levels = np.frombuffer(gray, np.uint8).reshape(height, width)
+        cutoff = rng.integers(threshold - 38, threshold + 39, levels.shape, dtype=np.uint8)
+        binary = Image.fromarray((levels >= cutoff).astype(np.uint8) * 255)
+        scale = rng.uniform(0.37, 0.65)
+        w, h = max(1, round(width * scale)), max(1, round(height * scale))
+        result = binary.resize((w, h), Image.Resampling.BICUBIC)
+        return result, np.diag((w / width, h / height, 1)), {"threshold": threshold, "blur": blur}
+    if mode == "thermal":
+        # A dense scanner resolves gaps between heater dots and uneven paper feed.
+        pitch = rng.uniform(1.05, 2.45)
+        w, h = round(width * pitch), round(height * pitch)
+        dots = image.resize((w, h), Image.Resampling.NEAREST)
+        y = np.arange(h) / pitch
+        x = np.arange(w) / pitch
+        rows = (1 - rng.uniform(0, 0.6) * (y % 1 < 0.28)) * rng.uniform(0.7, 1, h)
+        cols = 1 - rng.uniform(0, 0.6) * (x % 1 < 0.25)
+        mask = 255 - np.asarray(dots)
+        for i in range(0, h, 128):
+            tile = mask[i : i + 128]
+            tile[:] = 255 - tile * rows[i : i + 128, None] * cols
+        blur = rng.uniform(0.3, 0.68) * pitch
+        pixels = native.blur(mask.tobytes(), (w, h), blur, 2, threads)
+        return Image.frombytes("L", (w, h), pixels), np.diag((w / width, h / height, 1)), {"pitch": pitch, "blur": blur}
     # Spread or thin the ink before optical sampling. Blend rather than
     # completely eroding the thinnest strokes in small print.
     ink = rng.uniform(-0.24, 0.55)
@@ -38,6 +71,8 @@ def capture(image, mode, seed, *, threads=4, layout="", extend=False):
     if keys:
         angle *= rng.choice((1, 1, 2, 4, 6))
     scale = rng.uniform(0.66, 1.03) if mode == "copy" else rng.uniform(0.78, 1.16)
+    if signs:
+        scale = min(1, scale) * 4 / 3
     size = round(width * scale), round(height * scale)
     src = np.array([[0, 0], [width, 0], [width, height], [0, height]], np.float32)
     # Inscribe the rotated sheet and all four perturbed corners in the frame.
@@ -58,10 +93,17 @@ def capture(image, mode, seed, *, threads=4, layout="", extend=False):
     dest -= dest.mean(0)
     dest *= np.min((np.asarray(size) * 0.49) / np.abs(dest).max(0))
     dest += np.asarray(size) / 2
+    if signs and len(framing):
+        # Crop the storefront, keeping every labelled corner in the camera frame.
+        points = _project(perspective(src, dest), framing).reshape(-1, 2)
+        room = np.asarray(size) - 4
+        span = np.ptp(points, axis=0)
+        zoom = min(rng.uniform(1.05, 2.4), np.min(room / np.maximum(span, 1)))
+        dest = (dest - points.min(0)) * zoom + 2 + rng.random(2) * (room - zoom * span)
     matrix = perspective(src, dest)
     paper = int(rng.integers(108, 210)) if photo else 255
     if extend:
-        paper = None  # Continue an existing tabletop outside the projected photo.
+        paper = None  # Continue the background beyond the projected image.
     altered = native.spread(image.tobytes(), image.size, ink, threads)
     sensor = None
     if camera:
@@ -71,8 +113,8 @@ def capture(image, mode, seed, *, threads=4, layout="", extend=False):
     warped = native.warp(altered, image.size, size, inverse(matrix).ravel().tolist(), paper, True, threads, sensor)
     blur = rng.uniform(0.25, 0.85) if mode == "copy" else rng.uniform(0.12, 0.62)
     if signs:
-        blur = rng.uniform(0.24, 1.15)
-    blur += 0.6 * strength
+        blur = rng.uniform(0.10, 0.62)
+    blur += (0.26 if signs else 0.6) * strength
     pixels = native.blur(warped, size, blur, 2, threads)
     del altered, warped
     if mode == "copy":
@@ -90,7 +132,7 @@ def capture(image, mode, seed, *, threads=4, layout="", extend=False):
     if signs or camera:
         # Light spills beyond backlit letters. Moving reflections can also
         # cross a sign without sharing its perspective or illumination.
-        contrast = rng.uniform(0.72, 1.09) if camera else rng.uniform(0.7, 1.65)
+        contrast = rng.uniform(0.78, 1.61) if signs else rng.uniform(0.72, 1.09)
         light *= rng.uniform(1, 1.35)
         noise = rng.uniform(0.8, 6)
         radius = rng.uniform(2, 6)
@@ -102,8 +144,9 @@ def capture(image, mode, seed, *, threads=4, layout="", extend=False):
             b = a.reshape(size[::-1]).take(indices, axis=axis, mode="clip").ravel()
         else:
             b = np.frombuffer(native.blur(pixels, size, radius, 2, threads), np.uint8)
-        exposed = a.astype(np.float32)
-        exposed += (exposed - b) * rng.uniform(-0.46, 0.62)
+        exposed = np.subtract(a, b, dtype=np.float32)
+        exposed *= rng.uniform(-0.46, 0.62)
+        exposed += a
         if rng.random() < 0.4:
             # Flares and shadows on glass signs need smooth transitions.
             grid = rng.integers(256, size=(rng.integers(2, 14), rng.integers(3, 25)), dtype=np.uint8)
@@ -118,7 +161,11 @@ def capture(image, mode, seed, *, threads=4, layout="", extend=False):
     field = light.ravel().tolist()
     for y in range(0, size[1], 128):
         tile = shaded[y : y + 128].ravel()
-        grain = rng.standard_normal(tile.size, dtype=np.float32)
+        grain = (
+            _GRAIN[rng.integers(256, size=tile.size, dtype=np.uint8)]
+            if signs
+            else rng.standard_normal(tile.size, dtype=np.float32)
+        )
         start = y * size[0]
         block = native.shade(pixels[start : start + tile.size], size, field, (contrast, noise), grain.tobytes(), y)
         tile[:] = np.frombuffer(block, np.uint8)

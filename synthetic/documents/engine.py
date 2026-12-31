@@ -7,7 +7,6 @@
 
 import hashlib
 from contextlib import nullcontext
-from functools import partial
 
 from . import receipt_layouts
 from .capture import CAPTURES, MODES, _corners, _project, annotations, capture
@@ -28,7 +27,6 @@ def variants(
     languages=("en", "fr"),
     detail="word",
     threads=4,
-    vocabulary=(),
     templates=(),
 ):
     """Yield (PIL image, annotations) pairs, independent of iteration order and shard boundaries.
@@ -55,13 +53,12 @@ def variants(
     ]:
         if not chosen or len(set(chosen)) != len(chosen) or set(chosen) - set(available):
             raise ValueError(f"expected unique choices from {available}")
-    render_scene = partial(scene, vocabulary=vocabulary)
     with browser() if set(renderers).intersection(BROWSER_RENDERERS) else nullcontext() as session:
         for index in range(seed, seed + count):
             layout = layouts[index % len(layouts)]
             cycle, language = divmod(index // len(layouts), len(languages))
             lang = languages[language]
-            planner = receipt if layout in {"receipt", "register"} else render_scene if layout in SCENES else compose
+            planner = receipt if layout in {"receipt", "register"} else scene if layout in SCENES else compose
             shape = None
             if templates and planner is receipt:
                 # Visit every template in each language before repeating a capture.
@@ -84,6 +81,9 @@ def variants(
             modes = captures or (CAPTURES[(index % len(layouts) + cycle) % len(CAPTURES)],)
             for renderer in renderers:
                 clean, positions = paint(plan, renderer, session, advances=detail != "line")
+                framing = ()
+                if layout == "signs":
+                    framing = [q for q, _ in positions] + [_corners(r["source_box"]) for _, r in plan.graphics]
                 reverse = layout in {"screen", "graphics", "equipment", "keyboard", "controls", "monitor"}
                 if reverse and index // len(layouts) % 4 in {1, 2}:
                     clean = clean.point(lambda p: 255 - p)
@@ -94,7 +94,7 @@ def variants(
                     tabletop = shape is not None and mode in {"photo", "camera"}
                     paper = receipt_layouts.shade(clean, shape, index) if tabletop else clean
                     image, matrix, settings = capture(
-                        paper, mode, capture_seed, threads=threads, extend=tabletop, layout=layout
+                        paper, mode, capture_seed, threads=threads, extend=tabletop, layout=layout, framing=framing
                     )
                     lines = annotations(plan, positions, matrix, detail)
                     regions = [

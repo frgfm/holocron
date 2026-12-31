@@ -7,29 +7,24 @@ Both recipes start from random weights and use synthetic labels throughout.
 
 ## Read a page
 
-The [iPhone app](../../apps/ios/) downloads the [mixed-direction model](#mixed-directions) at build time and runs locally using Core ML.
-
-Try [HolOCRon v0.1.0](https://huggingface.co/frgfm/holocron-ocr) from the repository root with uv and stable Rust. This downloads the matching full-precision ONNX models and a synthetic receipt. The CPU runner uses ONNX Runtime and the same Rust image kernels as the generator. It runs without PyTorch.
+Run the [iPhone app’s model](https://huggingface.co/frgfm/holocron-ocr/tree/main/mobile) on CPU with uv and stable Rust. This example uses ONNX Runtime without PyTorch.
 
 ```sh
 sample=checkpoints/ocr/sample
-uvx --from huggingface-hub hf download frgfm/holocron-ocr --revision 5de18e45b3efda33905d4968006fc8932d05c086 \
-  --include 'print/fp32/*' --include print/rounding.png --local-dir "$sample"
+revision=76afb28ee0de3887dc89ad1631df3c6e8db4f651
+uvx --from huggingface-hub hf download frgfm/holocron-ocr --revision "$revision" --include 'mobile/fp32/*' --local-dir "$sample"
 uv sync --locked --only-group ocr-runtime --python 3.11
-uv run --no-sync python -m references.recognition.runtime "$sample/print/fp32" "$sample/print/rounding.png" \
-  --receipt --scan --output page.json
+uv run --no-sync python -m references.recognition.runtime "$sample/mobile/fp32" apps/shared/Receipt.png --scan --output page.json
 ```
 
-Omit `--receipt` for ordinary pages. The command prints Markdown and saves ordered text, boxes, roles and table coordinates. Use `--body-only` to omit running headers and footers in Markdown. The JSON `text` and `lines` always retain the complete transcript. Omit `--scan` on upright digital images.
-
-Pass the original color image. Both CPU readers adjust faint or reversed print before detection and can recover a color channel that grayscale would lose.
+The CLI prints Markdown and saves ordered lines, boxes, roles and table coordinates. `--body-only` hides running headers and footers in Markdown only. Pass the original color image for faint or reversed text. Use `--receipt` to force receipt reading and omit `--scan` on upright digital images.
 
 For formats 2–6, pass a Pillow image to `CompactOCR(directory, scan=True)` from `references.recognition.runtime`. For PyTorch use `DocumentOCR` from `references.recognition.ocr` or pass `ocr.pth` to the CLI. [Format 1 instructions](https://github.com/frgfm/Holocron/blob/915b003332c382a05b67497c9c6838a96e9ca547/references/recognition/DOCUMENTS.md) require that revision.
 
 ### Locate barcodes and QR codes
 
 ```sh
-uv run --no-sync python -m references.recognition.runtime "$sample/print/fp32" apps/shared/Codes.png --codes | jq -r '.codes[].kind'
+uv run --no-sync python -m references.recognition.runtime "$sample/mobile/fp32" apps/shared/Codes.png --codes | jq -r '.codes[].kind'
 ```
 
 ```text
@@ -45,7 +40,9 @@ Each JSON entry gives the `kind`, pixel `box` and four corners (`quad`) after EX
 
 Suppose you photograph French invoices. Generate each training invoice twice, once clean and once with simulated camera tilt, uneven lighting and blur. Reserve different invoices and font families for evaluation. To specialize for another task, change the [layout, language and capture options](../../synthetic/README.md#control-the-data-distribution).
 
-Run from the repository root on an Apple Silicon Mac with uv and stable Rust. Use a fresh output directory for each experiment. For a quick check of the export workflow, add `--detector-steps 3 --layout-steps 12 --reader-steps 8 --device cpu` to the training command. Use the full training schedule before judging accuracy.
+Use uv, stable Rust and a fresh output directory. You can train on Linux with `--group ocr` and export `ocr.pth` on a Mac. For a smoke test, add `--detector-steps 3 --layout-steps 12 --reader-steps 8 --device cpu`.
+
+Training prefers CUDA, then MPS, then CPU. CUDA uses fused AdamW and BF16 or scaled FP16. Weights and CTC loss stay in FP32. Patches and strip widths grow from 75% to full size over the first 40% of updates. Use `--no-amp` or `--no-progressive` to disable each optimization.
 
 ```sh
 uv sync --locked --python 3.11 --group ocr --extra coreml
@@ -106,7 +103,7 @@ In JSON, `quad` follows reading order and `box` encloses it. Apply `mirrored` be
 
 ### Fine print
 
-Refine the format 4 reader on short fields, small print and uneven typewriter strikes. This keeps normalization statistics fixed. Reuse the variables above. Without Apple Silicon, replace `mps` with `cpu`.
+Refine the format 4 reader on short fields, small print and uneven typewriter strikes. This keeps normalization statistics fixed. Reuse the variables above.
 
 ```sh
 sources=(--font-dir "$run/engine/fonts"
@@ -114,7 +111,7 @@ sources=(--font-dir "$run/engine/fonts"
        "$run/pleias/pages.jsonl" "$run/v2/test/pages.jsonl")
 pages=(--corpus "$run/v2/rust/pages.jsonl" "${sources[@]}")
 python -m references.recognition.train_document --tune-print "$mix/model/ocr.pth" "${pages[@]}" \
-  --reader-steps 30000 --seed 9612 --device mps --threads 2 --output-dir "$mix/print"
+  --reader-steps 30000 --seed 9612 --threads 2 --output-dir "$mix/print"
 ```
 
 ### Thermal receipts
@@ -126,16 +123,16 @@ python -m synthetic.documents "${fonts[@]}" --layouts receipt --renderers rust -
   --pages 1024 --seed 6182100 --captures photo scan --threads 2 --output "$mix/till"
 python -m references.recognition.train_document --tune-receipts "$mix/print/ocr.pth" \
   --corpus "$mix/till/pages.jsonl" --font-dir "$run/engine/fonts" \
-  --reader-steps 24000 --seed 7432 --device mps --threads 2 --output-dir "$mix/thermal"
+  --reader-steps 24000 --seed 7432 --threads 2 --output-dir "$mix/thermal"
 python -m references.recognition.train_document --tune-lines "$mix/thermal/ocr.pth" "$mix/till/pages.jsonl" \
-  "${pages[@]}" --detector-steps 6000 --seed 3251 --device mps --threads 2 --output-dir "$mix/receipt"
+  "${pages[@]}" --detector-steps 6000 --seed 3251 --threads 2 --output-dir "$mix/receipt"
 python -m references.recognition.export "$mix/receipt/ocr.pth" "$mix/receipt/fp32"
 python -m references.recognition.runtime "$mix/receipt/fp32" apps/shared/Receipt.png --receipt --scan
 ```
 
 Use `--receipt` with `evaluate_document` or `receipt=True` with `CompactOCR`. Receipt mode groups boxes by row and reads across each row without running the document layout model. In Python, boxes sharing a row become table cells. Single boxes become body text. The [iPhone app](../../apps/ios/README.md#check-a-receipt) also selects the merchant, date and total.
 
-To check the bundled Core ML reader on a Mac with Xcode, reuse the `fonts` array above to generate [held-out receipts](../../synthetic/README.md#receipts).
+To check the bundled Core ML reader on a Mac with Xcode, reuse the `fonts` array above to generate [held-out receipts](../../synthetic/README.md#forms-and-receipts).
 
 ```sh
 python -m synthetic.documents "${fonts[@]}" --layouts receipt --renderers rust --detail line \
@@ -156,7 +153,7 @@ Continue from [format 5](#thermal-receipts). Keep the full decoder update with `
 
 ```sh
 render=(python -m synthetic.documents "${fonts[@]}" --renderers rust --detail line --threads 2)
-train=(python -m references.recognition.train_document --device mps --threads 2)
+train=(python -m references.recognition.train_document --threads 2)
 "${render[@]}" --layouts columns catalog newspaper invoice directory statement paper \
   --captures scan --pages 252 --seed 4213000 --output "$mix/pages"
 "${render[@]}" --layouts register receipt --captures photo scan --pages 960 --seed 4202100 --output "$mix/register"
@@ -167,6 +164,22 @@ train=(python -m references.recognition.train_document --device mps --threads 2)
 ```
 
 [Export this checkpoint](../../apps/ios/README.md#export-another-checkpoint) to enable local contrast correction and narrow receipt fields. Older exports omit the `register` flag and keep their original receipt preprocessing.
+
+### Adapt an existing scene model to small print
+
+Reuse [`sample` and `revision`](#read-a-page), [`fonts`](#mixed-directions), [`render` and `train`](#dense-pages-and-narrow-fields). Use a fresh `mix` directory.
+
+```sh
+uvx --from huggingface-hub hf download frgfm/holocron-ocr mobile/ocr.pth --revision "$revision" --local-dir "$sample"
+"${render[@]}" --layouts form ledger columns --captures clean fax --seed 4208100 --pages 600 --output "$mix/forms"
+"${render[@]}" --layouts receipt register --captures scan thermal --seed 4209100 --pages 600 --output "$mix/till"
+pages=(--corpus "$mix/forms/pages.jsonl" --font-dir "$run/engine/fonts")
+"${train[@]}" "${pages[@]}" --tune-lines "$sample/mobile/ocr.pth" "$mix/till/pages.jsonl" \
+  --detector-steps 3000 --line-weight 0.65 --output-dir "$mix/detect"
+"${train[@]}" "${pages[@]}" --tune-print "$mix/detect/ocr.pth" --reader-steps 10000 --output-dir "$mix/print"
+```
+
+This updates only the upright decoder and print corrections. Check camera photos before [exporting to iPhone](../../apps/ios/README.md#export-another-checkpoint).
 
 ### Mixed-direction results
 
@@ -195,7 +208,7 @@ Reuse [`render` and `mix`](#dense-pages-and-narrow-fields). Format 6 freezes the
 ```sh
 "${render[@]}" --layouts columns catalog contract register receipt invoice statement --pages 168 --seed 5182000 --output "$mix/paper"
 "${render[@]}" --layouts screen equipment vehicle graphics dispatch plates --pages 720 --seed 5180000 --output "$mix/street"
-python -m references.recognition.train_mixed "$mix/receipt/ocr.pth" --device mps --seed 9104 \
+python -m references.recognition.train_mixed "$mix/receipt/ocr.pth" --seed 9104 \
   --documents "$mix/paper/pages.jsonl" --scenes "$mix/street/pages.jsonl" --font-dir "$run/engine/fonts" \
   --code-steps 28000 --field-steps 42000 --output-dir "$mix/fields"
 ```
@@ -210,13 +223,13 @@ Check plate letters and digits before copying. [iPhone export](../../apps/ios/RE
 
 ### Screens and signs
 
-Use [Fields and plates](#fields-and-plates) or a refined checkpoint. Regenerate signs to train on word pairs.
+Start with [Fields and plates](#fields-and-plates) or a refined checkpoint. Regenerate signs for paired words. Joint training averages late weights and refreshes normalization after at least 3,520 detector updates.
 
 ```sh
 "${render[@]}" --layouts panel labels dispatch columns register graphics screen equipment \
   --pages 384 --seed 6240000 --output "$mix/blocks"
 "${render[@]}" --layouts signs --captures photo --pages 3072 --seed 7500000 --output "$mix/signs"
-signs=(python -m references.recognition.train_mixed --device mps \
+signs=(python -m references.recognition.train_mixed \
   --documents "$mix/blocks/pages.jsonl" --scenes "$mix/signs/pages.jsonl")
 "${signs[@]}" "$mix/fields/ocr.pth" --font-dir "$run/engine/fonts" --seed 913883 \
   --detector-steps 16000 --field-steps 14000 --output-dir "$mix/scene"
@@ -226,9 +239,9 @@ signs=(python -m references.recognition.train_mixed --device mps \
 
 The second run freezes the reader and refits reading order on `labels` and `dispatch`. Set `--detector-steps 0` for crop correction alone. Omit both `--field-steps` and `--refine-steps` to tune only the oriented detector on shifted and rescaled signs.
 
-[Export the checkpoint](../../apps/ios/README.md#export-another-checkpoint). For iOS 18 or macOS 15 and later, add `--ios18` to share reader weights and specialize camera detection. Check photos, crops (`--field`), receipts and mixed pages.
+[Export](../../apps/ios/README.md#export-another-checkpoint) with `--ios18` for accelerated detection. Swift ranks signs by crop agreement, letter confidence and length. Build 689 fits three `sign_votes` weights with L-BFGS on 22,099 synthetic candidate lists. See `list_selection` for coefficients and results on 3,477 held-out lists.
 
-If you rendered signs with `--sign-words`, pass `--sign-recipe "$mix/signs/recipe.json"` to `export_coreml` to bundle the same vocabulary. Swift uses it to rank likely readings of street signs. Omit it for greedy decoding. Report which decoder you used.
+A full joint fit resets the key profile and falls back to default voting. To preserve calibration, start from build 689 with `--joint-weight 0.2` to retain 20% of the update or `--detector-steps 0 --field-steps 2000` to tune only 304 visual offsets.
 
 ### Isolated characters
 
@@ -237,14 +250,14 @@ Train the Swift reader's key profile after joint training. Use blank labels for 
 ```sh
 "${render[@]}" --layouts keyboard controls --captures clean camera --pages 2600 --seed 7541513 --output "$mix/keys"
 "${render[@]}" --layouts plates vehicle --captures clean photo --pages 240 --seed 681920 --output "$mix/replay"
-python -m references.recognition.train_mixed "$mix/refined/ocr.pth" --device cuda --seed 504539 \
+python -m references.recognition.train_mixed "$mix/refined/ocr.pth" --seed 504539 \
   --documents "$mix/replay/pages.jsonl" --scenes "$mix/keys/pages.jsonl" \
   --detector-steps 0 --key-steps 7200 --output-dir "$mix/buttons"
 ```
 
 ### Automatic receipts
 
-Train the receipt router on [receipts](../../synthetic/README.md#receipts), documents and scenes. If you skipped key training, use `$mix/refined/ocr.pth` instead.
+Train the receipt router on [receipts](../../synthetic/README.md#forms-and-receipts), documents and scenes. If you skipped key training, use `$mix/refined/ocr.pth` instead.
 
 ```sh
 "${render[@]}" --receipt-layouts "$run/engine/layouts.jsonl" --layouts receipt register \
@@ -294,7 +307,7 @@ Choose a new directory for the ONNX bundle. Export writes the three models and m
 python -m references.recognition.train_document --font-dir "$run/engine/fonts" \
   --corpus "$run/v2/rust/pages.jsonl" --synth-ocr "$run/v2/train/pages.jsonl" \
   --reserve "$run/pleias-dev/pages.jsonl" "$run/pleias/pages.jsonl" "$run/v2/test/pages.jsonl" \
-  --reader-steps 125000 --refine-steps 18000 --device auto --detector-device cpu --detector-threads 2 \
+  --reader-steps 125000 --refine-steps 18000 \
   --output-dir "$run/v2/release"
 
 python -m references.recognition.export "$run/v2/release/ocr.pth" "$run/v2/release/int8" \
