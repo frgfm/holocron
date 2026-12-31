@@ -10,9 +10,13 @@ import random
 import string
 
 import numpy as np
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageOps
 
-from .layout import CAMERA_LAYOUTS, Face, Plan, Slot, _amount, _token, compose
+from synthetic.imaging import perspective, project
+
+from .backdrops import store
+from .capture import _corners
+from .layout import CAMERA_LAYOUTS, Face, Plan, Slot, _amount, _token, compose, font
 
 _PLATES = ("LLDDDLL",) * 4 + ("LLLDDDD", "LLDDLLL", "LLLDDD", "LLDDDDD", "DLDDDDD", "LDLDDL", "DDDLLDD")
 _OPS = ["!=", "==", ">=", "<=", "&&", "||", "+=", "-=", ">>", "*=", "+", "=", "!==", "|"]
@@ -269,114 +273,113 @@ def sign_pair(rng, fr):
     return text, text[:i] + other + text[i + 1 :]
 
 
-def _signs(plan, rng, records, graphic):
-    plan.width, plan.height = 960, 640
-    # Break up the background with window frames, reflections and grilles.
-    plan.background = Image.new("L", (960, 640), rng.randrange(256))
-    draw = ImageDraw.Draw(plan.background)
-    floor = rng.randint(100, 250)
-    for y in range(rng.randrange(-floor, 1), 640, floor):
-        bay, bar = rng.randint(58, 210), rng.randint(2, 9)
-        frame, glass = rng.randrange(256), rng.randint(28, 202)
-        for x in range(rng.randrange(-bay, 1), 960, bay):
-            draw.rectangle((x, y, x + bay, y + floor), glass + rng.randint(-28, 52), frame, bar)
-            if rng.random() < 0.6:
-                draw.rectangle((x + 12, y + 20, x + bay - 12, y + 25), rng.choice((16, 245)))
-        draw.rectangle((0, y, 960, y + floor // 5), frame)
-        if rng.random() < 0.4:
-            for j in range(y, y + floor, rng.randint(4, 17)):
-                draw.line((0, j, 960, j), glass // 2, 2)
-    # Receding buildings carry several signs seen through the same lens.
-    cols, rows = rng.choice(((1, 1), (1, 2), (2, 2), (2, 3), (3, 3), (2, 4), (3, 4), (4, 4)))
+def _signs(plan, rng, records, graphic, backdrop):
+    image, panels = (backdrop[0], backdrop[1].panels) if backdrop else store(rng, graphic, _mark)
+    # Render the lettering above final sensor resolution, even on a small background.
+    if image.width < 900:
+        size = 960, round(image.height * 960 / image.width)
+        panels = (np.asarray(size) / image.size) * panels
+        image = image.resize(size)
+    plan.width, plan.height = image.size
+    plan.background = image
     sans = [r for r in records if "Sans" in r.family and "Italic" not in r.path.name] or records
-    cells = range(cols * rows)
-    # Sparse storefronts put a few small words among many tempting non-text shapes.
-    sparse = cols == 3
-    occupied = rng.sample(cells, rng.randint(1, 3)) if sparse else cells
-    for i in cells:
-        row, col = divmod(i, cols)
-        x = round((col + rng.uniform(0.49, 0.51)) * 960 / cols)
-        y = round((row + rng.uniform(0.44, 0.55)) * 640 / rows)
-        if i not in occupied:
-            if rng.random() < 0.3:
-                side = rng.randint(19, 84)
-                graphic("logo", x - side // 2, y - side // 2, _mark(rng, side, control=True))
-            continue
-        angle = rng.choice([rng.uniform(-3, 3), rng.uniform(-11, 11), rng.uniform(-26, 26), 0, 0, 0])
-        n = 1 if sparse or rows == 1 else rng.choice((1, 1, 1, 1, 2, 2, 3))
-        size = (
-            rng.randint(13, 37)
-            if sparse
-            else round(rng.triangular(16, min(256, 340 / cols, 305 / rows / n), min(185, 281 / rows / n)))
+    fr = plan.language == "fr"
+    for i, quad in enumerate(panels):
+        # Size type in the plane of the sign, before perspective and camera sampling.
+        sides = np.linalg.norm(quad - np.roll(quad, 1, axis=0), axis=1)
+        w, h = sides[1::2].mean(), sides[::2].mean()
+        plane = perspective(np.array(_corners((0, 0, w, h))), quad)
+        center = quad.mean(0)
+        red, green, blue = image.getpixel(tuple(center.astype(int)))
+        luma = 0.299 * red + 0.587 * green + 0.114 * blue
+        light = luma > 125
+        ink = (
+            rng.choice(((31, 30, 26), (24, 49, 72), (99, 32, 28)))
+            if light
+            else rng.choice(((255, 249, 230), (253, 210, 126), (255, 255, 255)))
         )
-        face = Face(
-            rng.choice(sans if rng.random() < 0.64 else records),
-            size,
-            rng.randrange(200, 870),
-            min(31, size * (0.46 * rng.random() ** 3 - 0.025)),
-        )
-        a = math.radians(angle)
-        c, si = math.cos(a), math.sin(a)
-        pitch = max(round(1.14 * size) + 3, round(size * rng.uniform(1.12, 1.53)))
-        height = (n - 1) * pitch + 1.14 * size + 6
-        w = round(
-            min((874 / cols - height * abs(si)) / c, (532 / rows - height * c) / (abs(si) + 0.01))
-            * rng.uniform(0.68, 0.98)
-        )
-        paper, ink = rng.choice([
-            (rng.randrange(115, 256), rng.randrange(0, 51)),
-            (rng.randrange(185, 256), rng.randrange(25, 145)),
-        ])
-        if rng.random() < 0.56:
-            paper, ink = ink, paper
+        opacity = rng.triangular(0.42, 0.99, 0.93)
+        rows = _lettering(rng, w, h, fr, backdrop[1].roles[i] if backdrop else "shop")
+        face = rng.choice(sans if rng.random() < 0.72 else records)
+        for row, words in enumerate(rows):
+            height = min(
+                rng.triangular(0.32, 0.82, 0.62) * h / len(rows), w / (sum(map(len, words)) * rng.uniform(0.85, 1.24))
+            )
+            if row and w > h:
+                height *= 0.65
+            # A translucent decal and soft focus can jointly erase small strokes.
+            paint = ink
+            if height < 18 and 80 < luma < 170:
+                paint = (15, 20, 25) if light else (250, 250, 248)
+            typeface = Face(
+                face, round(min(256, max(16, 2 * height))), rng.randint(320, 840), min(24, height * rng.uniform(0, 0.2))
+            )
+            f = font(typeface)
+            widths = [f.getlength(t) + len(t) * typeface.tracking for t in words]
+            gap = height * rng.uniform(0.3, 0.74)
+            factor = min(
+                (w * 0.94 - gap * (len(words) - 1)) / sum(widths), height * rng.uniform(1.13, 1.45) / typeface.size
+            )
+            span = sum(widths) * factor + gap * (len(words) - 1)
+            x = (w - span) / 2
+            y = h * (row + 0.5) / len(rows)
+            for col, (text, width) in enumerate(zip(words, widths, strict=True)):
+                right = x + width * factor
+                corners = project(np.array(_corners((x, y - height / 2, right, y + height / 2))), plane)
+                plan.slots.append(
+                    Slot(
+                        text,
+                        0,
+                        0,
+                        round(width) + 2 * typeface.size,
+                        typeface,
+                        "sign",
+                        i,
+                        column=col,
+                        ink=paint,
+                        surface=corners,
+                        opacity=max(opacity, 1 - height / 115),
+                    )
+                )
+                x = right + gap
 
-        def slab(u, v, x=x, y=y, c=c, si=si):
-            return [(x + c * dx - si * dy, y + si * dx + c * dy) for dx, dy in ((-u, -v), (u, -v), (u, v), (-u, v))]
 
-        u = w / 2 + rng.randint(1, 12)
-        v = height / 2 + rng.randint(1, 15)
-        if rng.random() < 0.65:
-            draw.polygon(slab(u + 6, v + 7), rng.randrange(256), rng.randrange(256), rng.randint(2, 7))
-        panel = slab(u, v)
-        if rng.random() < 0.9:
-            draw.polygon(panel, paper, rng.choice((paper, paper, ink)), rng.randint(1, 4))
-        else:
-            layer = Image.new("L", plan.background.size)
-            ImageDraw.Draw(layer).polygon(panel, rng.randint(130, 205))
-            plan.background.paste(paper, (0, 0, *layer.size), layer)
-        # A logo can touch the first letter. Keep it out of the transcript.
-        if w > 4 * size and rng.random() < 0.25:
-            side = round(size * rng.uniform(0.62, 1.05))
-            u, v = slab((w - side) / 2, 0)[0]
-            graphic("logo", round(u - side / 2), round(v - side / 2), _mark(rng, side, control=True))
-            x += c * side / 2
-            y += si * side / 2
-            w -= side
-        numbers = rng.random() < 0.09
-        for j in range(n):
-            dy = (j - (n - 1) / 2) * pitch
-            count = rng.randint(1, min(4, max(1, round(w / (2.15 * size)))))
-            if numbers:
-                words = [str(rng.randint(10, 999)) for _ in range(count)]
-            elif count == 2 and rng.random() < 0.4:
-                words = sign_pair(rng, plan.language == "fr")
-            else:
-                words = [sign_word(rng, plan.language == "fr") for _ in range(count)]
-            gap = max(2, round(size * rng.uniform(0.08, 0.67)))
-            advance = min(size * rng.uniform(0.34, 0.81), (w - gap * (count - 1)) / sum(map(len, words)))
-            spans = [max(1, int(advance * len(t))) for t in words]
-            start = -(sum(spans) + gap * (count - 1)) / 2
-            for k, (text, span) in enumerate(zip(words, spans, strict=True)):
-                dx = start + span / 2
-                left, top = round(x + c * dx - si * dy - span / 2), round(y + si * dx + c * dy - size / 2)
-                slot = Slot(text, left, top, span, face, "sign", i, "center", column=k, angle=angle, ink=ink)
-                plan.slots.append(slot)
-                start += span + gap
-    # Mix coarse reflections and fine texture at several distances.
-    noise = np.random.default_rng(rng.getrandbits(64))
-    for scale in (3, 24, 132):
-        tile = Image.fromarray(noise.integers(256, size=(scale, scale * 2), dtype=np.uint8))
-        plan.background = Image.blend(plan.background, tile.resize(plan.background.size), rng.uniform(0, 0.16))
+def _lettering(rng, w, h, fr, role):
+    # Choose the kind of inscription from the surface, never from a list of street names.
+    def name():
+        onset = "BCDFGHJKLMNPQRSTVWXYZ"
+        text = "".join(
+            rng.choice(onset) + rng.choice("AEIOU") + rng.choice(("", "", "", "L", "N", "R"))
+            for _ in range(rng.randint(2, 3))
+        )
+        return text if rng.random() < 0.68 else text.title()
+
+    number = str(rng.randint(1, 24))
+    if role in {"level", "notice"}:
+        code = [rng.choice("ABCD") + number]
+        return [code] if role == "level" else [["ZONE"], code]
+    if role in {"route", "exit"}:
+        if role == "route":
+            prefix = rng.choice(("Rue", "Place", "Av.") if fr else ("North", "West", "East"))
+            return [[prefix, name().title()]]
+        return [[rng.choice(("Quai", "Sortie") if fr else ("Platform", "Exit")), number]]
+    if role == "sale":
+        return [["SOLDES" if fr else "SALE"], [f"-{rng.randint(2, 12) * 5}%"]]
+    if h > w:
+        opening = rng.randrange(6, 12)
+        return rng.choice((
+            [["OUVERT" if fr else "OPEN"], [f"{opening}:00"], [f"{opening + 10}:00"]],
+            [[name()], [f"-{rng.randint(2, 12) * 5}%"]],
+            [["MENU"], [f"{rng.randint(4, 24)},50€" if fr else f"${rng.randint(5, 25)}.95"]],
+            [[name()], [sign_word(rng, fr)]],
+        ))
+    headline = [sign_word(rng, fr) if rng.random() < 0.16 else name()]
+    if w > 5 * h and rng.random() < 0.62:
+        headline.extend(rng.choice(([name()], ["CAFÉ" if fr else "CAFE"], ["&", name()], ["STUDIO"], ["CO."])))
+    lines = [headline]
+    if h >= 28 and w > 2 * h and rng.random() < 0.27:
+        lines.append(["DEPUIS" if fr else "EST.", str(rng.randint(1908, 2025))])
+    return lines
 
 
 def _panel(plan, rng, records):
@@ -398,12 +401,40 @@ def _panel(plan, rng, records):
         plan.slots.append(Slot(identifier(rng, kind), x, y, width - 3 * size, face, kind, i, ink=ink))
 
 
-def _keys(plan, rng, body, graphic):
+def _on_keys(plan, rng, body, rows, backdrop):
+    image, source = backdrop
+    panels = source.panels
+    plan.width, plan.height = image.size
+    plan.background = image
+    face = Face(body, 52, rng.choice((400, 450, 540, 620)))
+    # Panels are individual key tops in row order, including partial keyboards.
+    centers = panels.mean(1)
+    groups = np.split(panels, np.nonzero(np.diff(centers[:, 0]) < 0)[0] + 1)
+    if len(groups) < 4 and rng.random() < 0.5:
+        rows = rows[1:]
+    start = rng.randint(0, max(0, min(len(rows[j % len(rows)]) - len(caps) for j, caps in enumerate(groups))))
+    scale = rng.uniform(0.42, 0.72)
+    for j, caps in enumerate(groups):
+        row = rows[j % len(rows)]
+        for k, q in enumerate(caps):
+            letter = row[(start + k) % len(row)]
+            a, b, right, bottom = font(face).getmask(letter).getbbox()
+            w, h = right - a, bottom - b
+            center = q.mean(0)
+            a, b = (q[1] - q[0]) * min(1, max(0.16, w / h)) * scale / 2, (q[3] - q[0]) * scale / 2
+            ink = (33, 38, 47) if sum(image.getpixel(tuple(center.astype(int)))) > 395 else (243, 245, 245)
+            surface = center + np.array([-a - b, a - b, a + b, -a + b])
+            plan.slots.append(Slot(letter, 0, 0, 96, face, "key", j, "center", ink=ink, surface=surface))
+
+
+def _keys(plan, rng, body, graphic, backdrop):
     keys = plan.layout == "keyboard"
     fr = plan.language == "fr"
     rows = ("1234567890", *("AZERTYUIOP QSDFGHJKLM WXCVBN" if fr else "QWERTYUIOP ASDFGHJKL ZXCVBNM").split())
+    if backdrop:
+        _on_keys(plan, rng, body, rows, backdrop)
+        return
     if keys and rng.randrange(3) == 0:
-        # Close framing can leave only part of each row in view.
         start = rng.randint(0, 3)
         rows = tuple(row[start : start + 5] for row in rows)
     if not keys:
@@ -415,33 +446,59 @@ def _keys(plan, rng, body, graphic):
         rows = tuple(row.lower() for row in rows)
     pitch = rng.randint(74, 145)
     plan.width, plan.height = (len(rows[0]) + 1) * pitch, (len(rows) + 1) * pitch
-    plan.background = Image.new(
-        "L", (plan.width, plan.height), rng.choice((rng.randint(12, 150), rng.randint(164, 229)))
-    )
+    deck, cap, tone = rng.choice([
+        ((161, 165, 170), (34, 35, 38), (234, 236, 231)),
+        ((43, 47, 51), (47, 52, 58), (219, 227, 233)),
+        ((178, 184, 190), (236, 236, 234), (59, 62, 69)),
+        ((31, 35, 39), (38, 39, 43), (106, 212, 238)),
+        ((170, 156, 130), (221, 213, 191), (43, 38, 33)),
+    ])
+    plan.background = Image.new("RGB", (plan.width, plan.height), deck)
     draw = ImageDraw.Draw(plan.background)
-    side = pitch // 2 - rng.randint(3, 8)
-    size = round(side * rng.uniform(0.34 if keys else 0.54, 1.18))
-    dx = round((side - size / 2) * rng.uniform(0.1, 0.82)) if keys and rng.randrange(2) else 0
-    depth = rng.randint(2, max(2, pitch // 10))
+    side = pitch // 2 - rng.randint(5, 9)
+    size = round(side * rng.uniform(0.47 if keys else 0.62, 1.03))
+    dx = round((side - size / 2) * rng.uniform(0.25, 0.82)) if keys and rng.randrange(2) else 0
+    depth = rng.randint(3, pitch - 2 * side - 3)
     face = Face(body, size, rng.choice((400, 450, 600, 700)))
-    radius = rng.randint(3, side // 2) if keys or rng.randrange(2) else side
-    base = rng.randint(172, 248)
-    wear = rng.randrange(3)
+    radius = rng.randint(5, max(5, side // 3)) if keys or rng.randrange(2) else side
+
+    # Molded caps have a dark well, a recessed face and a highlight on the upper rim.
+    def key(x, y, width):
+        left, t, r, b = x - width, y - side, x + width, y + side
+        color = rng.choice(((49, 97, 128), (161, 71, 41))) if not keys and rng.random() < 0.14 else cap
+
+        def shade(v):
+            return tuple(min(255, max(0, c + v)) for c in color)
+
+        draw.rounded_rectangle((left - 2, t - 2, r + 2, b + depth + 1), radius + 1, (18, 18, 19))
+        draw.rounded_rectangle((left, t, r, b + depth), radius, shade(-44))
+        draw.rounded_rectangle((left, t, r, b), radius, shade(31))
+        draw.rounded_rectangle((left + 2, t + 2, r - 2, b), radius, shade(-10))
+        draw.rounded_rectangle((left + 3, t + 3, r - 3, b - 3), radius, shade(rng.randrange(-3, 6)))
+
     for j, row in enumerate(rows):
         y = (j + 1) * pitch
+        offset = round((0.82, 1, 1.22, 1.7)[j] * pitch) if keys and len(rows[0]) > 5 else pitch
+        if keys and j == 3 and len(row) < len(rows[0]):
+            for left, right in (
+                (pitch // 4, offset - pitch // 2),
+                (offset + len(row) * pitch - pitch // 2, plan.width - pitch // 4),
+            ):
+                width = (right - left) // 2
+                cx = left + width
+                key(cx, y, width - 6)
+                icon = ImageOps.colorize(_mark(rng, size, control=True), tone, cap)
+                graphic("icon", cx - size // 2, y - size // 2, icon)
         for i, char in enumerate(row):
-            x = (plan.width + (2 * i + 1 - len(row)) * pitch) // 2
-            paper = base + rng.randint(-12, 7)
-            draw.rounded_rectangle((x - side, y - side, x + side, y + side + depth), radius, paper // 3)
-            draw.rounded_rectangle((x - side, y - side, x + side, y + side), radius, paper, min(255, paper + 16), 2)
-            if (i or j) and rng.random() < (0.06 if keys else 0.39):
-                mark = _mark(rng, size, control=True).point(lambda v, p=paper: min(v, p))
+            x = offset + i * pitch
+            key(x, y, side)
+            if not keys and (i or j) and rng.random() < 0.39:
+                mark = ImageOps.colorize(_mark(rng, size, control=True), tone, cap)
                 graphic("icon", x - size // 2, y - size // 2, mark)
             else:
                 text = (
                     char if keys or len(rows) == 1 or rng.randrange(3) else rng.choice(("OK", "F1", "ON", "A2", "12"))
                 )
-                tone = rng.randint(0, 76) if wear and rng.random() < 0.33 else 0
                 left, top = x - side + 4 - dx, y - size // 2 - dx
                 plan.slots.append(Slot(text, left, top, 2 * side - 8, face, "key", j, "center", ink=tone))
 
@@ -453,13 +510,21 @@ def _display(plan, rng, body, graphic):
     draw = ImageDraw.Draw(plan.background)
     paper, ink = rng.randint(196, 255), rng.randint(0, 80)
     if monitor:
-        draw.rounded_rectangle((40, 35, 1240, 765), 21, paper, 15, 16)
+        draw.rectangle((0, 0, 1280, 800), paper)
+        draw.rectangle((0, 0, 1280, 50), max(145, paper - 40))
+        for x in (30, 55, 80):
+            draw.ellipse((x - 8, 17, x + 8, 33), rng.randint(36, 120))
     else:
         draw.rounded_rectangle((55, 10, 665, 870), 68, ink)
         draw.rectangle((55, 72, 665, 810), paper)
         for y in (10, 829):
             draw.rounded_rectangle((57, y, 663, y + 41), 16, rng.randint(65, 195))
     n = rng.randint(7, 18) if monitor else rng.randint(6, 12)
+    fields = (
+        rng.choice((("terminal", "code", "url", "terminal"), ("address", "price", "serial")))
+        if monitor
+        else ("serial", "price", "rating", "address")
+    )
     step = (plan.height - 170) // n
     size = min(rng.randint(16, 40), step * 2 // 3)
     top = rng.choice((0, 0, 1, 2))
@@ -471,11 +536,7 @@ def _display(plan, rng, body, graphic):
             graphic("icon", 86, y, _mark(rng, size, control=True))
         if i < top:
             draw.rectangle((x - 8, y - 5, plan.width - 86, y + size + 5), ink)
-        kind = rng.choice(
-            ("address", "serial", "price", "terminal", "code", "terminal")
-            if monitor
-            else ("serial", "price", "rating", "address")
-        )
+        kind = rng.choice(fields)
         text = identifier(rng, kind)
         if monitor and rng.random() < 0.55:
             text += "   " + identifier(rng, kind)
@@ -483,7 +544,7 @@ def _display(plan, rng, body, graphic):
         plan.slots.append(Slot(text, x, y, plan.width - x - 100, face, kind, i, ink=paper if i < top else ink))
 
 
-def scene(records, seed, layout, language):
+def scene(records, seed, layout, language, backdrop=None):
     rng = random.Random(seed)  # noqa: S311
     plan = Plan(1280, 1536, language, layout)
     fr = language == "fr"
@@ -504,12 +565,16 @@ def scene(records, seed, layout, language):
 
     if layout in CAMERA_LAYOUTS or layout in {"signs", "panel"}:
         if layout == "signs":
-            _signs(plan, rng, records, graphic)
+            _signs(plan, rng, records, graphic, backdrop)
         elif layout == "panel":
             _panel(plan, rng, (body, heavy, small))
         else:
-            render = _keys if layout in {"keyboard", "controls"} else _display
-            render(plan, rng, body, graphic)
+            sans = [r for r in records if "Sans" in r.family and "Italic" not in r.path.name] or records
+            if layout in {"keyboard", "controls"}:
+                _keys(plan, rng, rng.choice(sans), graphic, backdrop)
+            else:
+                mono = [r for r in records if "Mono" in r.family or r.family in {"Cousine", "Inconsolata"}]
+                _display(plan, rng, rng.choice(mono or sans), graphic)
         return plan
 
     if layout in {"screen", "graphics", "equipment", "vehicle"}:

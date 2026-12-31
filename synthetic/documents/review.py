@@ -17,8 +17,9 @@ def build_review(manifest, limit=168):
     with manifest.open(encoding="utf-8") as file:
         for record in file:
             row = json.loads(record)
-            if Path(row["image"]).parts != ("images", row["page_id"] + ".png"):
-                raise ValueError("expected a local generated PNG")
+            image = Path(row["image"])
+            if image.suffix not in {".png", ".jpg"} or image.parts != ("images", row["page_id"] + image.suffix):
+                raise ValueError("expected a local generated image")
             samples.append(row)
             if len(samples) == limit:
                 break

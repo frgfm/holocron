@@ -19,6 +19,11 @@ struct MixedPageTest {
         var expense = Receipt(scan.lines)
         precondition(expense.merchant.value.uppercased() == "ÉPICERIE DES LILAS")
         precondition(expense.date.value == "26/07/19" && expense.amount.value == "128,06")
+        var flagged = scan.lines
+        flagged[expense.amount.line!].weakDigit = true
+        flagged[expense.date.line!].weakDigit = true
+        let checked = Receipt(flagged)
+        precondition(checked.amount.inferred && checked.date.inferred && checked.row.isEmpty)
         expense.amount.inferred = true
         precondition(expense.row.isEmpty)
         expense.amount.inferred = false
@@ -46,6 +51,10 @@ struct MixedPageTest {
             let inverted = try await reader.live(input.oriented(.down))
             precondition(still.isReceipt && inverted.isReceipt)
             precondition(Receipt(inverted.lines).row.uppercased() == expense.row.uppercased())
+            let paper = input.transformed(by: CGAffineTransform(rotationAngle: -0.13))
+            let frame = paper.extent.insetBy(dx: -45, dy: -58).integral
+            let photo = try await reader.read(context.createCGImage(paper.composited(over: CIImage(color: .black)), from: frame)!)
+            precondition(photo.image.width < Int(frame.width) && Receipt(photo.lines).amount.value == expense.amount.value)
         }
         for result in [still, preview] { precondition(Receipt(result.lines).row.uppercased() == expense.row.uppercased()) }
         let frame = input.extent.insetBy(dx: -248, dy: -240)

@@ -94,6 +94,8 @@ class Corpus:
 def document(image, row):
     if image.size != (row["width"], row["height"]):
         raise ValueError("page dimensions disagree with generated labels")
+    if image.mode != "L":
+        image = image.convert("L")
     items = row["lines"]
     if any(item["order"] != i for i, item in enumerate(items)):
         raise ValueError("generated line order changed")

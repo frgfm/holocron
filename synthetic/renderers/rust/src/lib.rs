@@ -1,5 +1,6 @@
 // Copyright (C) 2026, François-Guillaume Fernandez. Apache-2.0, see LICENSE.
 #![forbid(unsafe_code)]
+mod camera;
 mod capture;
 mod pixels;
 mod regions;
@@ -7,6 +8,8 @@ mod sheet;
 
 #[pyo3::pymodule]
 mod holocron_print {
+    #[pymodule_export]
+    use super::camera::photograph;
     #[pymodule_export]
     use super::capture::{blur, shade, spread};
     #[pymodule_export]

@@ -11,7 +11,7 @@ Run the [iPhone app’s model](https://huggingface.co/frgfm/holocron-ocr/tree/ma
 
 ```sh
 sample=checkpoints/ocr/sample
-revision=76afb28ee0de3887dc89ad1631df3c6e8db4f651
+revision=b8bb2f36f5aab853605fceb14ec83f28db0a0974
 uvx --from huggingface-hub hf download frgfm/holocron-ocr --revision "$revision" --include 'mobile/fp32/*' --local-dir "$sample"
 uv sync --locked --only-group ocr-runtime --python 3.11
 uv run --no-sync python -m references.recognition.runtime "$sample/mobile/fp32" apps/shared/Receipt.png --scan --output page.json
@@ -241,7 +241,7 @@ The second run freezes the reader and refits reading order on `labels` and `disp
 
 [Export](../../apps/ios/README.md#export-another-checkpoint) with `--ios18` for accelerated detection. Swift ranks signs by crop agreement, letter confidence and length. Build 689 fits three `sign_votes` weights with L-BFGS on 22,099 synthetic candidate lists. See `list_selection` for coefficients and results on 3,477 held-out lists.
 
-A full joint fit resets the key profile and falls back to default voting. To preserve calibration, start from build 689 with `--joint-weight 0.2` to retain 20% of the update or `--detector-steps 0 --field-steps 2000` to tune only 304 visual offsets.
+A full joint fit resets the key profile and falls back to default voting. To preserve calibration, start from build 692 with `--joint-weight 0.2` to retain 20% of the update or `--detector-steps 0 --field-steps 2000` to tune only 304 visual offsets.
 
 ### Isolated characters
 

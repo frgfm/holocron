@@ -12,7 +12,7 @@ from datetime import date, timedelta
 import numpy as np
 from PIL import Image
 
-from .layout import Face, Plan, Slot, _amount, _token
+from .layout import Face, Plan, Slot, _amount, _contact, _token
 
 _STORES = (
     "MARKET MART SUPPLIES ENTERPRISE TRADING CAFE GROCERY FOODS BAKERY RESTAURANT EXPRESS",
@@ -134,8 +134,7 @@ def thermal(ink, rng):
     h, w = ink.shape
     noise = np.random.default_rng(rng.getrandbits(64))
     cutoff = rng.randint(55, 170) + noise.integers(-45, 46, ink.shape, dtype=np.int16)
-    fired = np.where(ink >= cutoff, 255, 0).astype(np.uint8)
-    result = fired - fired // 4 + ink // 4
+    result = np.uint8(ink >= cutoff) * 192 + ink // 4
     result[:, noise.random(w) < rng.uniform(0, 0.04)] //= 4
     result[noise.random(h) < rng.uniform(0, 0.06)] //= 4
     return result
@@ -174,6 +173,13 @@ def receipt(records, seed, layout, language):
         qty_first = rng.random() < 0.6
         pad = rng.randint(size, size * 4)
     span = width - 2 * pad
+    # Extra till fields must not change the underlying seeded transaction.
+    printer = random.Random(f"roll-{seed}")  # noqa: S311
+    columns = not register and printer.random() < 0.75
+    compact = Face(family, round(size * 0.89), 400)
+    inline = columns and printer.random() < 0.36
+    if columns and printer.random() < 0.48:
+        leading = 1.21
     y = pad
 
     def price(value):
@@ -182,17 +188,16 @@ def receipt(records, seed, layout, language):
     def row(left, right="", kind="body", face=body, qty=None):
         nonlocal y
         if right:
-            split = round(0.62 * span)
+            split = round((0.71 if columns else 0.62) * span)
             space = split - 6 - (2 * size if qty else 0)
             x = pad + 2 * size if qty and qty_first else pad
             plan.slots.append(Slot(left, x, y, space, face, "label", y))
             if qty:
                 qx = pad if qty_first else x + space + size // 2
-                index = -1 if qty_first else len(plan.slots)
-                plan.slots.insert(index, Slot(str(qty), qx, y, size, face, "quantity", y))
+                plan.slots.insert(len(plan.slots) - int(qty_first), Slot(str(qty), qx, y, size, face, "quantity", y))
             plan.slots.append(Slot(right, pad + split, y, span - split, face, kind, y, "right"))
         else:
-            plan.slots.append(Slot(left, pad, y, span, face, kind, y, align))
+            plan.slots.append(Slot(left, pad, y, span, face, kind, y, "left" if kind == "product" else align))
         y += round(face.size * leading)
 
     def rule():
@@ -207,10 +212,30 @@ def receipt(records, seed, layout, language):
         ("rue du Port", "avenue Victor Hugo", "place des Arts") if fr else ("Hill Road", "Pine St", "Broadway")
     )
     row(f"{rng.randint(1, 320)} {street}")
+    if columns:
+        district = printer.choice(
+            ("75004 PARIS", "31000 TOULOUSE", "69002 LYON")
+            if fr
+            else ("CENTRAL 45702", "WEST END 30642", "RIVERSIDE 92501")
+        )
+        row(district, face=compact)
     if rng.random() < 0.7:
-        row("TEL " + " ".join(f"{rng.randrange(100):02}" for _ in range(5)))
+        area, *phone = (rng.randrange(100) for _ in range(5))
+        row(
+            "TEL "
+            + (
+                f"0{1 + area % 5} " + " ".join(f"{v:02}" for v in phone)
+                if fr
+                else f"({area + 210}) {phone[0] + 260}-{phone[1]:02}{phone[2]:02}"
+            )
+        )
     if rng.random() < 0.45:
         row("SIRET " + "".join(rng.choices(string.digits, k=14)) if fr else "Reg. No. " + _token(rng, 12))
+    if columns:
+        row(
+            printer.choice(("TICKET DE CAISSE", "FACTURE") if fr else ("CASH BILL", "TAX INVOICE", "SALES RECEIPT")),
+            face=bold,
+        )
     rule()
     issue = issue_date(rng, fr)
     time = f"{rng.randrange(24):02}:{rng.randrange(60):02}"
@@ -220,18 +245,32 @@ def receipt(records, seed, layout, language):
     else:
         row(issue, kind="date")
         row(("Caisse " if fr else "Till ") + str(rng.randint(1, 20)), time)
+    if columns:
+        row(("Vendeur : " if fr else "Cashier: ") + _contact(printer), _token(printer, 6), face=compact)
+        row("CODE / DÉSIGNATION" if fr else "CODE / DESCRIPTION", "MONTANT" if fr else "AMOUNT", face=compact)
+        if not inline:
+            row("QTÉ x PRIX UNIT." if fr else "QTY x UNIT PRICE", currency, face=compact)
     rule()
     goods = (
         ("Café long", "Pain complet", "Confiture", "Riz 1 kg", "Pommes", "Sel de mer", "Brioche", "Lait", "Citrons")
         if fr
         else ("Coffee", "Wholemeal bread", "Tea", "Apples", "Rice 1 kg", "Mineral water", "Milk", "Olive oil", "Pears")
     )
+    codes = {}
     subtotal = 0
     for _ in range(rng.randint(3, 16)):
         qty = rng.randint(1, 4)
-        amount = qty * (rng.randint(2, 189) * 500 if register else _price(rng, 60, 1280))
+        unit = rng.randint(2, 189) * 500 if register else _price(rng, 60, 1280)
+        amount = qty * unit
         item = rng.choice(goods)
-        if register:
+        if columns:
+            sku = codes.setdefault((item, unit), f"{printer.randrange(10**12):012d}")
+            if inline:
+                row(f"{sku[-6:]}   {qty} x {item.upper()}", price(amount), face=compact)
+            else:
+                row(sku + "  " + item.upper(), kind="product", face=compact)
+                row(f"{qty} x {price(unit)}", price(amount))
+        elif register:
             row(item.upper() if rng.random() < 0.5 else item, price(amount), qty=qty)
         else:
             row(f"{qty} x {item}" if qty > 1 else item, price(amount))
@@ -265,6 +304,13 @@ def receipt(records, seed, layout, language):
     else:
         row("CARTE" if fr else "CARD", price(total))
     rule()
+    if columns:
+        row("Conservez ce ticket pour tout échange" if fr else "Keep this receipt for returns", face=compact)
+        if printer.random() < 0.45:
+            row(
+                "Retour sous 30 jours avec emballage" if fr else "Return within 30 days in original packaging",
+                face=compact,
+            )
     row("Merci de votre visite" if fr else "Thank you for shopping")
     if rng.random() < 0.3:
         row(("Réf. " if fr else "Transaction ") + _token(rng, 9))

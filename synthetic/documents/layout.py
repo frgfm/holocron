@@ -9,13 +9,15 @@ import random
 import string
 from dataclasses import dataclass, field
 from functools import lru_cache
-from itertools import accumulate
+from itertools import accumulate, pairwise
 
+import numpy as np
 from PIL import Image, ImageFont
 
 from references.classification._fonts import FontRecord
 
 LAYOUTS = ("invoice", "statement", "catalog", "directory", "newspaper", "paper", "contract")
+FORM_PITCH = 1.23
 TYPE_FONTS = {"Courier Prime", "Cutive Mono", "Tinos"}
 PRINT_LAYOUTS = (*LAYOUTS, "columns", "ledger", "form")
 SCENES = ("labels", "dispatch", "margin", "plates", "screen", "graphics", "equipment", "vehicle", "signs", "panel")
@@ -64,7 +66,9 @@ class Slot:
     angle: float = 0
     mirrored: bool = False
     region: int | None = None
-    ink: int = 0
+    ink: int | tuple[int, int, int] = 0
+    surface: np.ndarray | None = field(default=None, compare=False)
+    opacity: float = 0.96
 
 
 @dataclass
@@ -84,6 +88,14 @@ def _token(rng, length):
     return "".join(rng.choices(string.ascii_uppercase + string.digits, k=length))
 
 
+def _contact(rng):
+    return (
+        f"{rng.choice(('Le', 'Al', 'Ber', 'Du', 'Per', 'Sa', 'Lo', 'Ca', 'Hen', 'Ma', 'Cl', 'Mi', 'Ro', 'Va'))}"
+        f"{rng.choice(('mar', 'lin', 'vin', 'mont', 'ran', 'ville', 'ton', 'sel', 'lay', 'van', 'ney', 'fort', 'tin', 'tier'))}"
+        f", {rng.choice(string.ascii_uppercase)}."
+    )
+
+
 def _amount(cents, fr):
     whole, part = divmod(abs(cents), 100)
     number = f"{whole:,}.{part:02d}"
@@ -92,8 +104,11 @@ def _amount(cents, fr):
     return ("-" if cents < 0 else "") + number
 
 
+_CITIES = ("Nîmes", "Québec", "Rouen", "Cork", "Bristol", "Zürich", "Dundee", "London", "Oxford", "Bruges")
+
+
 def _paragraph(rng, fr):
-    city = rng.choice(("Nîmes", "Québec", "Rouen", "Cork", "Bristol", "Zürich", "Dundee", "London", "Oxford", "Bruges"))
+    city = rng.choice(_CITIES)
     year = rng.randint(1984, 2026)
     count = rng.randint(25, 9650)
     ratio = rng.randint(2, 98)
@@ -179,15 +194,27 @@ class _Composer:
         size = rng.randint(14, 21) if dense else rng.randint(19, 30)
         if plan.layout == "ledger":
             size = rng.randint(10, 16)
+        office = []
         if plan.layout == "form":
-            size = rng.randint(21, 34)
-            typed = [f for f in records if f.family in TYPE_FONTS]
-            body = rng.choice(typed) if typed and rng.random() < 0.7 else pick()
+            size = round(plan.width / rng.uniform(46, 78))
+            typed = [f for f in records if f.family in TYPE_FONTS and "Italic" not in f.path.name]
+            office = [
+                f
+                for f in records
+                if f.family in {"Tinos", "Arimo", "Roboto", "Open Sans", "Inter"} and "Italic" not in f.path.name
+            ] or records
+            body = rng.choice(typed if typed and rng.random() < 0.48 else office)
         else:
             body = pick()
         self.body = Face(body, size, rng.choice((350, 400, 400, 450, 500)), rng.choice((0, 0, 0, 0, 0.5)))
-        self.small = Face(pick(), max(12, round(0.8 * size)), 400)
-        self.heading = Face(pick(), round(1.25 * size), rng.choice((550, 650, 750)), rng.choice((0, 0.5, 1)))
+        scale = rng.uniform(0.56, 0.86) if office else 0.8
+        self.small = Face(rng.choice(office) if office else pick(), max(12, round(scale * size)), 400)
+        self.heading = Face(
+            rng.choice(office) if office else pick(),
+            round(1.25 * size),
+            rng.choice((550, 650, 750)),
+            rng.choice((0, 0.5, 1)),
+        )
         self.title = Face(self.heading.record, rng.randint(38, 54), 700)
         self.margin = rng.randint(50, 96)
         self.width = plan.width - 2 * self.margin
@@ -201,55 +228,214 @@ class _Composer:
     def mark(self, x, y, w, h, gray):
         self.plan.marks.append((x, y, x + w, y + h, gray))
 
-    def form(self, y):
-        rng = self.rng
-        labels = (
-            "Demande Service Date Quantité Référence Responsable Destination Adresse Société Identification"
-            if self.fr
-            else "Request Department Date Quantity Reference Contact Destination Address Company Authorization"
+    def form(self):
+        # Preprinted captions and typed entries use independent faces and baselines.
+        rng, fr, body, small = self.rng, self.fr, self.body, self.small
+        x, y, w, s, step = self.margin, self.margin, self.width, self.body.size, self.leading
+        rule = rng.choice((2, 2, 3, 4))
+        kind = rng.randrange(4)
+        fax, order, inspection = kind == 0, kind == 1, kind == 2
+        title = (
+            "Bordereau de télécopie|Demande d'achat|Fiche de contrôle|Note interne"
+            if fr
+            else "Facsimile transmission|Purchase requisition|Inspection report|Interoffice memorandum"
+        ).split("|")[kind]
+        org = rng.choice(("ATLAS", "MERIDIAN", "ORBITAL", "POLARIS", "WESTFIELD", "ARGON"))
+        org += rng.choice((" INDUSTRIES", " INTERNATIONAL", " RESEARCH", " GROUP"))
+        ref = _token(rng, 3) + "-" + str(rng.randint(10, 9999))
+        self.put(org, x, y, w // 2, self.heading, "running_head")
+        self.put(ref, x + w * 2 // 3, y, w // 3, small, "running_head", "right")
+        y += 2 * s
+        self.mark(x, y, w, rule, 0)
+        y += s // 2
+        self.put(
+            title.upper() if rng.randrange(2) else title, x, y, w, self.title, "title", rng.choice(("center", "right"))
+        )
+        y += round(self.title.size * 1.6)
+        date = f"{rng.randint(1, 28):02d}/{rng.randint(1, 12):02d}/{rng.randint(1975, 2026)}"
+
+        def phone():
+            if fr:
+                return "0" + str(rng.randint(1, 5)) + "".join(f" {rng.randrange(100):02}" for _ in range(4))
+            return f"({rng.randint(201, 999)}) {rng.randint(200, 999)}-{rng.randrange(10000):04d}"
+
+        captions = (
+            "Date Service Expéditeur Destinataire Téléphone Fax Site Référence"
+            if fr
+            else "Date Department From To Phone Fax Location Reference"
         ).split()
-        size = self.body.size
-        while y + 3 * self.leading <= self.bottom:
-            self.block += 1
-            if rng.random() < 0.26:
-                body = _paragraph(rng, self.fr)
-                for text in _wrap(body.upper() if rng.random() < 0.25 else body, self.body, self.width):
-                    if y + self.leading > self.bottom:
-                        return
-                    self.put(text, self.margin, y, self.width, self.body)
-                    y += self.leading
-                continue
-            count = rng.choice((1, 2, 2, 3))
-            span = self.width // count
-            for col in range(count):
-                x = self.margin + col * span
-                if rng.random() < 0.33:
-                    side = size * 3 // 4
-                    self.mark(x, y, side, side, 30)
-                    self.mark(x + 2, y + 2, side - 4, side - 4, rng.choice((40, 255, 255)))
-                    x += size
-                key = rng.choice(labels) + rng.choice(("", ":", " #"))
-                if rng.random() < 0.5:
-                    key = key.upper()
-                self.put(key, x, y, span // 3, self.small, "label")
-                x += span // 3 + size // 2
-                width = self.margin + (col + 1) * span - x - size
-                if rng.random() < 0.82:
-                    self.mark(x, y + size + rng.randint(-4, 6), width, rng.randint(1, 4), rng.randrange(120))
-                if rng.random() < 0.86:
-                    n = max(4, int(width / (0.62 * size)))
-                    text = rng.choice((
-                        _token(rng, min(n, 12)),
-                        str(rng.randrange(10 ** min(n, 8))),
-                        next(_wrap(_paragraph(rng, self.fr), self.body, width)),
-                        rng.choice(labels),
-                    ))
-                    self.put(text.upper() if rng.random() < 0.4 else text, x, y, width, self.body, "value")
-            y += rng.randint(self.leading, self.leading * 2)
+        dept = rng.choice(("Planning", "Finance", "Operations", "Administration"))
+        recipient, city = _contact(rng), rng.choice(_CITIES)
+        number = phone()
+        fields = [date, dept, _contact(rng), recipient, number, phone(), city, _token(rng, 8)]
+        pairs = list(zip(captions, fields, strict=True))
+        # Alternate between chronological filing and addressing the recipient first.
+        if rng.randrange(2):
+            pairs = [pairs[j] for j in (3, 2, 1, 6, 4, 5, 7, 0)]
+        cols = rng.choice((1, 2)) if fax or kind == 3 else 2
+        span = w // cols
+        frame = order or rng.random() < 0.30
+        height = max(s + small.size + 14, step * 2) if frame else step + rng.randrange(s)
+        offset = round(span * rng.uniform(0.25, 0.36))
+        for i, (label, entry) in enumerate(pairs):
+            a = x + i % cols * span
+            self.block += int(i % cols == 0)
+            value = entry.upper() if rng.random() < 0.4 else entry
+            if frame:
+                if a == x:
+                    self.mark(x, y, w, rule, 0)
+                self.mark(a, y, rule, height, 0)
+                self.put(label.upper(), a + 10, y + 4, span - 20, small, "label")
+                self.put(value, a + s, y + height - s - 5, span - 2 * s, body, "value")
+            else:
+                self.put(label + ":", a, y, offset - 5, small, "label")
+                self.put(value, a + offset + 5, y, span - offset - s, body, "value")
+                self.mark(a + offset, y + s + rng.randint(-4, 3), span - offset - s, rule, 0)
+            if (i + 1) % cols == 0:
+                if frame:
+                    self.mark(x + w - rule, y, rule, height, 0)
+                y += height
+        if frame:
+            self.mark(x, y, w, rule, 0)
+        y += step
+        self.block += 1
+        if fax or kind == 3:
+            labels = (
+                "Urgent|Pour avis|À classer|Original par courrier"
+                if fr
+                else "Urgent|For review|Please reply|Original to follow"
+            ).split("|")
+            checked = rng.randrange(4)
+            for j, label in enumerate(labels):
+                a = x + j * (w // 4)
+                size = small.size
+                self.mark(a, y, size, size, 0)
+                self.mark(a + 2, y + 2, size - 4, size - 4, 255)
+                if j == checked:
+                    self.put("X", a + 2, y, size - 4, small)
+                self.put(label, a + size + 7, y, w // 4 - size - 12, small, "label")
+            y += 2 * step
+            subject = "Mise à jour des résultats" if fr else "Revised schedule and results"
+            self.put("Objet :" if fr else "Subject:", x, y, w // 6, small, "label")
+            self.put(subject, x + w // 6, y, 5 * w // 6, body, "value")
+            y += 2 * step
+        else:
+            labels = (
+                ("Qté|Désignation|Prix unitaire|Montant" if fr else "Qty|Description|Unit price|Amount")
+                if order
+                else ("Lot|Équipement|Limite|Mesure" if fr else "Lot|Equipment|Limit|Reading")
+            )
+            parts = [x, x + w // 7, x + w * 3 // 5, x + w * 4 // 5, x + w]
+            count = min(rng.randint(5, 20), max(3, (self.bottom - y - 7 * step) // step))
+            dotted = rng.randrange(2)
+            items = (
+                "Câble Adaptateur Batterie Capteur Filtre Relais" if fr else "Cable Adapter Battery Sensor Filter Relay"
+            ).split()
+            filled = rng.randint(2, count - 1)
+            for a in parts:
+                self.mark(a, y, rule, count * step, 0)
+            for i in range(count):
+                if dotted and i > 1:
+                    for tick in range(x, x + w - 8, 15):
+                        self.mark(tick, y, 8, 1, 0)
+                else:
+                    self.mark(x, y, w, rule if i < 2 else 1, 0)
+                if i <= filled:
+                    qty, unit = rng.randint(1, 99), rng.randint(100, 9999)
+                    amount = qty * unit if order else unit - rng.randint(1, 85)
+                    desc = rng.choice(items) + "  " + _token(rng, 6)
+                    row = [str(qty), desc, _amount(unit, fr), _amount(amount, fr)] if i else labels.upper().split("|")
+                    for j, (a, b) in enumerate(pairwise(parts)):
+                        self.put(
+                            row[j],
+                            a + s // 3,
+                            y + 4,
+                            b - a - s,
+                            body if i else small,
+                            "value" if i else "label",
+                            "right" if i and j > 1 else "left",
+                            row=i,
+                            column=j,
+                            cell_box=(a, y, b, y + step),
+                        )
+                y += step
+            self.mark(x, y, w, rule, 0)
+            y += s
+        self.put("Observations" if fr else "Comments", x, y, w, self.heading, "heading")
+        y += 2 * s
+        self.block += 1
+        # Reserve a separate strip for filing and distribution instructions.
+        available = self.bottom - 3 * step
+        if available > y + step:
+            self.mark(x, y, w, rule, 0)
+            n = rng.randint(2, 18)
+            if fr:
+                notes = (
+                    f"Veuillez trouver ci-joint la version révisée du dossier {ref}. Merci de confirmer la réception des {n} pages et de signaler toute page illisible.",
+                    "Joindre le devis à la commande. Indiquer les frais de livraison séparément sur la facture et rappeler la référence du dossier.",
+                    f"Après contrôle, {n} pièces ont été mises de côté. Le service technique doit encore vérifier les relevés avant la remise en service.",
+                    f"La prochaine réunion aura lieu à {city}. Les responsables de secteur sont invités à présenter leurs résultats.",
+                )[kind]
+                extra = [
+                    f"Pour toute question, joindre {recipient} au {number}.",
+                    f"Transmettre une copie au bureau de {city} dans un délai de {n} jours.",
+                    f"Le service {dept} conserve les originaux. Vérifier les pièces jointes avant de retourner le formulaire signé.",
+                    "Annexe : rapport de la commission et compte rendu de la dernière réunion.",
+                    f"Dossier ouvert le {date} sous le numéro {ref}. Toute modification doit être approuvée par écrit.",
+                    "Usage interne. Remettre un exemplaire au responsable du site et classer la copie avec les pièces justificatives.",
+                    f"Pour une copie du relevé du {date}, merci de préciser le numéro du dossier. Adresser la demande au service {dept}.",
+                    "Vérifier le matériel et prévenir le responsable en cas de retard. Les frais supplémentaires doivent être approuvés par écrit.",
+                    f"{recipient} transmettra le compte rendu aux responsables du site dans les {n} jours qui suivent la visite.",
+                ]
+            else:
+                notes = (
+                    f"Please find attached the revised file {ref}. Confirm receipt of all {n} pages. If any page is missing or illegible, please call the sender.",
+                    "Attach the original estimate to this order. List freight and handling separately on the invoice and include the request number on all correspondence.",
+                    f"Following inspection, {n} units were set aside. The service team must review the readings before the equipment returns to use.",
+                    f"The next meeting will take place in {city}. Regional managers should prepare a short review of their results.",
+                )[kind]
+                extra = [
+                    f"Direct any questions to {recipient} at {number}.",
+                    f"Send a copy to the {city} office within {n} days.",
+                    f"The {dept} department retains the originals. Check all attachments before returning the signed form to the office.",
+                    "Enclosures: committee report and minutes of the previous meeting.",
+                    f"File {ref} was opened on {date}. All changes require written approval from the department head.",
+                    "For internal use only. Give one copy to the site manager and file the second copy with the supporting documents.",
+                    f"Send all requests to {dept}. Include the file number when ordering a copy of the report dated {date}.",
+                    "Check the equipment and advise the supervisor of any delay. Additional costs must be approved in writing.",
+                    f"{recipient} will circulate the minutes to local managers within {n} days of the visit.",
+                ]
+            cols = rng.choice((1, 2)) if inspection else 1
+            limit = len(extra) if inspection or kind == 3 else 6
+            paragraphs = [notes, *rng.sample(extra, rng.randint(1, limit))]
+            for j in range(cols):
+                a, top = x + j * (w // cols), y + s // 2
+                for paragraph in paragraphs[j::cols]:
+                    lines = list(_wrap(paragraph, body, int((w // cols - s) / FORM_PITCH)))
+                    if top + len(lines) * step > available:
+                        continue
+                    for text in lines:
+                        self.put(text, a + s // 2, top, w // cols - s, body)
+                        top += step
+                    top += step // 2
+                if frame:
+                    self.mark(a, y, rule, available - y, 0)
+            if frame:
+                self.mark(x + w - rule, y, rule, available - y, 0)
+            self.mark(x, available, w, rule, 0)
+        self.block += 1
+        y = self.bottom - 2 * step
+        self.put("Visa" if fr else "Authorized by", x, y, w // 4, small, "label")
+        self.put(_contact(rng), x + w // 4, y, w // 3, body, "value")
+        self.mark(x + w // 4, y + s, w // 3, rule, 0)
+        self.put(str(rng.randrange(10**9)), x + w * 2 // 3, self.bottom, w // 3, self.heading, "footer", "right")
 
     def compose(self):
         layout = self.plan.layout
         rng = self.rng
+        if layout == "form":
+            self.form()
+            return
         title = {
             "invoice": ("Facture", "Invoice"),
             "statement": ("Relevé de compte", "Account statement"),
@@ -258,7 +444,6 @@ class _Composer:
             "newspaper": ("Le Courrier du matin", "The Morning Gazette"),
             "columns": ("Bulletin des séances", "Record of proceedings"),
             "ledger": ("Effectifs par service", "Staffing by department"),
-            "form": ("Fiche de demande", "Application form"),
             "paper": ("Analyse des variations saisonnières", "Analysis of seasonal variations"),
             "contract": ("Convention de services", "Service agreement"),
         }[layout][0 if self.fr else 1]
@@ -280,9 +465,7 @@ class _Composer:
         self.block += 1
         self.put(title, x, y, w, self.title, "title", "center" if layout in {"paper", "newspaper"} else "left")
         y += round(1.42 * self.title.size)
-        if layout == "form":
-            self.form(y)
-        elif layout == "directory":
+        if layout == "directory":
             self.directory(y)
         elif layout in {"statement", "catalog", "invoice", "ledger"}:
             self.table(y)
@@ -325,12 +508,7 @@ class _Composer:
         gutter = rng.randint(24, 58)
         width = (self.width - (count - 1) * gutter) // count
         # A vertical reading order with rows that deliberately align across columns.
-        entries = sorted({
-            f"{rng.choice(('Le', 'Al', 'Ber', 'Du', 'Per', 'Sa', 'Lo', 'Ca', 'Hen', 'Ma', 'Cl', 'Mi', 'Ro', 'Va'))}"
-            f"{rng.choice(('mar', 'lin', 'vin', 'mont', 'ran', 'ville', 'ton', 'sel', 'lay', 'van', 'ney', 'fort', 'tin', 'tier'))}"
-            f", {rng.choice(string.ascii_uppercase)}."
-            for _ in range(900)
-        })
+        entries = sorted({_contact(rng) for _ in range(900)})
         pos = 0
         for col in range(count):
             self.block += 1
@@ -640,7 +818,7 @@ def compose(records, seed, layout, language):
         raise ValueError("expected fonts, an en/fr language and a known layout")
     rng = random.Random(seed)  # noqa: S311
     width = rng.choice((1248, 1344, 1504, 1632))
-    height = round(width * rng.uniform(1.27, 1.54) / 8) * 8
+    height = round(width * (rng.uniform(1.27, 1.42) if layout == "form" else rng.uniform(1.27, 1.54)) / 8) * 8
     plan = Plan(width, height, language, layout)
     _Composer(records, rng, plan).compose()
     return plan

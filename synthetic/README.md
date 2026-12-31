@@ -20,7 +20,7 @@ uv run --no-sync python -m synthetic.documents.audit "$run/example/pages.jsonl"
 uv run --no-sync python -m synthetic.documents.review "$run/example/pages.jsonl"
 ```
 
-Open `review.html` in the output directory. Select a line in the transcript or its outline on the page. Switch renderers and capture settings to inspect the same content. The viewer embeds labels for the first 168 images by default and loads adjacent PNG files. Set `--limit` to change this. The output directory must be empty when generating a new corpus.
+Open `review.html` in the output directory. Select a line in the transcript or its outline on the page. Switch renderers and capture settings to inspect the same content. The viewer embeds labels for the first 168 images by default and loads the adjacent images. Set `--limit` to change this. The output directory must be empty when generating a new corpus.
 
 ## Fast browser-free generation
 
@@ -37,7 +37,7 @@ In Python, pass `renderers=("rust",)` to `variants` for direct, in-memory consum
 
 Python chooses the seeded document, wrapping and capture parameters. Rust applies the ink spread, geometric transform, blur and shading. The [Rust extension](renderers/rust/src/lib.rs) uses Swash to shape Latin text with kerning, ligatures and variable weights. It rasterizes glyphs at quarter-pixel horizontal offsets. The bitmap cache lives for one group of lines with matching font settings. Character positions within a ligature divide the advance equally. Renderers share the text and reading order, while each measures its own ink and annotation geometry.
 
-Export keeps one PNG write in flight. The capture stage applies blur and noise in row bands. The manifest is finalized only after the last write succeeds. Rust changes the rendered pixels, so retain the renderer identifier when comparing runs.
+Export keeps one write in flight. It saves the camera JPEG directly. The training loader converts color to grayscale when reading an image.
 
 ## Mixed directions and graphics
 
@@ -45,19 +45,32 @@ Add `--layouts labels margin dispatch plates` to the [generation command](#fast-
 
 [Field training](../references/recognition/COMPACT.md#fields-and-plates) uses `screen`, text-free `graphics`, `equipment` labels and `vehicle` plates.
 
-Use `panel` for one or two columns. [Street signs](../references/recognition/COMPACT.md#screens-and-signs) mix prices, IDs and random letters without a dictionary. Some pairs differ by one character, often at an edge. Close-ups keep all labeled corners in view. Each row restarts `column` at zero.
-
-Use `--layouts keyboard controls monitor package signs --captures clean camera` for paired views with glare, blur, perspective and display interference. Icons and logos have boxes but no transcript.
+Use `panel` for short blocks and `signs` for [storefronts](../references/recognition/COMPACT.md#screens-and-signs). Each sign has its own plane. Its words share a baseline and restart `column` at zero. Try `--layouts signs keyboard controls monitor screen --captures clean camera` for paired views. Icons and logos have boxes but no transcript.
 
 Only `dispatch` needs the optional ZXing-C++ encoder (`uv sync --locked --only-group ocr-symbols`). Choose **Graphics and codes** in the viewer to inspect charts, icons, plates and codes. Printed captions stay in the transcript. Encoded values stay in the annotations, even after simulated damage.
 
 For [code localization training](../references/recognition/COMPACT.md#mixed-directions), the trainer streams rotated and reflected crops, including Code 39, Code 128, EAN-8, EAN-13 and QR symbols. It records the target area before it erases bars or finder patterns. Text, charts and ruled tables teach the detector what to ignore. ZXing-C++ generates the symbols. The loss uses only their location and type.
 
+## Photographing synthetic scenes
+
+For custom backgrounds, pass `--backdrops scenes.jsonl` with unlettered synthetic images relative to the manifest.
+
+```json
+{"image":"shop.jpg","kind":"signs","split":"train","panels":[[34,72,416,46,412,97,36,140]]}
+{"image":"desk.jpg","kind":"table","split":"train"}
+```
+
+List corners clockwise from the top left in upright pixels. Use one panel per sign or keyboard legend, one for a dark `display`, and none for a `table`. For `signs`, optional `roles` assign `shop`, `sale`, `route`, `notice`, `exit` or `level` to each panel. Use separate files for `train` and `held`. Each example records the background hash.
+
 ## Forms and receipts
 
-Use `--layouts form --captures clean fax` for paired copies of a ruled form. The renderer varies the type, spacing, checkboxes and filled fields. The fax simulation thresholds the ink before reducing the resolution. Use `--layouts receipt register --captures clean thermal` to simulate scanning individual printer dots. Both captures transform the labels with the image. Keep every view of one source in the same split.
+Add `--layouts form receipt register --captures clean archive camera` to the [generation command](#fast-browser-free-generation) for matched views. Keep each source in one split.
 
-Use `--layouts receipt` for English and French thermal receipts. Each page records `fields.company`, `fields.date` and `fields.total` with matching line `kind` tags. Prices mix whole units, tenths and smaller increments. The generator calculates discounts, tax and change in integer cents. Some cash slips show a pre-rounding total, an adjustment and a final amount rounded to five cents. Only the final amount gets the `total` tag. See the [training recipe](../references/recognition/COMPACT.md#thermal-receipts).
+- `form` covers fax sheets, requests, inspections and memos. Fine-print training simulates rules touching letters.
+- `archive` scans worn print with uneven exposure, specks and printer dots. Use `fax` for scan streaks or `thermal` for curled, faded paper.
+- `camera` mixes close crops and portrait frames at 3:4, 2:3 and 9:16.
+
+English and French receipts record `fields.company`, `fields.date` and `fields.total` with corresponding line `kind` tags. Discounts, tax and change use integer cents. Only the final rounded amount gets the `total` tag. See [training](../references/recognition/COMPACT.md#thermal-receipts).
 
 Use `--layouts register` for faded print, separate quantities and grouped whole-unit prices.
 
@@ -79,7 +92,7 @@ The renderer groups fragments into rows and columns, skips slips with fewer than
 - **Reading order** runs down two to eight columns in `columns` (zero-based `column` labels) and across rows in `ledger`. Try [training on both](../references/recognition/COMPACT.md#dense-pages-and-narrow-fields).
 - **Type** samples a family before a face. It varies font size, tracking and weight across headings and body text. The renderer requests the weight in each line's metadata. A fixed face retains its own weight. Variable fonts clamp to their supported range. The page grammar produces references, names, prices, balances, quantities, units, dates and synthetic prose.
 - **Rendering** supports Pillow, Rust, Chromium and PDF. The optional Chromium backend shapes text in the browser with local fonts, kerning and ligatures. The PDF path prints the same text strips to vector PDF and rasterizes them with PDFium. All paths place measured ink in the same page slots. The PDF is an intermediate representation. The output contains raster images.
-- **Capture** cycles through clean, scan, copy and photo, one per source by default. Explicit `--captures clean scan copy photo` generates all four. Scans add ink spread or thinning, skew, resampling, blur, contrast shifts, uneven lighting, noise and JPEG compression. Copies add thresholding. Photos add projective distortion and a shadow. These are grayscale simulations. They do not model arbitrary folds or occlusion.
+- **Capture** cycles through `clean`, `scan`, `copy` and `photo`. Explicit `--captures clean camera` renders both for each source. Scans, copies and faxes use grayscale. Photos simulate RGB camera sampling, perspective, light and focus. `camera` increases the range of viewing angles and illumination.
 - **Volume** is source count times selected renderers times explicit captures. A fixed seed denotes a source index. With the same configuration, starting at seed 100 for 50 sources reproduces indices 100 through 149 of a run starting at zero. Use distinct seed ranges for shards. The Python iterator `synthetic.documents.variants` consumes inspected font records and yields one image and label dictionary at a time.
 - **Splits** keep all styles of a family together. Use disjoint seed ranges as well. The default holdout consists of Noto Serif and Ubuntu. `--split held` renders only held-out families. Training rejects a held corpus. Evaluation checks source IDs against the checkpoint so a scan cannot test a model trained on the same clean source.
 
@@ -118,11 +131,11 @@ uv run --no-sync python -m references.recognition.evaluate_document "$run/print/
 
 ## Output contract
 
-`recipe.json` contains the configuration, dependency versions, font hashes, counts and SHA-256 of `pages.jsonl`. Each JSONL row names a relative PNG file and its hash. The manifest is finalized only after every image has been written.
+`recipe.json` contains the configuration, dependency versions, font hashes, counts and SHA-256 of `pages.jsonl`. Each JSONL row names a relative PNG or JPEG file and its hash. The manifest is finalized only after every image has been written.
 
-- `source_id` groups paired renderings. `page_id` identifies a renderer and capture. `transform` maps homogeneous coordinates on the clean page to the captured image. Image coordinates start at the upper left and increase rightward and downward.
+- `source_id` groups paired renderings. `page_id` identifies a renderer and capture. For a flat page `transform` maps source coordinates into the captured image. For a curled slip pass the matrix, points, `acquisition.curl` and `source_size` to `synthetic.documents.capture.project_capture`. Image coordinates start at the upper left and increase rightward and downward.
 - `lines` is in reading order. Each entry contains text, a zero-based order, block, role, finer-grained kind, font information, the original ink rectangle and the projected quadrilateral. Corners follow the original text's top left, top right, bottom right and bottom left, even after rotation or reflection. `bbox` encloses those corners. Geometry represents the ink before blur, spread and sensor noise.
-- Transformed lines include `source_quad`, `mirrored` and clockwise `angle` in degrees. Reflection reverses the local horizontal axis before rotation. The page `transform` maps the resulting `source_quad` to `quad`. The same transform applies to words and character edges.
+- A rotated or mirrored line has a `source_quad`, `mirrored` and clockwise `angle` in degrees. Projected lettering has a `source_quad` and `perspective: true`. Use the final `quad` or character edges for supervision.
 - A line's optional `region` indexes the page's `regions` list. The chart rectangle covers the plot. A title, tick or axis label can belong to the chart while sitting outside the plot.
 - Cell entries include zero-based row and column, column span and the full projected cell outline. Grouped table headers cover multiple columns. The current OCR model only scores the anchor cell and text. It does not predict spans.
 - `--detail word` includes word quads and half-open character offsets. `--detail character` adds a pair of top and bottom points for every advance boundary. Code point i lies between boundaries i and i+1, including spaces. These are typographic positions. Several characters can share ink in a ligature. `--detail line` minimizes storage.

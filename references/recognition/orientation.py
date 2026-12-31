@@ -25,7 +25,7 @@ def rectified_strips(image, quads, sizes=None):
         return
     # Clip before cropping. Pillow fills out-of-page pixels with black.
     pil = isinstance(image, Image.Image)
-    size = image.size if pil else image.shape[::-1]
+    size = image.size if pil else image.shape[:2][::-1]
     points = np.asarray(quads, np.float32)
     if sizes is None:
         sides = np.linalg.norm(points - points[:, [1, 2, 3, 0]], axis=2)
@@ -41,6 +41,8 @@ def rectified_strips(image, quads, sizes=None):
         crop = (
             np.asarray(image.crop((*start, *end)).convert("L")) if pil else image[start[1] : end[1], start[0] : end[0]]
         )
+        if crop.ndim == 3:
+            crop = np.asarray(Image.fromarray(crop).convert("L"))
         pixels = warp(crop, matrix, tuple(output), border=255, cubic=True)
         yield Image.fromarray(pixels) if pil else pixels
 

@@ -16,8 +16,8 @@ import numpy as np
 from references.classification._fonts import _sha256
 from references.recognition.documents import DOCUMENT_ALPHABET
 from references.recognition.synth_ocr import read_page
-from synthetic.imaging import project
 
+from .capture import project_capture
 from .corpus import document
 
 
@@ -35,6 +35,11 @@ def check_geometry(row):
     for i, line in enumerate(lines):
         if "source_quad" in line:
             wanted[i] = line["source_quad"]
+        if line.get("perspective"):
+            edges = np.roll(wanted[i], -1, axis=0) - wanted[i]
+            if np.any(np.linalg.det(np.stack((edges, np.roll(edges, -1, axis=0)), axis=1)) <= 0):
+                raise ValueError("invalid projective text surface")
+        elif "source_quad" in line:
             u, v = wanted[i, [1, 3]] - wanted[i, 0]
             angle = np.deg2rad(line["angle"])
             direction = np.array([np.cos(angle), np.sin(angle)]) * (-1 if line["mirrored"] else 1)
@@ -53,14 +58,15 @@ def check_geometry(row):
     # Oblique parallel labels can have overlapping enclosing boxes.
     for i, j in zip(*np.triu(overlap & overlap.T, 1).nonzero(), strict=True):
         p, q = wanted[i], wanted[j]
-        axes = np.vstack((p[[1, 3]] - p[0], q[[1, 3]] - q[0])).T
+        sides = np.diff(wanted[[i, j]][:, [0, 1, 2, 3, 0]], axis=1).reshape(-1, 2)
+        axes = np.stack((-sides[:, 1], sides[:, 0]))
         a, b = p @ axes, q @ axes
         if np.all(np.minimum(a.max(0), b.max(0)) > np.maximum(a.min(0), b.min(0)) + 1e-5):
             raise ValueError("overlapping source lines")
     quads = np.asarray([item["quad"] for item in lines]).reshape(-1, 4, 2)
-    inverse = np.linalg.inv(row["transform"])
-    original = project(quads, inverse)
-    if not np.allclose(original, wanted, atol=0.01, rtol=0):
+    matrix = np.asarray(row["transform"])
+    curl = row.get("acquisition", {}).get("curl")
+    if not np.allclose(quads, project_capture(matrix, wanted, curl, row["source_size"]), atol=0.01, rtol=0):
         raise ValueError("line corners disagree with page transform")
     if np.any(quads < 0) or np.any(quads > [row["width"], row["height"]]):
         raise ValueError("line outside captured image")
@@ -69,7 +75,11 @@ def check_geometry(row):
         raise ValueError("line boxes disagree with projected corners")
     for region in row.get("regions", ()):
         x, y, r, b = region["source_box"]
-        if not np.allclose(project(np.asarray(region["quad"]), inverse), [[x, y], [r, y], [r, b], [x, b]], atol=0.01):
+        if not np.allclose(
+            region["quad"],
+            project_capture(matrix, [[x, y], [r, y], [r, b], [x, b]], curl, row["source_size"]),
+            atol=0.01,
+        ):
             raise ValueError("region corners disagree with page transform")
 
 

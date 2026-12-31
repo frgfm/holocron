@@ -68,6 +68,6 @@ def warp(image, matrix, size, *, border=0, cubic=False, threads=4):
 
 def jpeg(image, quality):
     buf = io.BytesIO()
-    Image.fromarray(image).save(buf, format="JPEG", quality=quality)
-    with Image.open(buf) as source:
-        return source.copy()
+    source = image if isinstance(image, Image.Image) else Image.fromarray(image)
+    source.save(buf, format="JPEG", quality=quality)
+    return Image.open(buf)

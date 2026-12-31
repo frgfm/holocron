@@ -20,6 +20,7 @@ from PIL import __version__ as pillow_version
 from references.classification._fonts import _sha256, inspect_fonts, resolve_font_records, split_fonts
 from references.recognition.documents import DOCUMENT_ALPHABET
 
+from .backdrops import read_scenes
 from .capture import MODES
 from .engine import variants
 from .layout import ALL_LAYOUTS, LAYOUTS
@@ -31,6 +32,7 @@ def get_parser():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--font-dir", required=True, type=Path)
     parser.add_argument("--manifest", type=Path)
+    parser.add_argument("--backdrops", type=Path, help="local JSONL of unlettered backgrounds and sign panels")
     parser.add_argument("--receipt-layouts", type=Path, help="text-free JSONL from synthetic/receipt_layouts.swift")
     parser.add_argument("--held-out", nargs="+", default=["Noto Serif", "Ubuntu"])
     parser.add_argument("--split", choices=("train", "held"), default="train")
@@ -49,10 +51,16 @@ def get_parser():
 
 
 def _write(image, row, images, split, file):
-    name = row["page_id"] + ".png"
-    buffer = io.BytesIO()
-    image.save(buffer, format="PNG", compress_level=2)
-    data = buffer.getvalue()
+    # Only an unmodified, still encoded camera frame can reuse the original bytes.
+    stream = getattr(image, "fp", None)
+    if image.format == "JPEG" and image.mode == "RGB" and isinstance(stream, io.BytesIO):
+        data = stream.getvalue()
+        name = row["page_id"] + ".jpg"
+    else:
+        name = row["page_id"] + ".png"
+        buffer = io.BytesIO()
+        image.save(buffer, format="PNG", compress_level=2)
+        data = buffer.getvalue()
     (images / name).write_bytes(data)
     row.update(image="images/" + name, sha256=hashlib.sha256(data).hexdigest(), split=split)
     file.write(json.dumps(row, ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n")
@@ -80,6 +88,9 @@ def main(args):
         "sources": manifest["source_revisions"] if manifest else {},
         "configuration": dict(held_out=args.held_out, split=args.split, **options, seed=args.seed, pages=args.pages),
     }
+    if args.backdrops:
+        options["backdrops"] = read_scenes(args.backdrops, args.split)
+        recipe["backdrops_sha256"] = _sha256(args.backdrops)
     if args.receipt_layouts:
         if not {"receipt", "register"}.intersection(args.layouts):
             raise ValueError("--receipt-layouts needs a receipt or register layout")

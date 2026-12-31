@@ -11,7 +11,6 @@ from operator import itemgetter
 from statistics import median
 
 import numpy as np
-from PIL import Image, ImageChops
 
 from .layout import Face, Plan, Slot, _amount, _token
 from .receipts import _price, issue_date, merchant
@@ -201,29 +200,3 @@ def replay(records, seed, layout, language, shape):
             mid = (y + rows[i - 1][0]) // 2
             plan.marks.append((left, mid, right, mid + 1, rng.randint(64, 160)))
     return plan
-
-
-def shade(pic, shape, seed):
-    """Synthesize uneven lighting on a slip.
-
-    Returns:
-        A grayscale image with optional table texture outside the paper.
-    """
-    rng = np.random.default_rng(seed)
-    w, h, rows = shape
-    grid = rng.integers(128, 256, (rng.integers(2, 5), rng.integers(2, 6)), dtype="u1")
-    light = Image.fromarray(grid).resize((w, h), Image.Resampling.BICUBIC)
-    if rng.random() < 0.77:
-        x = min(b[0] for _, _, cells in rows for b in cells)
-        end = max(b[1] for _, _, cells in rows for b in cells)
-        pad = int(w * rng.uniform(0.016, 0.09))
-        area = (
-            max(0, x - pad),
-            max(0, rows[0][0] - 2 * pad - rows[0][1]),
-            min(w, end + pad),
-            min(h, rows[-1][0] + 2 * pad + rows[-1][1]),
-        )
-        back = Image.fromarray(rng.integers(30, 200, (7, 9), dtype="u1")).resize((w, h), Image.Resampling.BILINEAR)
-        back.paste(light.crop(area), area)
-        light = back
-    return ImageChops.multiply(pic, light)
