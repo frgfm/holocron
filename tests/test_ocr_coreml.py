@@ -45,8 +45,8 @@ def test_packed_reader_preserves_profiles(scenes):
 
 
 @pytest.mark.skipif(platform.system() != "Darwin" or platform.machine() != "arm64", reason="Apple Silicon runtime")
-@pytest.mark.parametrize("version", [2, 3, 4, 5, 6])
-def test_coreml_document_export(tmp_path, version):
+@pytest.mark.parametrize(("version", "fused"), [(2, False), (3, False), (4, False), (5, False), (6, False), (6, True)])
+def test_coreml_document_export(tmp_path, version, fused):
     ct = pytest.importorskip("coremltools")
     checkpoint, bundle = tmp_path / "ocr.pth", tmp_path / "Models"
     models = {
@@ -57,7 +57,7 @@ def test_coreml_document_export(tmp_path, version):
         "layout": PairwiseLayout(len(PRINT_ROLES)),
     }
     if version >= 3:
-        direction = direction_classifier(fused=version == 6)
+        direction = direction_classifier(fused=fused)
         models["direction"] = CropDirection(direction) if version == 6 else direction
     if version >= 5:
         models["reader"] = ReceiptReader(models["reader"], scenes=version == 6)
@@ -74,7 +74,7 @@ def test_coreml_document_export(tmp_path, version):
     if version == 6:
         models["direction"].fit.reset_parameters()
         meta.update(signs=True, rectify=True, keys=True, scored=True, glyph_scores=True, fine_print=True)
-        meta["sign_votes"] = [0.09, 0.03, -0.44] + [0.0] * 81
+        meta["sign_votes"] = [0.09, 0.03, -0.44] + ([0.0] * 81 if fused else [])
     state = {**meta, **{k: v.state_dict() for k, v in models.items()}}
     if version == 6:
         models["router"] = train_router.ReceiptRouter()

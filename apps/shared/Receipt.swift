@@ -21,10 +21,10 @@ struct Receipt: Equatable {
     private static let exclude = #/(?:SUB|SOUS)(?:TOT|\b)|\b(?:ITEMS?|SB\.?) TOTAL|\b(?:EXC|EXCL|EXCLUDING|HT|CHANGE)\b|SAVING|PROMO|DISCOUNT|REMISE|(?:GST|TAX|TVA|VAT) (?:PAYABLE|TOTAL)|(?:TOTAL|NETT?) (?:TAX|TVA|GST|ITEM|QTY)|TAXABLE|INCLUDED IN TOTAL|TOTAL \S{1,4} SUP+L|^\(TOTAL INCLUDED/#
     private static let payable = #/^PAYABLE\b(?!.*%)|\bGR *AND *TOTAL\b|(?:NET *|\b)[ÀA] *PAYER|AMOUNT (?:DUE|PAYABLE|TO BE PAID)|TOTAL (?:DUE|PAYABLE|TTC)|BALANCE DUE|MONTANT (?:[ÀA]\b|TTC)/#
     private static let total = #/\b(?:[TI][O0][TF][ A-Z]?[AE][LI1]|TOTL|TOTA L)\b/#
-    private static let card = #/\b(?:CARD|VISA|MASTERCARD|CARTE|CREDIT|DEBIT)\b/#
-    private static let payment = #/^(?:(?:TOTAL )?(?:CASH|TENDERED|PAID|ESP[ÈE]CES)|CHANGE|RENDU|CARTE|CARD|VISA|MASTERCARD|TAX CODE|(?:GST|VAT|TAX) SUMMARY)\b/#
+    private static let card = #/^(?:\([^)]+\) *)?(?:CARD|VISA|MASTERCARD|CARTE|CREDIT|DEBIT)\b/#
+    private static let payment = #/^(?:(?:TOTAL )?(?:CASH|PAYMENT|TENDERED|PAID|ESP[ÈE]CES)|CHANGE|RENDU|CARTE|CARD|VISA|MASTERCARD|TAX CODE|(?:GST|VAT|TAX) SUMMARY)\b/#
     private static let price = #/(?:^|[^\d.,A-Z/]|\b[A-Z]{2,3}(?!O))([-−]?(?:[0-9O]{1,3}(?:[ ,.'’][0-9O]{3})+|[0-9O]+)[.,] ?[0-9O]{2})(?!\d|[.,]\d|\s*%)/#
-    private static let grouped = #/(?:^|\s)(\d{1,3}(?:[.,]\d{3})+)$/#
+    private static let grouped = #/(?:^|\s)([1-9]\d{0,2}(?:[.,]\d{3})+)$/#
     private static let units = #/(?:^|\b(?:RP|IDR|VND|KRW) *[:.]? *)(\d{1,3}(?:[., ]\d{3})+|\d{4,})$/#
 
     private static let change = #/^(?:CASH )?(?:CHANGE|RENDU)\b/#
@@ -33,10 +33,9 @@ struct Receipt: Equatable {
     private static let unitMark = #/\b(?:RP|IDR|VND|KRW)\b/#
     private static let detached = #/^[0-9]{1,3}$/#
     private static let decimalPrice = #/^\d+(?:[.,'’]\d{3})*[.,]\d{2}$/#
-    private static let tax = #/^(?:GST|TAX|VAT)\b/#
+    private static let tax = #/^(?:GST|TAX|VAT)\b(?! *INCL)/#
     private static let zero = #/^[-−]?0[.,]00$/#
     private static let net = #/^NETT?\b/#
-    private static let printedPrice = #/(?:^|[^\d.,−-])(\d[\d,.'’]*[.,]\d\d)(?!\d|\s*%)/#
 
     var merchant: Field
     var date: Field
@@ -100,6 +99,7 @@ struct Receipt: Equatable {
         var issued: Field?, alternate: Field?
         var amounts: [Field] = []
         var priority = 0
+        var totalY = -CGFloat.infinity
         var paid = false, rounded = false
         for i in order {
             let s = upper[i]
@@ -134,6 +134,7 @@ struct Receipt: Equatable {
             else if s == "AMOUNT" || s.hasPrefix("AMT DUE") || s.hasPrefix("NET ") { rank = 1 }
             else { continue }
             guard rank >= priority, !s.contains(Self.exclude) else { continue }
+            totalY = boxes[i].midY
             // A missing grand total must not silently fall back to a lesser amount.
             if rank > priority { amounts = []; priority = rank }
             for price in prices(near: i) where !amounts.contains(where: { $0.value == price.value }) {
@@ -143,27 +144,30 @@ struct Receipt: Equatable {
         // Compare amounts only within the receipt's currency format.
         func minorUnits(_ price: Field) -> Int? {
             let digits = price.value
-            let valid = wholeUnits ? digits.wholeMatch(of: Self.grouped) != nil : digits.contains(Self.decimalPrice)
+            let valid = wholeUnits ? digits.wholeMatch(of: Self.units) != nil : digits.contains(Self.decimalPrice)
             guard valid else { return nil }
             return Int(digits.filter(\.isNumber))
         }
         // Confirm a printed price with cash minus change. Keep an explicit amount due.
-        let cards = order.filter { upper[$0].contains(Self.card) }
+        let cards = order.filter { upper[$0].contains(Self.card) }.flatMap { prices(near: $0) }
         let change = order.filter { upper[$0].contains(Self.change) }
-        if cards.isEmpty, change.count == 1, let j = change.first,
-           let i = order.last(where: { boxes[$0].midY < boxes[j].midY &&
-               upper[$0].contains(Self.cash) }) {
-            let cash = prices(near: i), back = prices(near: j)
-            if cash.count == 1, back.count == 1, let paid = minorUnits(cash[0]), let returned = minorUnits(back[0]),
-               paid > returned {
+        var cashDue: Int?
+        if cards.isEmpty, change.count == 1, let j = change.first {
+            let cash = order.filter {
+                boxes[$0].midY > totalY && boxes[$0].midY < boxes[j].midY && upper[$0].contains(Self.cash)
+            }.flatMap { prices(near: $0) }
+            let back = prices(near: j)
+            if cash.count == 1, back.count == 1, let i = cash[0].line,
+               let paid = minorUnits(cash[0]), let returned = minorUnits(back[0]), paid > returned {
                 let due = paid - returned
+                cashDue = due
                 let weak = priority < 3 && amounts.count == 1 && amounts[0].inferred
                 if amounts.isEmpty || (weak && minorUnits(amounts[0]) != due) {
-                    let evidence = wholeUnits ? Self.grouped : Self.printedPrice
                     for k in order.reversed() where boxes[k].maxY < boxes[i].midY {
                         if boxes[i].minY - boxes[k].maxY > 5 * max(boxes[i].height, boxes[k].height) { break }
                         if upper[k].contains(Self.exclude) { continue }
-                        let values = upper[k].matches(of: evidence).map { Field(line: k, value: String($0.1), inferred: true) }
+                        let text = upper[k].drop(while: { $0.isLetter || $0.isWhitespace })
+                        let values = text.matches(of: currency).map { Field(line: k, value: String($0.1), inferred: true) }
                         if values.count == 1, minorUnits(values[0]) == due {
                             amounts = values
                             break
@@ -181,17 +185,21 @@ struct Receipt: Equatable {
             }
         }
         if amounts.count == 1, !amounts[0].inferred, let total = minorUnits(amounts[0]),
-           cards.contains(where: { prices(near: $0).contains { minorUnits($0) != total } }) {
+           cards.contains(where: { minorUnits($0) != total }) {
             amounts[0].inferred = true
         }
-        // For ambiguous totals, require a repeat, subtotal plus tax or cash minus change.
-        if wholeUnits, amounts.count == 1, mixed || upper.contains(where: { $0.contains("ANDTOTAL") }),
-           let i = entries.firstIndex(where: { $0.line == amounts[0].line }) {
-            let total = entries[i].value
-            let repeated = entries.contains { $0.line != entries[i].line && $0.value == total }
-            let sum = i >= 2 && total - entries[i - 1].value == entries[i - 2].value
-            let payment = i + 2 < entries.count && entries[i + 1].value - entries[i + 2].value == total
-            if !repeated && !sum && !payment { amounts.removeAll() }
+        // Check ambiguous totals against a repeat, preceding charges or cash minus change.
+        if entries.count >= 2, amounts.count == 1, decimals > 0 || upper.contains(where: { $0.contains("ANDTOTAL") }),
+           let line = amounts[0].line, let digits = amounts[0].value.wholeMatch(of: Self.units),
+           let total = Int(digits.1.filter(\.isNumber)), !entries.contains(where: { $0.line != line && $0.value == total }) {
+            var remaining = total
+            for entry in entries.reversed() where boxes[entry.line].minY < boxes[line].minY {
+                remaining -= entry.value
+                if remaining <= 0 { break }
+            }
+            let i = entries.prefix { boxes[$0.line].minY <= boxes[line].minY }.count
+            let payment = cashDue ?? (i + 1 < entries.count ? entries[i].value - entries[i + 1].value : nil)
+            if remaining != 0 && payment != total { amounts.removeAll() }
         }
         date = issued ?? alternate ?? Field()
         totals = amounts
