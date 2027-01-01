@@ -28,6 +28,7 @@ fn sample<const N: usize>(data: &[u8], (w, h): Size, u: f32, v: f32) -> [f32; 3]
 }
 
 #[pyfunction]
+#[pyo3(signature = (src, size, output, m, surface, curl, light, balance, optics, seed, threads, motion=0))]
 #[allow(clippy::too_many_arguments)]
 pub fn photograph(
     py: Python<'_>,
@@ -42,6 +43,7 @@ pub fn photograph(
     optics: (f32, f32, Option<[f32; 9]>, bool, u8),
     seed: u32,
     threads: usize,
+    motion: i8,
 ) -> PyResult<Py<PyBytes>> {
     let (w, h) = output;
     let (desk, texture) = surface;
@@ -53,6 +55,7 @@ pub fn photograph(
         || (!desk.is_empty() && (!valid(texture) || desk.len() != texture.0 * texture.1 * 3))
         || (display.is_some() && desk.is_empty())
         || !(0.0..=3.0).contains(&blur)
+        || motion.unsigned_abs() > 3
         || !m.iter().all(|v| v.is_finite())
     {
         return Err(PyValueError::new_err("invalid camera input"));
@@ -214,14 +217,17 @@ pub fn photograph(
             }
             let step = 2. * (d * d) as f32;
             let a = (variance / step).min(0.25);
-            soften(out, 4 * w, d, (256. * a).round() as u16);
+            soften(out, 4 * w, d, (256. * a).round() as u16, 0);
             variance -= step * a;
+        }
+        if motion != 0 {
+            soften(out, 4 * w, motion.unsigned_abs() as usize, 64, motion);
         }
     })
 }
 
 // A few scanlines hold the previous samples while filtering both axes in place.
-fn soften(pixels: &mut [u8], stride: usize, d: usize, a: u16) {
+fn soften(pixels: &mut [u8], stride: usize, d: usize, a: u16, motion: i8) {
     let n = stride * d;
     let dx = 4 * d;
     if stride <= 2 * dx || pixels.len() <= 2 * n {
@@ -231,11 +237,16 @@ fn soften(pixels: &mut [u8], stride: usize, d: usize, a: u16) {
         ((a * (l as u16 + r as u16) + (256 - 2 * a) * (c as u16) + 128) >> 8) as u8
     };
     let mut prev = vec![0; n];
-    for row in pixels.chunks_exact_mut(stride) {
-        prev[..stride].copy_from_slice(row);
-        for i in dx..stride - dx {
-            row[i] = mix(prev[i - dx], prev[i], prev[i + dx]);
+    if motion >= 0 {
+        for row in pixels.chunks_exact_mut(stride) {
+            prev[..stride].copy_from_slice(row);
+            for i in dx..stride - dx {
+                row[i] = mix(prev[i - dx], prev[i], prev[i + dx]);
+            }
         }
+    }
+    if motion > 0 {
+        return;
     }
     prev.copy_from_slice(&pixels[..n]);
     for offset in (n..pixels.len() - n).step_by(n) {

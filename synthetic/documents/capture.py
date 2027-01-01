@@ -77,7 +77,7 @@ def _photo(image, layout, mode, rng, framing, desk, display, threads):
     receipt = layout in {"receipt", "register"}
     screen = layout in {"screen", "monitor", "panel"}
     strength = rng.uniform(0.35, 1) if mode == "camera" else rng.uniform(0.12, 0.54)
-    scale = rng.uniform(0.84, 1.22) * (1.2 if layout == "signs" else 1)
+    scale = rng.triangular(768, 1140, 1540) / w if layout == "signs" else rng.uniform(0.84, 1.22)
     thermal = mode == "thermal"
     if thermal:
         scale = rng.uniform(1.12, 2.1)
@@ -134,14 +134,18 @@ def _photo(image, layout, mode, rng, framing, desk, display, threads):
     balance = [1 + warmth, 1, 1 - warmth]
     pitch = rng.uniform(0.4, 1.5) if screen and not thermal else 0
     state = int(rng.integers(1, 2**32))
+    motion = 0
     if layout == "signs":
         # Match lens softness to the sensor resolution and protect distant lettering.
         limit = 3.0
         if len(framing):
             projected = project_capture(matrix, framing)
             heights = np.linalg.norm(projected[:, 3] - projected[:, 0], axis=1)
-            limit = np.clip(np.percentile(heights, 10) * 0.10, 0.55, 3)
-        blur = min(limit, rng.triangular(0.24, 1.82, 2.7) * size[0] / 1280)
+            limit = np.clip(np.percentile(heights, 10) * 0.115, 0.7, 3)
+        blur = min(limit, rng.triangular(0.35, 1.86, 2.96) * size[0] / 1280)
+        if rng.random() < 0.54:
+            motion = rng.choice([-1, 1, 1]) * max(1, round(min(limit, blur * 1.7)))
+        light[4] *= rng.uniform(1, 3.2)
     else:
         radius = strength * rng.uniform(0.08, 0.65)
         blur = (2 * radius / (1 + 2 * radius)) ** 0.5 if radius > 0.12 else 0
@@ -158,9 +162,10 @@ def _photo(image, layout, mode, rng, framing, desk, display, threads):
         (pitch, blur, glass, device, image.getextrema()[1] if thermal else 0),
         state,
         threads,
+        int(motion),
     )
     photo = Image.frombuffer("RGBX", tuple(size.tolist()), pixels, "raw", "RGBX", 0, 1)
-    quality = int(rng.integers(66, 96))
+    quality = int(rng.integers(44, 95) if layout == "signs" else rng.integers(66, 96))
     settings = {
         "scale": scale,
         "blur": blur,
@@ -171,6 +176,8 @@ def _photo(image, layout, mode, rng, framing, desk, display, threads):
     }
     if receipt:
         settings["curl"] = curl.tolist()
+    if motion:
+        settings["motion"] = int(motion)
     return jpeg(photo, quality), matrix, settings
 
 

@@ -300,28 +300,27 @@ def _signs(plan, rng, records, graphic, backdrop):
         )
         opacity = rng.triangular(0.42, 0.99, 0.93)
         rows = _lettering(rng, w, h, fr, backdrop[1].roles[i] if backdrop else "shop")
-        face = rng.choice(sans if rng.random() < 0.72 else records)
+        face = rng.choice(sans if rng.random() < 0.62 else records)
+        # Foreshortening and condensed type both reduce the horizontal pitch.
+        aspect = rng.triangular(0.46, 1.10, 0.8)
         for row, words in enumerate(rows):
-            height = min(
-                rng.triangular(0.32, 0.82, 0.62) * h / len(rows), w / (sum(map(len, words)) * rng.uniform(0.85, 1.24))
-            )
-            if row and w > h:
+            height = min(rng.triangular(0.32, 0.92, 0.67) * h / len(rows), w / (sum(map(len, words)) * 0.91))
+            if row and w > h and len(rows) == 2:
                 height *= 0.65
             # A translucent decal and soft focus can jointly erase small strokes.
             paint = ink
             if height < 18 and 80 < luma < 170:
                 paint = (15, 20, 25) if light else (250, 250, 248)
-            typeface = Face(
-                face, round(min(256, max(16, 2 * height))), rng.randint(320, 840), min(24, height * rng.uniform(0, 0.2))
-            )
+            size = round(min(256, max(16, 2 * height)))
+            weight = rng.randint(300, 930)
+            tracking = min(24, max(-size * 0.06, height * rng.triangular(-0.06, 0.16, 0)))
+            typeface = Face(face, size, weight, tracking)
             f = font(typeface)
             widths = [f.getlength(t) + len(t) * typeface.tracking for t in words]
-            gap = height * rng.uniform(0.3, 0.74)
-            factor = min(
-                (w * 0.94 - gap * (len(words) - 1)) / sum(widths), height * rng.uniform(1.13, 1.45) / typeface.size
-            )
+            gap = height * rng.triangular(0.12, 0.85, 0.34)
+            factor = min((w * 0.94 - gap * (len(words) - 1)) / sum(widths), height * 1.28 * aspect / typeface.size)
             span = sum(widths) * factor + gap * (len(words) - 1)
-            x = (w - span) / 2
+            x = w * 0.03 if len(rows) > 2 and w > h else (w - span) / 2
             y = h * (row + 0.5) / len(rows)
             for col, (text, width) in enumerate(zip(words, widths, strict=True)):
                 right = x + width * factor
@@ -352,7 +351,7 @@ def _lettering(rng, w, h, fr, role):
             rng.choice(onset) + rng.choice("AEIOU") + rng.choice(("", "", "", "L", "N", "R"))
             for _ in range(rng.randint(2, 3))
         )
-        return text if rng.random() < 0.68 else text.title()
+        return rng.choice((text, text, text.title(), text.lower()))
 
     number = str(rng.randint(1, 24))
     if role in {"level", "notice"}:
@@ -373,12 +372,23 @@ def _lettering(rng, w, h, fr, role):
             [["MENU"], [f"{rng.randint(4, 24)},50€" if fr else f"${rng.randint(5, 25)}.95"]],
             [[name()], [sign_word(rng, fr)]],
         ))
-    headline = [sign_word(rng, fr) if rng.random() < 0.16 else name()]
-    if w > 5 * h and rng.random() < 0.62:
-        headline.extend(rng.choice(([name()], ["CAFÉ" if fr else "CAFE"], ["&", name()], ["STUDIO"], ["CO."])))
-    lines = [headline]
-    if h >= 28 and w > 2 * h and rng.random() < 0.27:
-        lines.append(["DEPUIS" if fr else "EST.", str(rng.randint(1908, 2025))])
+    # Dense address boards and signs with tightly spaced words.
+    if w >= 2 * h and w > 210 and h > 45 and rng.random() < 0.45:
+        rows = rng.randint(1, min(4, int(h / 32)))
+        columns = min(4, int(w / 89))
+        lines = [
+            [sign_word(rng, fr) if rng.random() < 0.32 else name() for _ in range(rng.randint(2, columns))]
+            for _ in range(rows)
+        ]
+        if rows > 1 and rng.random() < 0.3:
+            lines[-1] = [f"{rng.randrange(100):02}" for _ in range(5)]
+    else:
+        headline = [sign_word(rng, fr) if rng.random() < 0.16 else name()]
+        if w > 5 * h and rng.random() < 0.62:
+            headline.extend(rng.choice(([name()], ["CAFÉ" if fr else "CAFE"], ["&", name()], ["STUDIO"], ["CO."])))
+        lines = [headline]
+        if h >= 28 and w > 2 * h and rng.random() < 0.27:
+            lines.append(["DEPUIS" if fr else "EST.", str(rng.randint(1908, 2025))])
     return lines
 
 

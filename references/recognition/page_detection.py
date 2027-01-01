@@ -173,13 +173,13 @@ class MixedDetector(torch.nn.Module):
         return maps if codes is None else (*maps, codes)
 
 
-def direction_classifier():
+def direction_classifier(*, fused=False):
     layers = []
     channels = 1
     for width, stride in ((8, 2), (12, 1), (16, 2), (16, 1), (20, 2), (24, 1)):
         layers.extend([
-            torch.nn.Conv2d(channels, width, 3, stride, 1, bias=False),
-            torch.nn.BatchNorm2d(width),
+            torch.nn.Conv2d(channels, width, 3, stride, 1, bias=fused),
+            torch.nn.Identity() if fused else torch.nn.BatchNorm2d(width),
             torch.nn.ReLU(inplace=True),
         ])
         channels = width
@@ -192,14 +192,16 @@ def direction_classifier():
 class CropDirection(torch.nn.Module):
     """Share the direction features with an optional sign boundary regressor."""
 
-    def __init__(self, net=None):
+    def __init__(self, net=None, *, weights=None):
         super().__init__()
         if net is None:
-            net = direction_classifier()
+            net = direction_classifier(fused=weights is not None and "bank.0.bias" in weights)
         self.bank, self.head = net[:-3], net[-3:]
         self.fit = torch.nn.Conv2d(20, 5, 1)
         torch.nn.init.zeros_(self.fit.weight)
         torch.nn.init.zeros_(self.fit.bias)
+        if weights is not None:
+            (self if "fit.weight" in weights else net).load_state_dict(weights)
 
     def forward(self, images):
         features = self.bank(images)

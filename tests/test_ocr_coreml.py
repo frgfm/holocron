@@ -57,7 +57,8 @@ def test_coreml_document_export(tmp_path, version):
         "layout": PairwiseLayout(len(PRINT_ROLES)),
     }
     if version >= 3:
-        models["direction"] = CropDirection() if version == 6 else direction_classifier()
+        direction = direction_classifier(fused=version == 6)
+        models["direction"] = CropDirection(direction) if version == 6 else direction
     if version >= 5:
         models["reader"] = ReceiptReader(models["reader"], scenes=version == 6)
     meta = {
@@ -73,7 +74,7 @@ def test_coreml_document_export(tmp_path, version):
     if version == 6:
         models["direction"].fit.reset_parameters()
         meta.update(signs=True, rectify=True, keys=True, scored=True, glyph_scores=True, fine_print=True)
-        meta["sign_votes"] = [0.09, 0.03, -0.44]
+        meta["sign_votes"] = [0.09, 0.03, -0.44] + [0.0] * 81
     state = {**meta, **{k: v.state_dict() for k, v in models.items()}}
     if version == 6:
         models["router"] = train_router.ReceiptRouter()
