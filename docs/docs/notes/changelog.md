@@ -40,6 +40,7 @@
 - Weight classification validation loss by sample count or class weight.
 - Trainer: restore the full training state after `find_lr`, reject invalid losses in `check_setup` before updating weights, and restore the loss reduction after `plot_top_losses` fails.
 - Trainer: let BatchNorm statistics update again after unfreezing.
+- Give empty, matching Dice channels zero loss. Compute YOLOv4 box loss on matched pairs only.
 - Lookahead: save and restore complete checkpoints.
 
 ### Performance and typing

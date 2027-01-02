@@ -15,6 +15,7 @@ def boxes():
 
 def test_iou_penalty(boxes):
     penalty = ops.boxes.iou_penalty(boxes, boxes)
+    torch.testing.assert_close(ops.boxes.iou_penalty(boxes.half(), boxes.half()), penalty)
 
     # Check shape
     assert penalty.shape == (boxes.shape[0], boxes.shape[0])
@@ -58,6 +59,9 @@ def test_box_giou(boxes):
 def test_aspect_ratio(boxes):
     # All boxes are squares so arctan should yield Pi / 4
     assert torch.allclose(ops.boxes.aspect_ratio(boxes), math.pi / 4 * torch.ones(boxes.shape[0]))
+    square = torch.tensor([[0, 0, 200, 200]], dtype=torch.float16, requires_grad=True)
+    ops.boxes.aspect_ratio(square).sum().backward()
+    assert square.grad[0, 2].item() == pytest.approx(1 / 400, rel=1e-3)
 
 
 def test_aspect_ratio_consistency(boxes):
@@ -102,3 +106,16 @@ def test_ciou_loss_half_precision_small_rectangles(dtype):
     assert torch.equal(loss, expected)
     loss.sum().backward()
     assert torch.isfinite(boxes1.grad).all()
+
+
+def test_aligned_ciou(boxes):
+    x = boxes.requires_grad_()
+    y = boxes.detach().flip(0) + 1
+    aligned = ops.ciou_loss(x, y, aligned=True)
+    expected = ops.ciou_loss(x, y).diagonal()
+    torch.testing.assert_close(aligned, expected)
+    torch.testing.assert_close(torch.autograd.grad(aligned.sum(), x), torch.autograd.grad(expected.sum(), x))
+    zeros = torch.zeros_like(boxes)
+    assert torch.isfinite(ops.ciou_loss(zeros, zeros)).all()
+    pixel = torch.tensor([[2**24, 0, 2**24 + 1, 1]])
+    assert ops.ciou_loss(pixel, pixel, aligned=True).item() == 0

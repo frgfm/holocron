@@ -254,6 +254,28 @@ def test_dense_segmentation_losses_accumulate_in_float32(dtype, loss):
     assert torch.isfinite(logits.grad).all()
 
 
+@pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
+def test_dice_absent_classes(dtype):
+    x = torch.tensor([[[1], [0]]], dtype=dtype, requires_grad=True)
+    loss = F.dice_loss(x, x.detach())
+    assert loss.item() == 0
+    loss.backward()
+    assert torch.isfinite(x.grad).all()
+    assert x.grad[0, 1, 0] == 0
+    assert F.dice_loss(x, 1 - x).item() == pytest.approx(1)
+
+
+def test_dice_half_rare_pixel():
+    logits = torch.tensor([[[0.0], [-16.0]]], dtype=torch.float16, requires_grad=True)
+    target = torch.tensor([[[1.0], [0.0]]])
+    probs = logits.softmax(1)
+    loss = nn.DiceLoss()(probs, target)
+    torch.testing.assert_close(loss, F.dice_loss(probs.float(), target))
+    loss.backward()
+    assert torch.isfinite(logits.grad).all()
+    assert logits.grad[0, 1, 0] > 0
+
+
 def test_dice_loss():
     num_batches = 2
     num_classes = 4
@@ -270,6 +292,8 @@ def test_dice_loss():
     class_weights[0] = 2
     out = F.dice_loss(x, target, weight=class_weights)
     out.backward()
+    with pytest.raises(ValueError, match="weight"):
+        F.dice_loss(x, target, weight=class_weights[:, None])
 
     assert repr(nn.DiceLoss()) == "DiceLoss(reduction='mean', gamma=1.0, eps=1e-08)"
 

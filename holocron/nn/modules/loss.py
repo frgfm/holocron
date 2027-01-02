@@ -208,8 +208,15 @@ class MutualChannelLoss(Loss):
 
 
 class DiceLoss(Loss):
-    """Implements the dice loss from ["V-Net: Fully Convolutional Neural Networks for Volumetric Medical Image
+    r"""Implements the dice loss from ["V-Net: Fully Convolutional Neural Networks for Volumetric Medical Image
     Segmentation"](https://arxiv.org/pdf/1606.04797.pdf).
+
+    For each class, the loss is
+    $1-\frac{(1+\gamma)\sum_i p_i y_i+\epsilon}{\sum_i p_i+\gamma\sum_i y_i+\epsilon}$,
+    where $p_i$ and $y_i$ are the predicted and target probabilities across the batch.
+
+    Use `logits.softmax(1, dtype=torch.float32)` to retain large gradients for nearly empty classes.
+    For FP16 probabilities, Dice clips its probability gradient to the FP16 range.
 
     Args:
         weight: class weight for loss computation
