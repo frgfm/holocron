@@ -69,7 +69,7 @@ jobs:
           python -c "import platform, torch, coremltools; assert platform.machine() == 'arm64'; print(platform.platform(), platform.python_version(), torch.__version__, coremltools.__version__)"
           python -c "from coremltools.models.compute_device import MLComputeDevice; print('Core ML devices:', [type(device).__name__ for device in MLComputeDevice.get_all_compute_devices()])"
           pytest tests/test_models_coreml.py tests/test_ocr_coreml.py --cov-report=xml -v -s
-      - uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7
+      - uses: codecov/codecov-action@84b928902c8a96b3233d9019a0c1384c2a593d32 # v7
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
           flags: unittests
