@@ -201,9 +201,13 @@ def store(rng, graphic, mark):
         draw.rectangle((x + 36, top + 85, x + 144, 704), None, trim, 10)
         draw.rectangle((x + 120, top + 193, x + 124, top + 245), "#c1aa73")
         for u in range(x + 195, r - 122, 150):
-            if rng.random() < 0.66:
+            if rng.random() < 0.48:
                 continue
             y = top + rng.randint(74, 144)
+            if rng.random() < 0.43:
+                # A vinyl decal leaves the products and reflections visible between strokes.
+                panels.append(_corners((u - 3, y, u + 108, y + rng.randint(27, 46))))
+                continue
             draw.rectangle((u, y, u + 92, y + 121), rng.choice(("#f3c14b", "#f9f1d8", "#8e3524", "#31505f")))
             panels.append(_corners((u + 6, y + 9, u + 86, y + 110)))
     _daylight(image, rng)

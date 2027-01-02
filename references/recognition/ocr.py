@@ -117,8 +117,12 @@ class DocumentOCR(CompactOCR):
             else line_detector()
         )
         if version >= 3:
-            self.direction = CropDirection() if checkpoint.get("rectify") else direction_classifier()
-            self.direction.load_state_dict(checkpoint.pop("direction"))
+            state = checkpoint.pop("direction")
+            if checkpoint.get("rectify"):
+                self.direction = CropDirection(weights=state)
+            else:
+                self.direction = direction_classifier()
+                self.direction.load_state_dict(state)
             self.direction.eval().to(self.device)
         self.reader = ConvCTCRecognizer(len(checkpoint["alphabet"]))
         if version >= 5:

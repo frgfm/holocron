@@ -498,9 +498,7 @@ def _calibration(pages, scenes, propose):
 def _refine(base, images, targets, replay, device, steps, seed, *, amp=True):
     torch.manual_seed(seed)
     rng = np.random.default_rng(seed)
-    direction = direction_classifier()
-    net = CropDirection(direction)
-    (net if base.get("rectify") else direction).load_state_dict(base["direction"])
+    net = CropDirection(weights=base["direction"])
     net.to(device)
     prior = deepcopy(net).eval().requires_grad_(False)
     base["parameters"]["direction"] = sum(p.numel() for p in net.parameters())
@@ -569,9 +567,7 @@ def _train_signs(args, base, pages, scenes, fonts):
     detector.oriented.requires_grad_(bool(args.detector_steps))
     word_rng = random.Random(args.seed + 1)  # noqa: S311
 
-    direction = CropDirection().eval() if args.field_steps and base.get("rectify") else None
-    if direction:
-        direction.load_state_dict(base["direction"])
+    direction = CropDirection(weights=base["direction"]).eval() if args.field_steps and base.get("rectify") else None
 
     @torch.no_grad()
     @torch.autocast("cuda", enabled=False)

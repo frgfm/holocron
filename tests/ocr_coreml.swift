@@ -71,11 +71,11 @@ struct MixedPageTest {
                 precondition(Receipt(result.lines).row.uppercased() == expense.row.uppercased())
             }
         }
-        func slip(_ lines: String...) -> Receipt {
+        func slip(_ lines: String..., confidence: Float = 0.93) -> Receipt {
             Receipt(lines.enumerated().flatMap { i, row in
                 row.split(separator: "|").enumerated().map { j, text in
                     OCR.Line(local: CGRect(x: j * 150, y: i * 20, width: 140, height: 15), transform: .identity,
-                             confidence: 0.93, text: String(text), words: [])
+                             confidence: confidence, text: String(text), words: [])
                 }
             })
         }
@@ -96,6 +96,23 @@ struct MixedPageTest {
         let rupiah = slip("STUDIO", "15/04/26", "ROLL|5.000", "TOTAL|15.000")
         precondition(rupiah.amount.value == "15.000" && rupiah.amount.inferred && rupiah.row.isEmpty)
         precondition(slip("A|5.000", "FEE|1.50", "TOTAL|15.000").amount.value.isEmpty)
+        let cash = slip("TOTAL", "Cash 12.50", "Change 0.00")
+        precondition(cash.amount.value == "12.50" && cash.amount.inferred && slip("Cash 12.50", "Change 0.00").amount.value.isEmpty)
+        precondition(slip("LOYALTY CARD", "TOTAL 19.00", "Cash 10.00", "Change 1.80", confidence: 1).amount.inferred)
+        precondition(slip("TOTAL", "Cash 4.00", "Cash 5.00", "Change 0.00").amount.value.isEmpty)
+        precondition(slip("TOTAL", "Total payment 10.00", "Change 1.80").amount.value.isEmpty)
+        precondition(slip("21.12.2026", "Cash 25.00", "Change 3.88").amount.value.isEmpty)
+        precondition(slip("1 234.56", "Cash 250.00", "Change 15.44").amount.value.isEmpty)
+        precondition(slip("0.456", "1.250", "0.832", "Total|12.50").amount.value == "12.50")
+        let due = slip("1.00 x", "Subtotal|20.000", "Tax|2.000", "GRANDTOTAL|22.000")
+        precondition(due.amount.value == "22.000" && due.amount.inferred)
+        precondition(slip("1.00 x", "20.000", "2.000", "Total|22.000", "VAT|2.000").amount.value == "22.000")
+        precondition(slip("1.00 x", "25.000", "Discount|-3.000", "Grand total|22.000").amount.value == "22.000")
+        precondition(slip("1.00 x", "20.000", "Total|23.000", "Cash|24.000", "Fee|1.000").amount.value.isEmpty)
+        precondition(slip("1.00 x", "Subtotal|20.000", "Tax|2.000", "GRANDTOTAL|23.000").amount.value.isEmpty)
+        precondition(slip("1.00 x", "Subtotal|20.000", "Tax|2.000", "Grand total Rp|23000").amount.value.isEmpty)
+        precondition(slip("1.00 x", "20.000", "5.000", "Total|28.000", "DPP|25.455", "Cash|50.000", "Change|22.000").amount.value == "28.000")
+        precondition(slip("Total 10.00", "(123) VISA|19.00", confidence: 1).amount.inferred)
         let grouped = slip("TOTAL Rp|25.000")
         precondition(grouped.amount.value == "25.000" && grouped.amount.inferred && slip("TOTAL|25.000").amount.value.isEmpty)
         precondition(slip("GST payable (6%)|3.40", "GST Summary", "TOTAL|3.40").amount.value.isEmpty)
@@ -154,6 +171,11 @@ struct MixedPageTest {
         precondition(OCR.signWords([signal], weights: calibrated, glyphs: true).count == 1)
         signal.letters = [0.45, 0.85, 0.85, 0.85]
         precondition(OCR.signWords([signal], weights: calibrated, glyphs: true).isEmpty)
+        var rank = calibrated + Array(repeating: Float(0), count: 81)
+        rank[4] = 1; rank[10] = 0.1
+        precondition(OCR.signWords([signal], weights: rank, glyphs: true).isEmpty)
+        signal.clarity = 1
+        precondition(OCR.signWords([signal], weights: rank, glyphs: true).first?.text == signal.text)
         let lower = word("qé7-", 0.65)
         precondition(OCR.signWords([signal, lower], weights: calibrated, glyphs: true).map(\.text) == [id.text])
 

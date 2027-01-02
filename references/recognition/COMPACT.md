@@ -11,7 +11,7 @@ Run the [iPhone app’s model](https://huggingface.co/frgfm/holocron-ocr/tree/ma
 
 ```sh
 sample=checkpoints/ocr/sample
-revision=b8bb2f36f5aab853605fceb14ec83f28db0a0974
+revision=4c4d1675ab5566c6d375ca1def2bf64df8d7f7e0
 uvx --from huggingface-hub hf download frgfm/holocron-ocr --revision "$revision" --include 'mobile/fp32/*' --local-dir "$sample"
 uv sync --locked --only-group ocr-runtime --python 3.11
 uv run --no-sync python -m references.recognition.runtime "$sample/mobile/fp32" apps/shared/Receipt.png --scan --output page.json
@@ -239,9 +239,9 @@ signs=(python -m references.recognition.train_mixed \
 
 The second run freezes the reader and refits reading order on `labels` and `dispatch`. Set `--detector-steps 0` for crop correction alone. Omit both `--field-steps` and `--refine-steps` to tune only the oriented detector on shifted and rescaled signs.
 
-[Export](../../apps/ios/README.md#export-another-checkpoint) with `--ios18` for accelerated detection. Swift ranks signs by crop agreement, letter confidence and length. Build 689 fits three `sign_votes` weights with L-BFGS on 22,099 synthetic candidate lists. See `list_selection` for coefficients and results on 3,477 held-out lists.
+[Export](../../apps/ios/README.md#export-another-checkpoint) with `--ios18` for accelerated detection. Use `--captures camera` for crowded signs with varied spacing, exposure and motion blur. Swift ranks overlapping readings by visual confidence, length and agreement. Build 697 adds 81 coefficients to the three original `sign_votes` weights. We fitted them on 157,190 synthetic readings with 820 AdamW steps and cosine decay (seed 632551). See `sign_ranking` in the checkpoint. Folding six batch norms into the direction convolutions with `fuse_conv_bn_weights` saved 96 parameters.
 
-A full joint fit resets the key profile and falls back to default voting. To preserve calibration, start from build 692 with `--joint-weight 0.2` to retain 20% of the update or `--detector-steps 0 --field-steps 2000` to tune only 304 visual offsets.
+A full joint fit resets the key profile and falls back to default voting. To preserve calibration, use `--joint-weight 0.2` to retain 20% of the update or `--detector-steps 0 --field-steps 2000` to tune only 304 visual offsets.
 
 ### Isolated characters
 

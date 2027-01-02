@@ -338,7 +338,7 @@ extension OCR {
         }, logits)
     }
 
-    func signs(_ regions: [Region], _ page: [UInt8], _ width: Int, large: [[Region]] = []) async throws -> [Line] {
+    func signs(_ regions: [Region], _ page: [UInt8], _ width: Int, large: [[Region]] = [], cores: [Region] = []) async throws -> [Line] {
         // Interleave scales so the best regions from each get more crop variants.
         let multiscale = !large.isEmpty
         let limits = multiscale ? [36, 32, 24, 20, 16, 24] : [field ? 64 : 38]
@@ -355,16 +355,38 @@ extension OCR {
                (0.14, 0.81, 1.29), (0.09, 0.89, 0.76), (0.28, 1.02, 1.44)]
         let variants = multiscale ? [views[0], glyphScores ? (0.07, 0.72, 1.15) : views[3], views[2], (0.14, 0.70, 0.97),
                                      glyphScores ? (0.21, 0.97, 0.72) : views[4], (0.01, 0.93, 1.52), (0.43, 0.81, 1.27), views[5]] : views
-        let (top, logits) = try await refine(words, page, width)
-        // The mean of the five direction logits predicts whether the crop is
-        // legible. Their differences still select the orientation.
-        let ids = top.indices.filter { i in
-            !multiscale || !scored || logits[11 * i ..< 11 * i + 5].reduce(0, +) >= -3.35 * 5
+        // The mean score estimates legibility. Differences select the orientation.
+        func clarity(_ scores: [Float]) -> [Float] {
+            stride(from: 0, to: scores.count, by: 11).map { scores[$0 ..< $0 + 5].reduce(0, +) / 5 }
         }
+        // Mean squared corner displacement rejects near duplicates before
+        // sampling, and again after the crop boundaries have moved.
+        func distinct(_ r: Region, from all: [Region], by ratio: Double) -> Bool {
+            let d = ratio * r.height
+            return !all.contains { t in
+                let h = length_squared(r.center - t.center)
+                return h < d * d && h + length_squared(r.x - t.x) + length_squared(r.y - t.y) < d * d
+            }
+        }
+        let fresh = cores.filter { distinct($0, from: words, by: 0.3) }
+        var (top, logits) = try await refine(words, page, width)
+        let main = top.count
+        if !fresh.isEmpty {
+            let (more, strengths) = try await refine(fresh, page, width)
+            let rank = clarity(strengths)
+            for i in more.indices.sorted(by: { rank[$0] > rank[$1] }) where rank[i] > -2.2 {
+                if distinct(more[i], from: top, by: 0.54) {
+                    top.append(more[i]); logits += strengths[11 * i ..< 11 * i + 11]
+                    if top.count >= main + 24 { break }
+                }
+            }
+        }
+        let quality = multiscale && scored ? clarity(logits) : []
+        let ids = top.indices.filter { quality.isEmpty || quality[$0] >= -3.35 }
         let recover = multiscale && signVotes != nil
-        let masks = try await Self.concurrent(ids) { [field] i in
+        let masks = try await Self.concurrent(ids) { [field, top] i in
             let r = top[i]
-            let count = multiscale ? (i < 20 ? 8 : i < 41 ? 4 : i < 63 ? 2 : 1)
+            let count = i >= main ? 3 : multiscale ? (i < 20 ? 8 : i < 41 ? 4 : i < 63 ? 2 : 1)
                 : (i < 8 ? 6 : i < 18 ? 3 : i < 26 ? 2 : 1)
             // Vertical signs get two directions within the same eight-read budget.
             let paired = recover && abs(r.axis.x) < 0.65
@@ -420,7 +442,11 @@ extension OCR {
             var i = 0, lines = [Line]()
             for (id, group) in crops.enumerated() {
                 for _ in group {
-                    if var line = options[i] { line.proposal = id; lines.append(line) }
+                    if var line = options[i], ids[id] < main || line.confidence > 0.6 {
+                        line.proposal = id
+                        if scored { line.clarity = quality[ids[id]] }
+                        lines.append(line)
+                    }
                     i += 1
                 }
             }
@@ -439,13 +465,13 @@ extension OCR {
     static func signWords(_ lines: [Line], weights: [Float]? = nil, glyphs: Bool = false) -> [Line] {
         let correction = weights?.dropFirst(2).first
         var votes = [String: [(CGRect, Int)]]()
-        var choices = [(source: Int, index: Int, box: CGRect, key: String, score: Float)]()
+        var choices = [(source: Int, index: Int, box: CGRect, key: String, score: Float, ink: Float, scale: Float)]()
         for (i, line) in lines.enumerated() where line.confidence > 0.45 {
             var letters = line.letters[...]
             for (j, w) in line.words.enumerated() {
                 // Count agreement across cases. Keep the winning crop's spelling.
                 var key = glyphs ? w.text.lowercased() : w.text
-                var score = line.confidence
+                var score = line.confidence, ink: Float = 0, scale: Float = 0
                 if weights == nil {
                     // Older and freshly trained sign checkpoints have no calibrated votes.
                     key = w.text.lowercased().filter { $0.isLetter || $0.isNumber }
@@ -453,7 +479,8 @@ extension OCR {
                     guard n >= 3 || (n == 2 && score > 0.69) else { continue }
                     score += 0.04 * Float(n == 2 ? 1 : min(n, 10)) + (key.allSatisfy(\.isNumber) ? 0.08 : 0)
                 } else if let correction {
-                    score += correction / sqrt(Float(max(1, w.text.count)))
+                    scale = sqrt(Float(max(1, w.text.count)))
+                    score += correction / scale
                 }
                 let box = w.box.applying(line.transform)
                 if line.confidence > 0.61 { votes[key, default: []].append((box, line.proposal)) }
@@ -463,11 +490,12 @@ extension OCR {
                     letters = letters.dropFirst(w.text.count)
                     if let first = part.first, let last = part.last, let low = part.min() {
                         let mean = part.reduce(0, +) / Float(part.count)
+                        if weights.count > 3 { ink = -log(max(0.0001, 1 - mean)) }
                         let ends = (first + last) / 2 + mean - 2 * line.confidence
                         score += weights[0] * (low - line.confidence) + weights[1] * (ends + line.uncertainty)
                     }
                 }
-                choices.append((i, j, box, key, score))
+                choices.append((i, j, box, key, score, ink, scale))
             }
         }
         for i in choices.indices {
@@ -478,7 +506,20 @@ extension OCR {
                 views += 1
                 if id != last { groups += 1; last = id }
             }
-            choices[i].score += (weights?[0] ?? 0.11) * log1p(views) + (weights?[1] ?? 0) * log1p(groups)
+            let v = log1p(views), g = log1p(groups)
+            choices[i].score += (weights?[0] ?? 0.11) * v + (weights?[1] ?? 0) * g
+            // Ten learned units use the optical score, crop clarity, mean glyph
+            // confidence, length and two vote counts. They see no character identities.
+            if let w = weights, w.count == 84, choices[i].score > 0.265 {
+                let score = choices[i].score
+                var delta = w[83]
+                for k in stride(from: 3, to: 83, by: 8) {
+                    let p = w[k] * score + w[k + 1] * lines[item.source].clarity + w[k + 2] * item.ink
+                    let q = w[k + 3] / item.scale + w[k + 4] * v + w[k + 5] * g
+                    delta += max(0, p + q + w[k + 6]) * w[k + 7]
+                }
+                choices[i].score += delta
+            }
         }
         var selected = [(CGRect, String)](), keep = [IndexSet](repeating: [], count: lines.count)
         let threshold: Float = weights == nil ? 1.016 : correction == nil ? 1.09 : glyphs ? 0.62 : 0.825

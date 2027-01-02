@@ -19,7 +19,7 @@ struct OCR {
         var role = ""
         var proposal = 0
         var letters = [Float]()
-        var uncertainty: Float = 0
+        var uncertainty: Float = 0, clarity: Float = 0
         var revised = false, weakDigit = false
     }
 
@@ -67,9 +67,10 @@ struct OCR {
     private let router, shortReader, paper: MLModel?
     let direction: MLModel?
     let rectify, scored: Bool
-    let signVotes: [Float]?
+    var signVotes: [Float]?
     let glyphScores: Bool
-    private var visualSigns: Bool { signVotes?.count == 3 }
+    private var splitSigns: Bool { signVotes?.count == 84 }
+    private var visualSigns: Bool { (signVotes?.count ?? 0) >= 3 }
     let sceneOrder: [Double]
     private let alphabet: [Character]
     private let roles: [String]
@@ -97,8 +98,9 @@ struct OCR {
         rectify = street && info.rectify == true
         scored = rectify && info.scored == true
         signVotes = street ? info.sign_votes : nil
-        if let signVotes, !(2 ... 3).contains(signVotes.count) { throw Failure.model }
-        glyphScores = info.glyph_scores == true && info.sign_votes?.count == 3
+        if let signVotes, ![2, 3, 84].contains(signVotes.count) { throw Failure.model }
+        glyphScores = info.glyph_scores == true && (signVotes?.count ?? 0) >= 3
+        if signVotes?.count == 84, !scored || !glyphScores { signVotes?.removeLast(81) }
         alphabet = Array(info.alphabet)
         roles = info.roles
         hasRegister = info.register == true
@@ -529,14 +531,48 @@ struct OCR {
         thermal = paper >= 240 || image.height >= 2 * image.width
         if receipt { return image }
         let aspect = log(Float(image.height) / Float(image.width))
-        let inputs = try ["images": tensor(gray.map { Float($0) / 255 }, [1, 1, 128, 128]), "aspect": tensor([aspect], [1])]
-        guard let score = try await predict(router, inputs, ["score"]).first?.first else { throw Failure.model }
+        func confidence(_ pixels: [UInt8], _ ratio: Float) async throws -> Float {
+            let inputs = try ["images": tensor(pixels.map { Float($0) / 255 }, [1, 1, 128, 128]), "aspect": tensor([ratio], [1])]
+            guard let s = try await predict(router, inputs, ["score"]).first?.first else { throw Failure.model }
+            return s
+        }
+        let score = try await confidence(gray, aspect)
         // A narrow slip can have very few rows. Keep dense statements on the page path.
         if score > 0 || (aspect > 0.48 && score > -3) { return image }
         let ink = gray.count(where: { Int($0) < paper - 10 })
         if aspect > 0.25, score > -1, paper < 235, 5 * ink < 2 * gray.count { return image }
-        // On the thumbnail, aligned print varies more across rows than along them.
+        // Look for faint horizontal print on shaded paper, clear of the table edges.
+        if splitSigns, !corrected, aspect > 0.25, score > -2.5, (128 ..< 220).contains(paper) {
+            var faint = 0, rows = 0, light = 0, dark = 0
+            for y in 16 ..< 112 {
+                var across = 0, down = 0
+                for i in (y * 128 + 32) ..< (y * 128 + 96) {
+                    let p = Int(gray[i])
+                    if p <= 64 { dark += 1 }
+                    if p >= 224 { light += 1 }
+                    across += abs(p - Int(gray[i + 1]))
+                    down += abs(p - Int(gray[i + 128]))
+                }
+                if (128 ..< 320).contains(down) { faint += 1 }
+                if down > across + 48 { rows += 1 }
+            }
+            if 50 * max(light, dark) < 96 * 64, faint >= 16, rows >= 40 { return image }
+        }
         guard page.height >= 960, image === page else { return nil }
+        // A dark table around a small ticket can dominate the thumbnail.
+        if splitSigns && !corrected && paper < 138 {
+            let paperRows = stride(from: 16, to: 112, by: 4).count { y in
+                let i = y * 128
+                return Int(gray[i + 64]) > Int(max(gray[i + 4], gray[i + 123])) + 40
+            }
+            if paperRows >= 16 {
+                let w = image.width, h = image.height
+                if let center = image.cropping(to: CGRect(x: w / 4, y: h / 8, width: w / 2, height: 3 * h / 4)),
+                   try await confidence(pixels(center, width: 128, height: 128), aspect + log(1.5)) > 0 { return image }
+                // A possible sheet has no reliable street context. Keep the original three votes.
+                signVotes?.removeLast(81)
+            }
+        }
         // Fine print that fills the page needs the full detector resolution.
         let large = page.height > 1152
         if large, 9 * ink > 2 * gray.count { return nil }
@@ -1063,7 +1099,9 @@ struct OCR {
             let parts = try components(&m.angled, stride: m.stride / 2, width: (m.w + 1) / 2, height: (m.h + 1) / 2,
                                        threshold: extra ? 0 : streetPhoto ? 0.75 : sparse ? -2.4 : -1.05,
                                        peak: extra ? 2.4 : streetPhoto ? 3.25 : 2.1, minimum: 3)
-            return streetPhoto ? parts.sorted { $0.score > $1.score } : parts
+            guard streetPhoto else { return parts }
+            let ranked = parts.sorted { $0.score > $1.score }
+            return splitSigns ? Array(ranked.prefix(96)) : ranked
         } catch Failure.dense where fallback { return [] }
     }
 
@@ -1104,24 +1142,43 @@ struct OCR {
         return groups.joined().sorted { $0.0 > $1.0 }.map(\.1)
     }
 
+    // A stricter cut separates words joined by weak strokes on the same sign.
+    private func cores(_ m: Maps, offset: Vec = .zero) async throws -> [Region] {
+        guard splitSigns, !m.angled.isEmpty else { return [] }
+        var centers = Array(m.angled.prefix(m.angled.count / 4))
+        let parts: [Component]
+        do {
+            parts = try components(&centers, stride: m.stride / 2, width: (m.w + 1) / 2,
+                                   height: (m.h + 1) / 2, threshold: 2.4, peak: 3.3, minimum: 3)
+        } catch Failure.dense { return [] }
+        let sorted = parts.sorted { $0.score > $1.score }
+        let words = try await angled(Array(sorted.prefix(56)), data: m.angled, stride: m.stride / 2,
+                                     scale: m.scale, offset: offset)
+        return Array(words.lazy.filter { $0.isWord && $0.height >= 8 }.prefix(32))
+    }
+
     // Fit large signs into the detector's receptive field. Read the original ink.
-    private func largeSigns(_ image: CGImage) async throws -> [[Region]] {
-        guard wideScene else { return [] }
+    private func largeSigns(_ image: CGImage) async throws -> (scales: [[Region]], cores: [Region]) {
+        guard wideScene else { return ([], []) }
         async let letters = lettering(image)
         // A closer view of the central band reuses the first camera band's shape.
         let w = Double(image.width), h = Double(image.height)
         let dx = min(w, round(0.71 * max(w, h))), dy = min(h, max(1, round(dx * 432 / 1280)))
         let band = CGRect(x: round((w - dx) / 2), y: round(0.39 * (h - dy)), width: dx, height: dy)
         let edges = visualSigns && dx >= 384 && dy < h ? [992, 688, 448, 1280] : [992, 688, 448]
-        var scales = try await Self.concurrent(Array(edges.enumerated())) { i, edge in
-            let crop = i == 3 ? band : nil
-            var m = try await detect(image, edge: edge, level: i + 1, crop: crop)
-            let parts = try orientedParts(&m, fallback: true, extra: true)
+        let pools = try await Self.concurrent(Array(edges.enumerated())) { i, edge in
+            let level = i + 1
+            let crop = level == 4 ? band : nil
+            var m = try await detect(image, edge: edge, level: level, crop: crop)
             let origin = crop.map { Vec($0.minX, $0.minY) } ?? .zero
-            return try await angled(parts, data: m.angled, stride: m.stride / 2, scale: m.scale, offset: origin)
+            let extra = level == 1 || level == 4 ? try await cores(m, offset: origin) : []
+            let parts = try orientedParts(&m, fallback: true, extra: true)
+            let words = try await angled(parts, data: m.angled, stride: m.stride / 2, scale: m.scale, offset: origin)
+            return (words, extra)
         }
+        var scales = pools.map { $0.0 }
         try await scales.insert(letters, at: 3)
-        return scales
+        return (scales, pools.flatMap { $0.1 })
     }
 
     private func scan(_ sourceImage: CGImage) async throws -> ([Line]?, [Barcode]) {
@@ -1159,9 +1216,23 @@ struct OCR {
         func word(_ line: Line) -> Bool {
             line.confidence > 0.85 && line.text.filter { $0.isLetter || $0.isNumber }.count >= 3
         }
+        let area = maps.art.count / 4
+        func artwork(_ line: Line, _ threshold: Float) -> Bool {
+            let box = line.box
+            let span = Vec(box.width, box.height) / (24 * scale)
+            let center = Vec(box.midX, box.midY) / (8 * scale)
+            for j in -1 ... 1 {
+                let y = Int(center.y + Double(j) * span.y)
+                for k in -1 ... 1 {
+                    let x = Int(center.x + Double(k) * span.x)
+                    let i = y * (width / 8) + x
+                    if x >= 0 && x < width / 8 && i >= 0 && i < area && maps.art[area * 2 + i] > threshold { return true }
+                }
+            }
+            return false
+        }
         // A selected line is already a crop. Splitting at punctuation can lose
         // the start of a price or a URL. Leave graphics and separate rows alone.
-        let area = maps.art.count / 4
         if field, found.isEmpty, image.width > image.height,
            !scenes || maps.art[(2 * area) ..< (3 * area)].filter({ $0 > 0 }).count * 10 < area {
             let ink = try await Ink(source, width: image.width)
@@ -1199,14 +1270,19 @@ struct OCR {
             )
             // On an upright receipt, a column of prices can resemble a vertical word.
             let slip = receipt && h > w && horizontal.lazy.filter { $0.right - $0.left > w / 12 }.prefix(12).count == 12
+            let extraWords = wideScene ? try await cores(maps) : []
             let ranked = slip ? [] : try orientedParts(&maps, fallback: !horizontal.isEmpty)
             let geometry = maps.angled
             async let candidates = angled(ranked, data: geometry, stride: width / 2, scale: scale)
             if streetPhoto {
                 let (regions, page, extra) = try await (candidates, source, large)
-                async let reading = signs(regions, page, image.width, large: extra)
+                async let reading = signs(regions, page, image.width, large: extra.scales, cores: extraWords + extra.cores)
                 var plates = try await registrations(Array(maps.art.suffix(area)), width / 8, 8 * scale, page, image.width)
                 var (symbols, lines) = try await (codes, reading)
+                // A toolbar icon can look like one or two characters.
+                if splitSigns {
+                    lines.removeAll { $0.confidence < 0.9 && $0.text.count <= 2 && artwork($0, 8) }
+                }
                 // A storefront can light up a code or plate mask. Prefer legible words.
                 if wideScene, !symbols.isEmpty || !plates.isEmpty {
                     let print = lines.filter { word($0) && $0.text.allSatisfy(\.isLetter) }
@@ -1242,19 +1318,9 @@ struct OCR {
                 lines.removeAll { (line: Line) -> Bool in
                     if words < 2 {
                         if word(line) { return false }
-                    } else if line.text.count > 1 || line.text.contains(where: { $0.isLetter || $0.isNumber }) { return false }
-                    let box = line.box
-                    let span = Vec(box.width, box.height) / (24 * scale)
-                    let center = Vec(box.midX, box.midY) / (8 * scale)
-                    for j in -1 ... 1 {
-                        let y = Int(center.y + Double(j) * span.y)
-                        for k in -1 ... 1 {
-                            let x = Int(center.x + Double(k) * span.x)
-                            let i = y * (width / 8) + x
-                            if x >= 0 && x < width / 8 && i >= 0 && i < area && maps.art[area * 2 + i] > threshold { return true }
-                        }
-                    }
-                    return false
+                    } else if line.text.allSatisfy({ $0.isLetter || $0.isNumber }) ||
+                        (line.text.count > 1 && (!text.2 || line.confidence >= 0.85)) { return false }
+                    return artwork(line, threshold)
                 }
                 // A plate-only reader can turn an ordinary button label into a number.
                 guard words < 2, !lines.contains(where: {
@@ -1799,7 +1865,9 @@ struct OCR {
         let blank: Float = signs && wideScene && visualSigns ? 0.61 : 0
         let measure = signs && wideScene && glyphScores
         let space = measure || (printed && receipt && thermal) ? alphabet.firstIndex(of: " ").map { $0 + 1 } : nil
-        let results = try await Self.concurrent(batches, limit: short == nil ? 4 : 6) { [self] batch, pitch in
+        let results = try await Self.concurrent(batches, limit: short == nil ? 4 : 6) { [self] batch, width in
+            // Reuse compiled camera shapes while keeping each strip's true CTC length.
+            let pitch = short != nil && splitSigns ? (width + 15) / 16 * 16 : width
             let lengths = batch.map { Int32(crops[$0].pixels.count / 128) }
             let images = try MLMultiArray(shape: [batch.count, 1, 32, pitch].map(NSNumber.init(value:)), dataType: .float32)
             try images.withUnsafeMutableBytes { raw, strides in
