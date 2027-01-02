@@ -22,18 +22,18 @@ struct Receipt: Equatable {
     private static let payable = #/^PAYABLE\b(?!.*%)|\bGR *AND *TOTAL\b|(?:NET *|\b)[ÀA] *PAYER|AMOUNT (?:DUE|PAYABLE|TO BE PAID)|TOTAL (?:DUE|PAYABLE|TTC)|BALANCE DUE|MONTANT (?:[ÀA]\b|TTC)/#
     private static let total = #/\b(?:[TI][O0][TF][ A-Z]?[AE][LI1]|TOTL|TOTA L)\b/#
     private static let card = #/^(?:\([^)]+\) *)?(?:CARD|VISA|MASTERCARD|CARTE|CREDIT|DEBIT)\b/#
-    private static let payment = #/^(?:(?:TOTAL )?(?:CASH|PAYMENT|TENDERED|PAID|ESP[ÈE]CES)|CHANGE|RENDU|CARTE|CARD|VISA|MASTERCARD|TAX CODE|(?:GST|VAT|TAX) SUMMARY)\b/#
+    private static let payment = #/^(?:(?:TOTAL )?(?:CASH|TUNAI|PAYMENT|TENDERED|PAID|ESP[ÈE]CES)|CHANGE|KEMBALI|RENDU|CARTE|CARD|VISA|MASTERCARD|TAX CODE|(?:GST|VAT|TAX) SUMMARY)\b/#
     private static let price = #/(?:^|[^\d.,A-Z/]|\b[A-Z]{2,3}(?!O))([-−]?(?:[0-9O]{1,3}(?:[ ,.'’][0-9O]{3})+|[0-9O]+)[.,] ?[0-9O]{2})(?!\d|[.,]\d|\s*%)/#
-    private static let grouped = #/(?:^|\s)([1-9]\d{0,2}(?:[.,]\d{3})+)$/#
+    private static let grouped = #/(?:^|\s)([-−]?[1-9]\d{0,2}(?:[.,]\d{3})+)$/#
     private static let units = #/(?:^|\b(?:RP|IDR|VND|KRW) *[:.]? *)(\d{1,3}(?:[., ]\d{3})+|\d{4,})$/#
 
-    private static let change = #/^(?:CASH )?(?:CHANGE|RENDU)\b/#
-    private static let cash = #/^(?:TOTAL )?(?:CASH|PAYMENT|TENDERED|PAID|ESP[ÈE]CES)\b/#
+    private static let change = #/^(?:CASH )?(?:CHANGE|KEMBALI|RENDU)\b/#
+    private static let cash = #/^(?:TOTAL )?(?:CASH|TUNAI|PAYMENT|TENDERED|PAID|ESP[ÈE]CES)\b/#
     private static let rounding = #/^(?:(?:CASH )?ROUND(?:ING|ED)?|RND|ARRONDI)\b/#
     private static let unitMark = #/\b(?:RP|IDR|VND|KRW)\b/#
     private static let detached = #/^[0-9]{1,3}$/#
     private static let decimalPrice = #/^\d+(?:[.,'’]\d{3})*[.,]\d{2}$/#
-    private static let tax = #/^(?:GST|TAX|VAT)\b(?! *INCL)/#
+    private static let charge = #/^(?:GST|TAX|VAT|TVA|FEE)\b(?! *INCL)/#
     private static let zero = #/^[-−]?0[.,]00$/#
     private static let net = #/^NETT?\b/#
 
@@ -66,7 +66,7 @@ struct Receipt: Equatable {
         } ?? Field()
         let entries = order.compactMap { i -> (line: Int, value: Int)? in
             guard let match = upper[i].firstMatch(of: Self.grouped), let value = Int(match.1.filter(\.isNumber)) else { return nil }
-            return (i, value)
+            return (i, match.1.first?.isNumber == true ? value : -value)
         }
         // Quantities can use decimals on receipts priced in whole units.
         let decimals = entries.count < 2 ? 0 : upper.count { $0.contains(Self.price) }
@@ -85,7 +85,7 @@ struct Receipt: Equatable {
                 // A detached digit can be the missing first digit of the amount.
                 let s = upper[j]
                 if j != i, s.contains(Self.exclude) || s.contains(Self.payment) || s.contains(Self.detached) { return [] }
-                for match in s.matches(of: pattern) {
+                for match in s.matches(of: pattern) where !wholeUnits || match.1.first?.isNumber == true {
                     let raw = String(match.1)
                     let value = whole ? raw : raw.replacing("O", with: "0").replacing(" ", with: "")
                     let check = whole || wholeUnits || upper[i].contains("ANDTOTAL") || raw.contains("O") || raw.dropLast(3).contains(" ")
@@ -127,7 +127,8 @@ struct Receipt: Equatable {
                 paid = priority > 0 || s.contains(Self.total) || s.contains("SUMMARY")
                 continue
             }
-            if mixed, priority == 2, s.contains(Self.tax), !s.contains(Self.exclude) { amounts.removeAll() }
+            // A later total can include this charge. A tax breakdown alone should not erase the printed total.
+            if mixed, priority == 2, s.contains(Self.charge), !s.contains(Self.exclude) { priority = 1 }
             let rank: Int
             if s.contains(Self.payable) { rank = 3 }
             else if s.contains(Self.total) || (rounded && s.contains(Self.net)) { rank = rounded ? 3 : 2 }
@@ -189,17 +190,23 @@ struct Receipt: Equatable {
             amounts[0].inferred = true
         }
         // Check ambiguous totals against a repeat, preceding charges or cash minus change.
-        if entries.count >= 2, amounts.count == 1, decimals > 0 || upper.contains(where: { $0.contains("ANDTOTAL") }),
+        if decimals > 0, amounts.count == 1,
            let line = amounts[0].line, let digits = amounts[0].value.wholeMatch(of: Self.units),
            let total = Int(digits.1.filter(\.isNumber)), !entries.contains(where: { $0.line != line && $0.value == total }) {
-            var remaining = total
+            var remaining = Decimal(total)
             for entry in entries.reversed() where boxes[entry.line].minY < boxes[line].minY {
-                remaining -= entry.value
+                remaining -= Decimal(entry.value)
                 if remaining <= 0 { break }
             }
+            // One payment label may be unreadable. Require the other on the matching row.
             let i = entries.prefix { boxes[$0.line].minY <= boxes[line].minY }.count
-            let payment = cashDue ?? (i + 1 < entries.count ? entries[i].value - entries[i + 1].value : nil)
-            if remaining != 0 && payment != total { amounts.removeAll() }
+            func labelled(_ j: Int, _ label: Regex<Substring>) -> Bool {
+                order.contains { abs(boxes[$0].midY - boxes[entries[j].line].midY) < boxes[$0].height && upper[$0].contains(label) }
+            }
+            let match = cards.isEmpty && cashDue == nil && i + 1 < entries.count && entries[i + 1].value > 0 &&
+                Decimal(entries[i].value) - Decimal(entries[i + 1].value) == Decimal(total) &&
+                (labelled(i + 1, Self.change) || (labelled(i, Self.cash) && !labelled(i + 1, Self.charge)))
+            if remaining != 0 && cashDue != total && !match { amounts.removeAll() }
         }
         date = issued ?? alternate ?? Field()
         totals = amounts
